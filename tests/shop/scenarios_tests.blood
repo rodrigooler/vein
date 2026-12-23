@@ -49,7 +49,7 @@ test "eight payments pay once and a paid order is frozen" {
     provide { Fresh } {
         let p = TestProduct { stock: 10 }.made()
         let o = TestOrder { product_id: p.id, quantity: 2 }.made()
-        assert o.http_pay().times(8) == "1x200 7x409"
+        assert o.http_pay(PayOrder {}).times(8) == "1x200 7x409"
         assert Event.all().filter { e => e.order_id == o.id && e.text == "paid" }.len() == 1
         assert Order { quantity: 1, ..o.now() }.http_put().status() == 409
         assert o.http_delete().status() == 409

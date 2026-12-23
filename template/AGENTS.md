@@ -133,8 +133,8 @@ test "a cancel gives the stock back" {
 test "the last items sell once" {
     provide { Fresh } {
         let p = TestProduct { stock: 5 }.made()
-        assert TestOrder { product_id: p.id }.call().times(8) == "5x201 3x409"
-        assert p.now().stock == 0 && Order.all().len() == 5
+        assert TestOrder { product_id: p.id, quantity: 2 }.call().times(8) == "2x201 6x409"
+        assert p.now().stock == 1 && Order.all().len() == 2
     }
 }
 

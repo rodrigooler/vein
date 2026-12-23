@@ -1301,7 +1301,7 @@ def app_functions(files):
         text = re.sub(r"//.*", "", text)
         for m in re.finditer(r"\bfn\s+(?:([A-Z]\w*)\.)?(\w+)\s*\(", text):
             head = signature(text, m.end())
-            out[m[1] or "", m[2]] = {"at": f"{path}:{text.count(chr(10), 0, m.start()) + 1}", **{k: bool(re.search(rf"\b{k}\b", head)) for k in ("needs", "fails")}}
+            out[m[1] or "", m[2]] = {"at": f"{path}:{text.count(chr(10), 0, m.start()) + 1}", "head": head, **{k: bool(re.search(rf"\b{k}\b", head)) for k in ("needs", "fails")}}
     return out
 
 
@@ -1324,6 +1324,8 @@ def attach_rules(resources, files):
                  f"pub fn {r['P']}.{name}(input: New{r['P']}) -> {blood_type(r, f).split(' =')[0]} needs {{ sql.Db }} fails {{ Refused }} {{\n}}")
         for a in r["actions"]:
             a["sampled"] = (a["P"], "sample") in found
+            rule = r["rules"].get(f"before_{a['action']}")
+            need(a["fields"] or not rule or not re.search(rf"\b{a['P']}\b", rule["head"]), f"{rule and rule['at']}: {a['P']} has no fields, so its rule gets only the row: pub fn {r['P']}.before_{a['action']}(old: {r['P']})")
             need(a["field"] or f"before_{a['action']}" in r["rules"], f"action {a['action']} changes no state and has no rule. Write it in a .blood file of the app:\n"
                  f"pub fn {r['P']}.before_{a['action']}(old: {r['P']}{', input: ' + a['P'] if a['fields'] else ''}) needs {{ sql.Db }} fails {{ Refused }} {{\n}}")
 
@@ -2093,7 +2095,7 @@ pub fn %P%.http_delete(row: %P%) -> TestCall needs { TestWorld } {
 }
 '''
 
-WORLD_ACTION = '''
+WORLD_ACTION = '''%empty%
 pub fn %P%.http_%action%(row: %P%%input%) -> TestCall needs { TestWorld } {
     TestCall { method: "POST", path: "/%table%/${row.id}/%action%"%body%%user% }
 }
@@ -2149,7 +2151,8 @@ def world_row(r, roles):
                hidden="".join(f'    if x.{f["name"]} != {literal(r, f, f["start"])} {{ assert (try sql"UPDATE {r["table"]} SET {f["name"]} = ${{sql.bind(x.{f["name"]})}} WHERE id = $id".exec()).is_ok() }}\n' for f in hidden),
                reader=who("read", owner), updater=who("update", owner), deleter=who("delete", owner))
     for a in r["actions"]:
-        out += fill(WORLD_ACTION, P=r["P"], table=r["table"], action=a["action"], input=f", input: {a['P']}" * bool(a["fields"]), body=", body: std.json.encode(input)" * bool(a["fields"]),
+        out += fill(WORLD_ACTION, P=r["P"], table=r["table"], action=a["action"], input=f", input: {a['P']}" if a["fields"] else f", _input: {a['P']} = {a['P']} {{}}",
+                    empty="" if a["fields"] else f"\npub struct {a['P']} {{}}\n", body=", body: std.json.encode(input)" * bool(a["fields"]),
                     user=f", user: scene_actor({owner}, \"{','.join(a['roles'] or roles)}\")" if roles else "")
     return out
 
@@ -2157,7 +2160,8 @@ def world_row(r, roles):
 def world_file(resources, roles, layers):
     """What the tests of the app use: gen/world_tests.blood, which no build includes."""
     calls = [(line, re.match(r"\s+fn (\w+)\((.*)\)", line)) for line in DB_CALLS.split("\n")]
-    db = "".join(f"{line} fails {{ sql.Error }} {{ provide {{ sql.pg.Pooled(pool) }} {{ sql.Db.{m[1]}({', '.join(re.findall(r'(\w+):', m[2]))})? }} }}\n" for line, m in calls)
+    names = {line: ", ".join(re.findall(r"(\w+):", m[2])) for line, m in calls}
+    db = "".join(f"{line} fails {{ sql.Error }} {{ provide {{ sql.pg.Pooled(pool) }} {{ sql.Db.{m[1]}({names[line]})? }} }}\n" for line, m in calls)
     return HEAD + fill(WORLD, net=NET, layers=layers, db=db, signed_in=" and one user per role" * bool(roles), token='"scene-${call.user}"' if roles else '"test-key"',
                        tables=", ".join([r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"]),
                        users="".join(f"        let _ = scene_user(UserRole.{pascal(role)})?\n" for role in roles)) + WORLD_USERS * bool(roles) + "".join(world_row(r, roles) for r in resources)
@@ -2243,6 +2247,8 @@ def selftest():
     assert refused(shop.replace("clerk boss", "clerk", 1).replace("clerk,boss delete=boss", "clerk").replace("write=boss", "write=clerk"), three), "role removed"
     assert refused(shop.replace("products read", "products owner read"), three), "owner added to a table with rows"
     assert refused(shop.replace("sales owner", "sales"), three), "owner removed"
+    packed = {"item.blood": total + "pub fn Item.before_pack(old: Item, input: PackItem) {}\n"}
+    assert refused(plain + "  action pack\n", packed) and not refused(plain + "  action pack\n    weight int required\n", packed), "a rule with the input of an action that has none"
     assert refused(base.replace("products\n", "products owner\n")) and refused(base.replace("products\n", "products read=clerk\n")), "access without roles"
     assert run(base.replace("products\n", "products read=any write=any\n")) == run(base) and refused(base.replace("products\n", "products auth read=any\n")), "any is what no roles means, unless a key is asked"
     # Actions, rules and fields the client may not set.
