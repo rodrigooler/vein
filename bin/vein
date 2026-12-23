@@ -1271,6 +1271,8 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
         provide { sql.pg.Pooled(pool) } {
             // The pool connects on the first query.
             if (try sql"SELECT 1::bigint".scalar<i64>()).is_err() { give_up(unreachable) }
+        }
+%jobs%        provide { sql.pg.Pooled(pool) } {
 %migrate%        }
         let Result.Ok(listener) = (try http.listen(port.to_u16())) else {
             give_up("cannot listen on port ${port}: is it in use? Set PORT to another number")
@@ -1285,12 +1287,12 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
             defer workers.release()
             let routes = provide { %layers%, Api.App%wrap% } { http.compile_app()? }
             scope {
-                provide { VeinWorker(pool, routes%key_arg%%env_arg%), http.SseHub.None } {
+%background%                provide { VeinWorker(pool, routes%key_arg%%env_arg%), http.SseHub.None } {
                     let running = fork { workers.run() }
                     defer std.tasks.Task.join_ok<()>(move running)
                     defer workers.close()
                     provide { VeinDoor(pool, routes%key_arg%), http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(workers) } {
-                        http.serve_exchange_on(listener, http.ServeOptions {%config%})?
+                        http.serve_exchange_on(listener, http.ServeOptions {%config%})%served%
                     }
                 }
             }
@@ -1321,6 +1323,26 @@ layer VeinWorker(pool: sql.pg.Pool, routes: http.Router%key_param%%env_param%): 
 
 fn vein_answer(pool: sql.pg.Pool, routes: http.Router, mut req: http.Request%key_param%) -> http.Response%fn_needs% {
     provide { sql.pg.Pooled(pool), %layers%, Api.App%wrap% } { http.dispatch(routes, mut req) }
+}
+'''
+
+MAIN_JOBS = '''        // A job runs instead of the server, and never migrates.
+        let words = std.os.args()
+        if words.len() > 0 {
+            let rest: Vec<str> = []
+            for i in 1..words.len() { rest.push(words[i].clone()) }
+            let code: u8 = provide { std.tasks.Tasks = std.tasks.PoolTasks, sql.pg.Pooled(pool)%once% } {
+                match words[0] {
+%arms%                    _ => { give_up("no job ${words[0]}: this app has %names%"); 1 },
+                }
+            }
+            std.sys.Process.exit(code)
+        }
+'''
+
+MAIN_BACKGROUND = '''
+fn vein_background(pool: sql.pg.Pool%env_param%)%needs% {
+    provide { sql.pg.Pooled(pool)%env% } { background() }
 }
 '''
 
@@ -2222,13 +2244,28 @@ def plan(spec, lock, files):
     def says(name):
         return any(re.search(rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*u64\b", text, re.M) for text in production.values())
 
+    functions = app_functions(production)
+    jobs = {name[4:].replace("_", "-"): (name, f) for (owner, name), f in functions.items() if not owner and name.startswith("job_")}
+    background = functions.get(("", "background"))
+    for name, f in [*jobs.values(), *[("background", background)] * bool(background)]:
+        wrong = [n for n in needs_of(f["head"]) if n not in ("sql.Db", "std.tasks.Tasks", *shared_state, *HOST)]
+        need(not wrong, f"{f['at']}: {name} needs {', '.join(wrong)}: only sql.Db, std.tasks.Tasks, your Once services and std.sys.{HOST_NAMES} come from vein, provide the others inside")
+        need(not f["fails"], f"{f['at']}: {name} has nobody to fail to: handle the error inside")
+        if name != "background":
+            need(re.match(r"\s*_?\w+\s*:\s*Vec<str>\s*,?\s*\)\s*->\s*u8\b", f["head"]), f"{f['at']}: write fn {name}(args: Vec<str>) -> u8, the exit code")
+    apart = needs_of(background["head"]) if background else []
     held = shared_state + sorted({*NET.split(", "), *outside})
     # A worker cannot share Env: each request gets a copy of the variables.
     env, one = "std.sys.Env" in outside, f"vein_answer(pool, routes, mut req{', key' * auth})"
     out["gen/main.blood"] = HEAD + fill(
         MAIN, with_env=f"provide {{ std.sys.Env.Fixed(vars.clone()) }} {{ {one} }}" if env else one, env_param=", vars: std.sys.EnvMap" * env, env_arg=", std.sys.Env.snapshot()" * env, config=" config: http.Config { max_body: MAX_BODY } " * says("MAX_BODY"), workers="WORKERS" if says("WORKERS") else "sql.pg.DEFAULT_MAX_SIZE", layers=per_request + "(key)" * auth, wrap=wrap, key_arg=", key" * auth, key_param=", key: str" * auth,
         once="".join(f", {S}Once" for S in shared_state), needs=f" needs {{ {', '.join(n for n in held if n != 'std.sys.Env')} }}", fn_needs=f" needs {{ {', '.join(held)} }}",
+        jobs=fill(MAIN_JOBS, once="".join(f", {S}Once" for S in shared_state), names=", ".join(jobs), arms="".join(f'                    "{word}" => {name}(rest),\n' for word, (name, _) in jobs.items())) * bool(jobs),
+        background=f"                let beside = fork {{ vein_background(pool{', std.sys.Env.snapshot()' * ('std.sys.Env' in apart)}) }}\n                defer std.tasks.Task.join_ok<()>(move beside)\n" * bool(background),
+        served=' ?? give_up("the server stopped")' if background else "?",
         key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
+    if background:
+        out["gen/main.blood"] += fill(MAIN_BACKGROUND, env_param=", vars: std.sys.EnvMap" * ("std.sys.Env" in apart), env=", std.sys.Env.Fixed(vars.clone())" * ("std.sys.Env" in apart), needs=f" needs {{ {', '.join(sorted({*NET.split(', '), *apart} - {'sql.Db', 'std.sys.Env'}))} }}")
     if scripts:
         out["gen/migrations.blood"] += sql_files_file(scripts)
     if taken:
@@ -2684,6 +2721,10 @@ pub struct Company { name: str }
     assert '!= "off"' in mine["gen/main.blood"]
     sized = run(base, {"limits.blood": "const MAX_BODY: u64 = 2000000"})["gen/main.blood"]
     assert "max_body: MAX_BODY" in sized and "MAX_BODY" not in mine["gen/main.blood"] and "MAX_BODY" not in run(base, {"limits_tests.blood": "const MAX_BODY: u64 = 1"})["gen/main.blood"]
+    jobs = run(base, {"jobs.blood": "pub fn job_send_mail(args: Vec<str>) -> u8 needs { sql.Db } {\n}\npub fn background() needs { std.sys.Stdio } {\n}"})["gen/main.blood"]
+    assert '"send-mail" => job_send_mail(rest),' in jobs and "fork { vein_background(pool) }" in jobs and "background" not in mine["gen/main.blood"]
+    for text in ("pub fn job_x() -> u8 {\n}", "pub fn job_x(args: Vec<str>) -> u8 fails { E } {\n}", "pub fn background() needs { Caller } {\n}"):
+        assert refused(base, {"jobs.blood": text}), text
     assert "min<u64>(WORKERS," in run(base, {"limits.blood": "const WORKERS: u64 = 32"})["gen/main.blood"] and "min<u64>(sql.pg.DEFAULT_MAX_SIZE," in mine["gen/main.blood"]
     for text in ("pub layer AppAround: http.App needs { sql.Db } { .. }", "pub layer AppAround: http.App needs { http.App, Lost } { .. }", "pub layer AOnce: A needs { Caller } { }", around["around.blood"] + "\npub layer AppAround: http.App needs { http.App } { .. }"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"

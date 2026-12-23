@@ -186,12 +186,40 @@ one_line "no authenticate"
 sed 's/HelloLive/HelloPublic/' hello.blood >hello.tmp && mv hello.tmp hello.blood
 want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
 want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+# A job and what runs beside the server.
+cat >jobs.blood <<'EOF'
+namespace app
+
+pub shareable service Seen { fn hit() -> u64 }
+pub layer SeenOnce: Seen {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn hit() -> u64 { n.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+}
+
+pub fn job_say_id(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Env } {
+    let id = (try sql"SELECT 7::bigint".scalar<i64>()).ok() ?? return 1
+    let _ = (try std.sys.Stdio.write_out("${args.len()} $id\n")).ok()
+    if args.len() == 0 { 1 } else { 0 }
+}
+
+pub fn background() needs { sql.Db, Seen } {
+    let _ = Seen.hit()
+    let _ = (try sql"CREATE TABLE beside AS SELECT 1::bigint AS id".exec()).ok()
+}
+EOF
+want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+"${BLOOD:-$HOME/.blood/bin/blood}" build -o job >/dev/null
+with_db() { ( DATABASE_URL="$(pgboxdb url "$db")"; export DATABASE_URL; "$@" ); }
+want 0 "1 7" with_db ./job say-id one
+want 1 "0 7" with_db ./job say-id
+want 1 "no job nope: this app has say-id" with_db ./job nope
 # A slow query holds only its own request: one at a time, 8 of 0.5 s take 4 s.
-sed 's/SELECT id FROM idempotency_keys/SELECT 7::bigint FROM (SELECT pg_sleep(0.5)) s/' hello.blood >hello.tmp && mv hello.tmp hello.blood
+sed 's/SELECT id FROM idempotency_keys/SELECT id FROM beside, pg_sleep(0.5)/' hello.blood >hello.tmp && mv hello.tmp hello.blood
 want 0 "" "$vein" dev stop
 "$vein" dev >dev.log 2>&1 &
 dev=$!
 for _ in $(seq 600); do url="$(grep -m1 '^http://' dev.log)" && break; sleep 0.1; done
+sleep 1
 out="$(python3 - "$url" <<'EOF'
 import concurrent.futures, sys, time, urllib.request
 ask = lambda _: urllib.request.urlopen(urllib.request.Request(sys.argv[1] + "/v1/hello-world/ana", method="PATCH")).status
