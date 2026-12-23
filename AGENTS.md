@@ -11,7 +11,7 @@ Never edit `gen/`, `main.blood` or `vein.lock`: `bin/vein` writes them. Commit t
 ## vein.spec
 
 ```
-app auth                                   # optional: protects every resource
+app auth                                   # optional: one shared key protects every resource
 
 resource customer customers auth           # singular, plural (table and URL), optional auth
   name         str              required
@@ -41,12 +41,31 @@ Every type takes `required`, `unique` and `filter`. Without `required` the field
 Each resource answers `GET` and `POST /orders`, `GET`, `PUT` and `DELETE /orders/{id}`. `PUT` replaces the whole row.
 A list answers `{"items": [...], "next": 123}` in id order: `?limit=` is 1 to 100 (default 50). Pass `next` as `?after=` for the next page; `next` is null on the last one.
 `filter` adds `?status=open`; on a `date` or `timestamp` it adds `?due_on_from=` (inclusive) and `?due_on_before=` (exclusive). Filters combine with AND; an unknown parameter is ignored.
-Status codes: 400 malformed query, 401 bad or missing key, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body.
+Status codes: 400 malformed query, 401 bad or missing key or token, 403 role not allowed, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body.
+
+## Users and roles
+
+A `roles` line gives each person their own token. It replaces `auth`: every resource then says who may use it.
+
+```
+roles clerk manager                        # above every resource
+
+resource product products read=any write=manager
+  name         str  required
+
+resource order orders owner read=any write=clerk,manager delete=manager
+  product_id   ref(product)  required
+```
+
+- `read=`, `create=`, `update=`, `delete=` take roles, or `any` for every signed-in user. `write=` covers the last three. All four must be covered.
+- `owner`: each row belongs to the user who created it, in `owner_id`. Everyone else gets 404, whatever their role, and `unique` counts per owner. A `ref` to an `owner` resource accepts only the caller's own rows. Only for new tables.
+- Users are managed with `API_KEY`, which opens nothing else: `POST /users` `{"name": "Ana", "role": "clerk"}` answers `{"id": 1, "token": "..."}`, the only time the token is shown. `GET /users` lists, `POST /users/{id}/token` replaces the token, `DELETE /users/{id}/token` revokes it.
+- In a rule, add `Caller` to the needs (`needs { sql.Db, Caller }`), then use `Caller.id()` and `Caller.role() == UserRole.Manager`. Your own SQL is not limited to the caller's rows: add `AND owner_id = ${Caller.id()}`.
 
 ## Migrations
 
 Automatic and append-only. Allowed on an existing table: new optional fields, new enum values, other `min` or `max`.
-Refused, with a message: removing or renaming, changing type, `required`, `unique` or a ref target, and a new `required` field. Tables from before `created_at` and `updated_at` existed get both, filled with the time of the migration. Do what the message says; never edit `vein.lock` or `gen/migrations.blood` to get around it.
+Refused, with a message: removing or renaming, changing type, `required`, `unique`, `owner` or a ref target, removing a role, and a new `required` field. Tables from before `created_at` and `updated_at` existed get both, filled with the time of the migration. Do what the message says; never edit `vein.lock` or `gen/migrations.blood` to get around it.
 
 ## Business rules
 
@@ -98,10 +117,10 @@ test "a paid order is frozen" {
 
 ## Run
 
-`DATABASE_URL=... ~/.blood/bin/blood run` serves http://localhost:8080. With `auth` it also needs `API_KEY` (32 bytes or more, refuses to start without it); clients send `Authorization: Bearer <key>`.
+`DATABASE_URL=... ~/.blood/bin/blood run` serves http://localhost:8080. With `auth` or `roles` it also needs `API_KEY` (32 bytes or more, refuses to start without it); clients send `Authorization: Bearer <key>`.
 
 ## Beyond the spec
 
 - Do not guess Blood syntax or APIs: `~/.blood/bin/blood guide` (laws), `guide std`, `show SYM`, `map --sig`. Errors as JSON: `blood --json check`.
-- `bin/vein` is the generator; `bin/vein selftest` checks it, and `tests/full/vein.spec` uses every feature: extend it with yours. Change the templates there, not their output.
+- `bin/vein` is the generator; `bin/vein selftest` checks it, and `tests/*/vein.spec` use every feature: extend them with yours. Change the templates there, not their output.
 - Blood TLS and crypto are unaudited: never production, never real money.

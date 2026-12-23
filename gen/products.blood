@@ -107,7 +107,8 @@ fn create_product(input: NewProduct) -> Product needs { sql.Db } fails { Refused
 }
 
 fn update_product(id: i64, input: NewProduct) -> Product needs { sql.Db } fails { std.NotFound, Refused } {
-    before_update_product(lock_product(id)?, input)?
+    let old = lock_product(id)?
+    before_update_product(old, input)?
     db(try sql"UPDATE products SET name = ${input.name}, price_cents = ${input.price_cents}, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_product()}".returning_one<Product>())?
 }
 
