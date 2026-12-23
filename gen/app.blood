@@ -41,6 +41,21 @@ pub fn known_params(req: http.Request, names: Vec<str>) fails { Refused } {
     }
 }
 
+/// Claims an Idempotency-Key inside the create's transaction, or returns the answer saved under it.
+/// A concurrent request with the same key waits here until the first one commits or rolls back.
+pub fn replay(caller: i64, resource: str, key: str, body: str) -> Option<str> needs { sql.Db } fails { Refused } {
+    if key.trim().is_empty() || key.len() > 255 { fail Refused.Invalid }
+    let hash = std.enc.hex_32(std.crypto.sha256(body))
+    let claimed = db(try sql"INSERT INTO idempotency_keys(caller_id, resource, key, body_hash) VALUES($caller, $resource, $key, $hash) ON CONFLICT DO NOTHING".exec())?
+    if claimed == 1 { return .None }
+    let saved = db(try sql"SELECT response FROM idempotency_keys WHERE caller_id = $caller AND resource = $resource AND key = $key AND body_hash = $hash".scalar_opt<str>())?
+    .Some(saved ?? fail Refused.Conflict)
+}
+
+pub fn remember(caller: i64, resource: str, key: str, response: str) needs { sql.Db } fails { Refused } {
+    let _ = db(try sql"UPDATE idempotency_keys SET response = $response WHERE caller_id = $caller AND resource = $resource AND key = $key".exec())?
+}
+
 @derive(http.Api)
 pub service Api {
     @http.mount(path: "/products")

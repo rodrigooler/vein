@@ -19,9 +19,18 @@ test "generated API" {
                 let tx = sql.Db.begin(.Immediate)?
                 provide { sql.InTx(tx), ProductsSql, ApiLive, Api.App } {
                     let input = sample_product()
-                    let made = http.call_req(http.TestReq.post("/products").json(input))
+                    let made = http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "same-key").json(input))
                     assert made.status == 201
                     let row = made.json<Product>()?
+                    let again = http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "same-key").json(input))
+                    assert again.status == 201 && again.json<Product>()? == row
+                    assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "${text_of(256)}").json(input)).status == 422
+                    {
+                        let other = sample_product()
+                        other.name = text_of(200)
+                        assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "same-key").json(other)).status == 409
+                    }
+                    assert http.call_req(http.TestReq.post("/products").json(input)).status == 400
                     assert http.call_req(http.TestReq.get("/products/${row.id}")).json<Product>()? == row
                     let page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id - 1}")).json<Page<Product>>()?
                     assert page.items.len() == 1 && page.items[0] == row && page.next == .None
@@ -32,7 +41,7 @@ test "generated API" {
                     assert http.call_req(http.TestReq.get("/products?limit=101")).status == 422
                     assert http.call_req(http.TestReq.get("/products?limit=x")).status == 400
                     assert http.call_req(http.TestReq.get("/products?limit=1&nope=1")).status == 422
-                    let second = http.call_req(http.TestReq.post("/products").json(input)).json<Product>()?
+                    let second = http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "key-1").json(input)).json<Product>()?
                     let first_page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id - 1}")).json<Page<Product>>()?
                     assert first_page.items.len() == 1 && first_page.items[0] == row && first_page.next == .Some(row.id)
                     let last_page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id}")).json<Page<Product>>()?
@@ -40,28 +49,29 @@ test "generated API" {
                     assert http.call_req(http.TestReq.put("/products/${row.id}").json(input)).status == 200
                     let changed = http.call_req(http.TestReq.get("/products/${row.id}")).json<Product>()?
                     assert changed.created_at == row.created_at && changed.updated_at > row.updated_at
+                    assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "same-key").json(input)).json<Product>()? == row
                     assert http.call_req(http.TestReq.put("/products/9223372036854775807").json(input)).status == 404
                     assert http.call_req(http.TestReq.get("/products/abc")).status == 404
-                    assert http.call_req(http.TestReq.post("/products").body_json("{}")).status == 422
+                    assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "key-2").body_json("{}")).status == 422
                     {
                         let bad = sample_product()
                         bad.name = text_of(201)
-                        assert http.call_req(http.TestReq.post("/products").json(bad)).status == 422
+                        assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "key-3").json(bad)).status == 422
                     }
                     {
                         let bad = sample_product()
                         bad.name = "a\0"
-                        assert http.call_req(http.TestReq.post("/products").json(bad)).status == 422
+                        assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "key-4").json(bad)).status == 422
                     }
                     {
                         let bad = sample_product()
                         bad.name = " "
-                        assert http.call_req(http.TestReq.post("/products").json(bad)).status == 422
+                        assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "key-5").json(bad)).status == 422
                     }
                     {
                         let bad = sample_product()
                         bad.price_cents = -1
-                        assert http.call_req(http.TestReq.post("/products").json(bad)).status == 422
+                        assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "key-6").json(bad)).status == 422
                     }
                     assert http.call_req(http.TestReq.delete("/products/${row.id}")).status == 200
                     assert http.call_req(http.TestReq.get("/products/${row.id}")).status == 404

@@ -12,6 +12,8 @@ SQL_TYPES = {"str": "TEXT", "enum": "TEXT", "int": "BIGINT", "money": "BIGINT", 
 # Columns every table gets. The default fills rows that already exist.
 OWNER = {"name": "owner_id", "type": "ref", "required": True, "unique": False, "args": ["users"]}
 TIMES = [{"name": n, "type": "timestamp", "required": True, "unique": False, "args": [], "default": "now()"} for n in ("created_at", "updated_at")]
+KEYS = {"name": "create_idempotency_keys", "up": "CREATE TABLE idempotency_keys(caller_id BIGINT NOT NULL, resource TEXT NOT NULL, key TEXT NOT NULL, "
+        "body_hash TEXT NOT NULL, response TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (caller_id, resource, key))"}
 BLOOD_WORDS = set("""break const continue else enum false fn for if let loop match move mut namespace priv recur region
 requires ensures return self struct test true while""".split())
 # PostgreSQL reserved words, then names Postgres or the generated code already uses.
@@ -22,7 +24,7 @@ freeze from full grant group having ilike in initially inner intersect into is i
 limit localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary
 references returning right select session_user similar some symmetric system_user table tablesample then to trailing
 true union unique user using variadic verbose when where window with
-id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle""".split())
+id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle idempotency_keys""".split())
 TYPES = "Api ApiLive Page Refused Self Vec Option Result Map Set Box Copy Eq Show".split()
 
 
@@ -211,6 +213,8 @@ def migrate(resources, lock):
                 up = f"ALTER TABLE {table} ADD COLUMN {column(r, f, 'ADD ')}{index.get(f['name'], '')}"
                 migrations.append({"name": f"add_{table}_{f['name']}", "up": up})
         tables[table] = shape
+    if all(m["up"] != KEYS["up"] for m in migrations):
+        migrations.append(KEYS)
     return {"tables": tables, "migrations": migrations}
 
 
@@ -267,6 +271,21 @@ pub fn known_params(req: http.Request, names: Vec<str>) fails { Refused } {
     for (name, _) in pairs {
         if !names.contains(name) { fail Refused.Invalid }
     }
+}
+
+/// Claims an Idempotency-Key inside the create's transaction, or returns the answer saved under it.
+/// A concurrent request with the same key waits here until the first one commits or rolls back.
+pub fn replay(caller: i64, resource: str, key: str, body: str) -> Option<str> needs { sql.Db } fails { Refused } {
+    if key.trim().is_empty() || key.len() > 255 { fail Refused.Invalid }
+    let hash = std.enc.hex_32(std.crypto.sha256(body))
+    let claimed = db(try sql"INSERT INTO idempotency_keys(caller_id, resource, key, body_hash) VALUES($caller, $resource, $key, $hash) ON CONFLICT DO NOTHING".exec())?
+    if claimed == 1 { return .None }
+    let saved = db(try sql"SELECT response FROM idempotency_keys WHERE caller_id = $caller AND resource = $resource AND key = $key AND body_hash = $hash".scalar_opt<str>())?
+    .Some(saved ?? fail Refused.Conflict)
+}
+
+pub fn remember(caller: i64, resource: str, key: str, response: str) needs { sql.Db } fails { Refused } {
+    let _ = db(try sql"UPDATE idempotency_keys SET response = $response WHERE caller_id = $caller AND resource = $resource AND key = $key".exec())?
 }
 
 @derive(http.Api)
@@ -375,7 +394,8 @@ pub service %S% {
 
     @http.post(path: "/", status: 201)
     @http.body(input)
-    fn create(input: New%P%) -> %P% fails { Refused }
+    @http.headers(key: "Idempotency-Key")
+    fn create(input: New%P%, key: %key_type%) -> %P% fails { Refused }
 
     @http.put(path: "/{id}")
     @http.body(input)
@@ -392,9 +412,9 @@ pub layer %S%Sql: %S% needs { %needs% } {
         found ?? fail std.NotFound {}
     }
 
-    fn create(input: New%P%) -> %P% fails { Refused } {
+    fn create(input: New%P%, key: %key_type%) -> %P% fails { Refused } {
 %may_create%        validate_%name%(input)?
-%tx_create%    }
+%tx_once%    }
 
     fn update(id: i64, input: New%P%) -> %P% fails { std.NotFound, Refused } {
 %may_update%        validate_%name%(input)?
@@ -402,6 +422,16 @@ pub layer %S%Sql: %S% needs { %needs% } {
 
     fn remove(id: i64) -> %P% fails { std.NotFound, Refused } {
 %may_delete%%tx_delete%    }
+}
+
+// Saves the answer under its Idempotency-Key, so a retry gets it back and creates nothing.
+fn once_%name%(input: New%P%, %key_param%) -> %P% needs { %needs% } fails { Refused } {
+%no_key%    if replay(%caller%, "%table%", key, std.json.encode(input))? is .Some(saved) {
+        return (try std.json.decode<%P%>(saved)).ok() ?? fail Refused.Unavailable
+    }
+    let row = create_%name%(input)?
+    remember(%caller%, "%table%", key, std.json.encode(row))?
+    row
 }
 
 // Each write runs with its rule in one transaction; update and delete hold the row lock.
@@ -676,6 +706,11 @@ def may(r, op):
     return f"        if {others} {{ fail Refused.Forbidden }}\n"
 
 
+def needs_key(r):
+    """A retried create that moves money must not count twice, so the header is not optional."""
+    return any(f["type"] == "money" for f in r["fields"])
+
+
 def own_ref(f):
     """A foreign key accepts any user's row: a missing row and a stranger's must look the same."""
     if f["type"] != "ref" or not f["target"]["owner"]:
@@ -692,7 +727,7 @@ def resource_file(r, needs):
     # A required enum goes through sql.bind; every other value binds directly.
     values = ["${sql.bind(input.%s)}" % f["name"] if f["type"] == "enum" and f["required"] else "${input.%s}" % f["name"] for f in fields]
     checks = "".join(map(check, fields))
-    tx = {f"tx_{op}": fill(TX, call=f"{op}_{r['name']}({args})") for op, args in (("create", "input"), ("update", "id, input"), ("delete", "id"))}
+    tx = {f"tx_{op}": fill(TX, call=f"{op}_{r['name']}({args})") for op, args in (("once", "input, key"), ("update", "id, input"), ("delete", "id"))}
     params = [(f, param, op) for f in fields for param, op in filters(f)]
     allowed = {f"may_{op}": may(r, op) for op in r["access"]}
     predicates = '            sql"owner_id = ${Caller.id()}",\n' * r["owner"] + "".join(
@@ -706,6 +741,9 @@ def resource_file(r, needs):
                   known=", ".join(f'"{p}"' for p in ["after", "limit"] + [p for _, p, _ in params]), may_read=allowed["may_read"],
                   param_checks="".join(param_check(f, p) for f, p, _ in params)),
         owner_field="    owner_id: i64,\n" * r["owner"], scope=" AND owner_id = ${Caller.id()}" * r["owner"],
+        key_type="str" if needs_key(r) else "Option<str>", key_param="key: str" if needs_key(r) else "given: Option<str>",
+        no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input)? }}\n",
+        caller="Caller.id()" if "Caller" in needs else "0",
         needs=needs, own_refs="".join(map(own_ref, fields)),
         cols=", ".join(["id"] + [select(f) for f in columns(r)]), names=", ".join(["owner_id"] * r["owner"] + names), values=", ".join(["${Caller.id()}"] * r["owner"] + values),
         sets=", ".join(f"{n} = {v}" for n, v in zip(names, values)), **allowed, **tx)
@@ -769,6 +807,32 @@ def filter_tests(r, f, strict, get):
     return lines + [f"assert {listed(name, same)}"] + [f"assert !{listed(name, other)}"] * bool(other)
 
 
+def other_value(f):
+    """A valid value that differs from the sample's, or None when the type has only one."""
+    at = f"input.{f['name']}"
+    low, high = f.get("min", 0), f.get("max", f.get("min", 0) + 1)
+    if f["type"] == "enum":
+        return f"if {at} == {f['model']}.{pascal(f['args'][0])} {{ {f['model']}.{pascal(f['args'][1])} }} else {{ {f['model']}.{pascal(f['args'][0])} }}" if len(f["args"]) > 1 else None
+    if f["type"] in ("int", "money"):
+        return f"if {at} == {low} {{ {low + 1} }} else {{ {low} }}" if high > low else None
+    return {"str": f"text_of({f.get('max')})", "bool": f"!{at}", "ref": f"{at} + 1", "date": '"2199-12-31"', "timestamp": '"2199-12-31T12:00:00Z"'}[f["type"]]
+
+
+def retry_tests(r, call):
+    """A retry must answer with the first row; the list assertions after these prove it added none."""
+    path = f"/{r['table']}"
+    lines = [f"let again = {call('post', path, '.json(input)', key='same-key')}",
+             f"assert again.status == 201 && again.json<{r['P']}>()? == row",
+             f"assert {call('post', path, '.json(input)', key='${text_of(256)}')}.status == 422"]
+    change = next(((f, v) for f in r["fields"] if f["required"] and (v := other_value({**f, "model": base_type(r, f)}))), None)
+    if change:
+        lines += ["{", f"    let other = {sample_call(r)}", f"    other.{change[0]['name']} = {change[1]}",
+                  f"    assert {call('post', path, '.json(other)', key='same-key')}.status == 409", "}"]
+    if needs_key(r):
+        lines.append(f"assert {call('post', path, '.json(input)', key='')}.status == 400")
+    return lines
+
+
 OPS = {"get": "read", "post": "create", "put": "update", "delete": "delete"}
 
 
@@ -777,6 +841,10 @@ def sign_in(r, method, roles, user="me", role=None):
         return '.bearer("test-key")' * r["auth"]
     role = role or (r["access"][OPS[method]] or roles)[0]
     return f".bearer(acting({user}, UserRole.{pascal(role)})?)"
+
+
+def keyed(key):
+    return f'.header("Idempotency-Key", "{key}")' if key else ""
 
 
 def new_user(user, role):
@@ -794,7 +862,7 @@ def access_tests(r, roles, strict, call):
     if r["owner"] or owned:
         lines.append(new_user("you", roles[0]))
     for target in {f["target"]["name"]: f["target"] for f in owned if not parents(f["target"])}.values():
-        lines.append(f'let your_{target["name"]} = http.call_req(http.TestReq.post("/{target["table"]}"){sign_in(target, "post", roles, "you")}'
+        lines.append(f'let your_{target["name"]} = http.call_req(http.TestReq.post("/{target["table"]}"){sign_in(target, "post", roles, "you")}{keyed("same-key")}'
                      f'.json({sample_call(target)})).json<{target["P"]}>()?')
     for f in owned:
         if parents(f["target"]):
@@ -807,8 +875,9 @@ def access_tests(r, roles, strict, call):
     lines += ["assert row.owner_id == me.id",
               f"assert {call('get', path + '?after=${row.id - 1}', user='you')}.json<Page<{r['P']}>>()?.items.is_empty()"]
     lines += [f"assert {call(method, row, body, user='you')}.status == 404" for method, body in (("get", ""), ("put", ".json(input)"), ("delete", ""))]
-    if strict and not owned and any(f["unique"] for f in r["fields"]):
-        lines.append(f"assert {call('post', path, '.json(input)', user='you')}.status == 201")
+    if strict and not owned:
+        # The key and body of my row: neither the key nor "unique" may reach across users.
+        lines.append(f"assert {call('post', path, '.json(input)', key='same-key', user='you')}.json<{r['P']}>()?.owner_id == you.id")
     return lines
 
 
@@ -857,11 +926,15 @@ def section(name, layers, lines):
 def test_section(r, roles, layers, strict):
     path = f"/{r['table']}"
     lines = [new_user("me", roles[0])] if roles else []
-    lines += [f'let made_{p["name"]} = http.call_req(http.TestReq.post("/{p["table"]}"){sign_in(p, "post", roles)}.json({sample_call(p)})).json<{p["P"]}>()?'
+    lines += [f'let made_{p["name"]} = http.call_req(http.TestReq.post("/{p["table"]}"){sign_in(p, "post", roles)}{keyed("same-key")}.json({sample_call(p)})).json<{p["P"]}>()?'
               for p in parents(r)]
 
-    def call(method, target, body="", **who):
-        return f'http.call_req(http.TestReq.{method}("{target}"){sign_in(r, method, roles, **who)}{body})'
+    keys = iter(range(1, 10000))
+
+    def call(method, target, body="", key=None, **who):
+        if key is None:
+            key = f"key-{next(keys)}" if method == "post" and needs_key(r) else ""
+        return f'http.call_req(http.TestReq.{method}("{target}"){sign_in(r, method, roles, **who)}{keyed(key)}{body})'
 
     def expect(expr, *codes):
         lines.append(f"assert {expr}.status == {codes[0]}" if len(codes) == 1 else
@@ -869,9 +942,10 @@ def test_section(r, roles, layers, strict):
 
     # Hand-written rules may refuse the sample's update or delete, or answer 422 before a foreign key answers 409.
     refusable, refused = ([200], [409]) if strict else ([200, 409, 422], [409, 422])
-    lines += [f"let input = {sample_call(r)}", f"let made = {call('post', path, '.json(input)')}", "assert made.status == 201",
+    lines += [f"let input = {sample_call(r)}", f"let made = {call('post', path, '.json(input)', key='same-key')}", "assert made.status == 201",
               f"let row = made.json<{r['P']}>()?"]
     lines += access_tests(r, roles, strict, call) if roles else []
+    lines += retry_tests(r, call)
     lines += [f"assert {call('get', path + '/${row.id}')}.json<{r['P']}>()? == row",
               f"let page = {call('get', path + '?limit=1&after=${row.id - 1}')}.json<Page<{r['P']}>>()?",
               "assert page.items.len() == 1 && page.items[0] == row && page.next == .None",
@@ -890,7 +964,8 @@ def test_section(r, roles, layers, strict):
     expect(call("put", path + "/${row.id}", ".json(input)"), *refusable)
     if strict:
         lines += [f"let changed = {call('get', path + '/${row.id}')}.json<{r['P']}>()?",
-                  "assert changed.created_at == row.created_at && changed.updated_at > row.updated_at"]
+                  "assert changed.created_at == row.created_at && changed.updated_at > row.updated_at",
+                  f"assert {call('post', path, '.json(input)', key='same-key')}.json<{r['P']}>()? == row"]
     expect(call("put", path + "/9223372036854775807", ".json(input)"), 404)
     expect(call("get", path + "/abc"), 404)
     if any(f["required"] for f in r["fields"]):
@@ -996,9 +1071,10 @@ def selftest():
     first_release = {"tables": {"products": {"name": {"type": "str", **field}, "price_cents": {"type": "money", **field}}},
                      "migrations": [{"name": "create_products", "up": create}]}
     one = run(base, {"vein.lock": json.dumps(first_release)})
-    assert json.loads(one["vein.lock"])["migrations"] == first_release["migrations"] + [
+    assert json.loads(one["vein.lock"])["migrations"][:-1] == first_release["migrations"] + [
         {"name": f"add_products_{c}", "up": f"ALTER TABLE products ADD COLUMN {c} TIMESTAMPTZ NOT NULL DEFAULT now()"}
         for c in ("created_at", "updated_at")], "applied migration changed or old rows not covered"
+    assert [m["name"] for m in json.loads(one["vein.lock"])["migrations"]].index("create_idempotency_keys") == 3
     assert run(base, one) == one, "not deterministic"
     assert refused("resource thing handle\n  name str\n") and refused("resource thing main\n  name str\n")
     assert create in one["gen/migrations.blood"]
@@ -1022,7 +1098,7 @@ def selftest():
                  "x enum(a,b')", 'x enum(a")', "x enum()", "x enum(a,a)", "x_id ref(nope)", "price money", "x bool min=1", "x int min=2 max=1",
                  "x text", "x date max=3", "x int filter=1", "x int filter filter", "after int filter", "x date filter\n  x_from int filter", "x timestamp(3)", "created_at timestamp", "x str(3)", "x", "x str uniq", "price_cents int", "x int min=٣", "a" * 29 + " int"):
         assert refused(base + f"  {line}\n"), f"accepted: {line}"
-    for head in ("resource a;b cs", "resource product things", "resource thing products", "resource thing user", "resource match matches", "resource option options",
+    for head in ("resource a;b cs", "resource product things", "resource x idempotency_keys", "resource thing products", "resource thing user", "resource match matches", "resource option options",
                  "resource x pg_x", "resource x xs open", "app open", "resource x_tests xs"):
         assert refused(base + f"{head}\n  a int\n"), f"accepted: {head}"
     shop = "roles clerk boss\n" + more.replace("sales auth", "sales owner read=any write=clerk,boss delete=boss").replace("products\n", "products read=any write=boss\n", 1)

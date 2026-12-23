@@ -9,3 +9,4 @@
 /vein
 /tests/*/*
 !/tests/*/vein.spec
+!/tests/full/race_tests.blood

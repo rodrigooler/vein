@@ -1,0 +1,39 @@
+// Commits its rows, so it runs alone and only against check.sh's throwaway database, after the generated test migrated it.
+namespace vein
+
+struct Answer { status: u16, body: str }
+
+// Each call is its own server with its own connection, as two processes behind a load balancer would be.
+fn call(url: str, path: str, key: str, body: str) -> Answer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return Answer { status: 0, body: "" } }
+    defer pool.close()
+    provide { sql.pg.Pooled(pool), CustomersSql, OrdersSql, ApiLive("test-key"), Api.App } {
+        let res = http.call_req(http.TestReq.post(path).bearer("test-key").header("Idempotency-Key", key).body_json(body))
+        Answer { status: res.status, body: (try res.body_text()).ok() ?? "" }
+    }
+}
+
+test "concurrent retries create one row" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
+        let made = call(url, "/customers", "race", std.json.encode(sample_customer()))
+        assert made.status == 201
+        let customer = std.json.decode<Customer>(made.body)?
+        let order = std.json.encode(sample_order(customer.id))
+
+        // A refused create gives its key back.
+        assert call(url, "/orders", "race", std.json.encode(sample_order(9223372036854775807))).status == 409
+
+        let clients: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let answers = provide { std.tasks.PoolTasks } { std.tasks.par_map(clients, |_n| call(url, "/orders", "race", order)) }
+        for answer in answers {
+            assert answer.status == 201 && answer.body == answers[0].body
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            assert sql"SELECT count(*) FROM orders WHERE customer_id = ${customer.id}".scalar<i64>()? == 1
+        }
+    }
+}

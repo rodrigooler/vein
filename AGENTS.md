@@ -41,7 +41,13 @@ Every type takes `required`, `unique` and `filter`. Without `required` the field
 Each resource answers `GET` and `POST /orders`, `GET`, `PUT` and `DELETE /orders/{id}`. `PUT` replaces the whole row.
 A list answers `{"items": [...], "next": 123}` in id order: `?limit=` is 1 to 100 (default 50). Pass `next` as `?after=` for the next page; `next` is null on the last one.
 `filter` adds `?status=open`; on a `date` or `timestamp` it adds `?due_on_from=` (inclusive) and `?due_on_before=` (exclusive). Filters combine with AND.
-Status codes: 400 malformed JSON or a query value of the wrong type (`?limit=x`), 401 bad or missing key or token, 403 role not allowed, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body, `limit` out of range, invalid date, or unknown list parameter.
+Status codes: 400 a query value of the wrong type (`?limit=x`) or a missing `Idempotency-Key`, 401 bad or missing key or token, 403 role not allowed, 404 unknown id, 409 duplicate, missing reference, row still referenced or a reused `Idempotency-Key`, 422 invalid body or JSON, `limit` out of range, invalid date, or unknown list parameter.
+
+## Safe retries
+
+Send `Idempotency-Key: <1 to 255 bytes, new per attempt to create>` on a `POST` that creates a row. A resource with a `money` field requires it (400 without it); elsewhere it is optional.
+Same key and same body: the original answer again, and no new row. Same key, other body: 409. A refused create frees its key. Keys are kept per user (one shared space without `roles`) and per resource, and never expire. The saved answer stays in `idempotency_keys` after the row is deleted: remove it there too when personal data must go.
+`POST /users` ignores the key, because saving its answer would save a token. If the answer is lost, find the user in `GET /users` and replace the token.
 
 ## Users and roles
 
@@ -59,6 +65,7 @@ resource order orders owner read=any write=clerk,manager delete=manager
 
 - `read=`, `create=`, `update=`, `delete=` take roles, or `any` for every signed-in user. `write=` covers the last three. All four must be covered.
 - `owner`: each row belongs to the user who created it, in `owner_id`. Everyone else gets 404, whatever their role, and `unique` counts per owner. A `ref` to an `owner` resource accepts only the caller's own rows. Only for new tables.
+- A resource without `owner` that has a `ref` to an `owner` one shows those ids to everyone who may read it, and anyone who may update it can point the row at a row of their own. Add `owner` to it unless you want that.
 - Users are managed with `API_KEY`, which opens nothing else: `POST /users` `{"name": "Ana", "role": "clerk"}` answers `{"id": 1, "token": "..."}`, the only time the token is shown. `GET /users` lists, `POST /users/{id}/token` replaces the token, `DELETE /users/{id}/token` revokes it.
 - In a rule, add `Caller` to the needs (`needs { sql.Db, Caller }`), then use `Caller.id()` and `Caller.role() == UserRole.Manager`. Your own SQL is not limited to the caller's rows: add `AND owner_id = ${Caller.id()}`.
 

@@ -8,11 +8,15 @@ BLOOD="${BLOOD:-$HOME/.blood/bin/blood}"
 db="vein_check_$$"
 trap 'pgboxdb drop "$db" >/dev/null 2>&1 || true' EXIT
 
+# Arguments: names of the tests to run, one after the other. None means every test.
 check_app() {
+    [ $# -gt 0 ] || set -- ""
     bin/vein
     "$BLOOD" check
     pgboxdb create "$db" --ttl 1h >/dev/null
-    DATABASE_URL="$(pgboxdb url "$db")" "$BLOOD" test
+    for only; do
+        DATABASE_URL="$(pgboxdb url "$db")" "$BLOOD" test -k "$only"
+    done
     pgboxdb drop "$db" >/dev/null
 }
 
@@ -23,5 +27,5 @@ for app in full users; do
     cd "$root/tests/$app"
     rm -rf gen rules vein.lock
     cp -R "$root/bin" "$root/package.blood" "$root/package.lock" .
-    check_app
+    if [ "$app" = full ]; then check_app "generated API" "concurrent retries"; else check_app; fi
 done

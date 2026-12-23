@@ -43,7 +43,8 @@ pub service Products {
 
     @http.post(path: "/", status: 201)
     @http.body(input)
-    fn create(input: NewProduct) -> Product fails { Refused }
+    @http.headers(key: "Idempotency-Key")
+    fn create(input: NewProduct, key: str) -> Product fails { Refused }
 
     @http.put(path: "/{id}")
     @http.body(input)
@@ -75,11 +76,11 @@ pub layer ProductsSql: Products needs { sql.Db } {
         found ?? fail std.NotFound {}
     }
 
-    fn create(input: NewProduct) -> Product fails { Refused } {
+    fn create(input: NewProduct, key: str) -> Product fails { Refused } {
         validate_product(input)?
         let tx = db(try sql.Db.begin(.Immediate))?
         errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
-        let row = provide { sql.InTx(tx) } { create_product(input)? }
+        let row = provide { sql.InTx(tx) } { once_product(input, key)? }
         db(try sql.Db.commit(tx))?
         row
     }
@@ -100,6 +101,16 @@ pub layer ProductsSql: Products needs { sql.Db } {
         db(try sql.Db.commit(tx))?
         row
     }
+}
+
+// Saves the answer under its Idempotency-Key, so a retry gets it back and creates nothing.
+fn once_product(input: NewProduct, key: str) -> Product needs { sql.Db } fails { Refused } {
+    if replay(0, "products", key, std.json.encode(input))? is .Some(saved) {
+        return (try std.json.decode<Product>(saved)).ok() ?? fail Refused.Unavailable
+    }
+    let row = create_product(input)?
+    remember(0, "products", key, std.json.encode(row))?
+    row
 }
 
 // Each write runs with its rule in one transaction; update and delete hold the row lock.
