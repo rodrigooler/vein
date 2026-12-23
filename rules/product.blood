@@ -1,0 +1,17 @@
+// Business rules for products. Hand-written: bin/vein creates this file once and never touches it again.
+// Refuse with "fail Refused.Conflict" (409) or "fail Refused.Invalid" (422).
+namespace vein
+
+/// A valid input that the rules accept; the generated tests create it.
+pub fn sample_product() -> NewProduct {
+    NewProduct { name: "sample", price_cents: 1 }
+}
+
+pub fn before_create_product(_input: NewProduct) needs { sql.Db } fails { Refused } {
+}
+
+pub fn before_update_product(_old: Product, _input: NewProduct) needs { sql.Db } fails { Refused } {
+}
+
+pub fn before_delete_product(_old: Product) needs { sql.Db } fails { Refused } {
+}
