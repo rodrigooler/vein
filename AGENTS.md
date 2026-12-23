@@ -35,8 +35,9 @@ resource order orders auth
 
 Every type takes `required` and `unique`. Without `required` the field may be null or absent. `id` is automatic.
 
-Each resource answers `GET` and `POST /orders`, `GET`, `PUT` and `DELETE /orders/{id}`. `PUT` replaces the whole row. Lists return the first 100 rows.
-Status codes: 401 bad or missing key, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body.
+Each resource answers `GET` and `POST /orders`, `GET`, `PUT` and `DELETE /orders/{id}`. `PUT` replaces the whole row.
+A list answers `{"items": [...], "next": 123}` in id order: `?limit=` is 1 to 100 (default 50). Pass `next` as `?after=` for the next page; `next` is null on the last one.
+Status codes: 400 malformed query, 401 bad or missing key, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body.
 
 ## Migrations
 
@@ -71,7 +72,7 @@ pub fn before_delete_order(old: Order) needs { sql.Db } fails { Refused } {
 
 - Enum values are PascalCase in Blood: `in_transit` is `OrderStatus.InTransit`.
 - An optional field is an `Option`: `if input.note is .Some(note) { ... }`.
-- Wrap every query as above: `db(try sql"...".scalar<i64>())?`, or `.query_as<Order>()` for rows (select every column).
+- Wrap every query as above: `db(try sql"...".scalar<i64>())?`, or `.query_as<Order>()` for rows (`sql"SELECT ${cols_order()} FROM orders WHERE ..."` selects every column).
 - `${expr}` in `sql"..."` is a bound parameter, never pasted text. An enum goes as `${sql.bind(input.status)}`.
 - Overflow kills the whole server: for money use `let sum = a.checked_add(b) ?? fail Refused.Invalid` (also `checked_sub`, `checked_mul`), never `+`, `-` or `*`.
 

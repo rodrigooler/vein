@@ -23,7 +23,19 @@ test "generated API" {
                     assert made.status == 201
                     let row = made.json<Product>()?
                     assert http.call_req(http.TestReq.get("/products/${row.id}")).json<Product>()? == row
-                    assert Products.list()?.contains(row)
+                    let page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id - 1}")).json<Page<Product>>()?
+                    assert page.items.len() == 1 && page.items[0] == row && page.next == .None
+                    assert http.call_req(http.TestReq.get("/products?after=${row.id}")).json<Page<Product>>()?.items.is_empty()
+                    assert http.call_req(http.TestReq.get("/products?limit=0")).status == 422
+                    assert http.call_req(http.TestReq.get("/products?limit=1")).status == 200
+                    assert http.call_req(http.TestReq.get("/products?limit=100")).status == 200
+                    assert http.call_req(http.TestReq.get("/products?limit=101")).status == 422
+                    assert http.call_req(http.TestReq.get("/products?limit=x")).status == 400
+                    let second = http.call_req(http.TestReq.post("/products").json(input)).json<Product>()?
+                    let first_page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id - 1}")).json<Page<Product>>()?
+                    assert first_page.items.len() == 1 && first_page.items[0] == row && first_page.next == .Some(row.id)
+                    let last_page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id}")).json<Page<Product>>()?
+                    assert last_page.items.len() == 1 && last_page.items[0] == second && last_page.next == .None
                     assert http.call_req(http.TestReq.put("/products/${row.id}").json(input)).status == 200
                     assert http.call_req(http.TestReq.put("/products/9223372036854775807").json(input)).status == 404
                     assert http.call_req(http.TestReq.get("/products/abc")).status == 404

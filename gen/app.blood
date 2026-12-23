@@ -24,6 +24,13 @@ pub fn db<T: std.Clone>(move r: Result<T, sql.Error>) -> T fails { Refused } {
     }
 }
 
+/// One page of a list. Send "next" back as "after"; null means there is no more.
+@derive(std.Json, Eq, Show)
+pub struct Page<T> {
+    items: Vec<T>,
+    next: Option<i64>,
+}
+
 @derive(http.Api)
 pub service Api {
     @http.mount(path: "/products")
