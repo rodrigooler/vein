@@ -593,8 +593,8 @@ pub fn %P%.lock(id: i64) -> %P% needs { %needs% } fails { Refused } {
 }
 
 /// Writes every field. A Conflict when the row changed since it was read, so a stale copy never overwrites.
-pub fn %P%.save(row: %P%) -> %P% needs { %needs% } fails { Refused } {
-%row_checks%%save_old%    let saved = db(try sql"UPDATE %table% SET %row_sets%, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at}%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
+pub fn %P%.save(row: %P%) -> %P% needs { %save_needs% } fails { Refused } {
+%row_checks%%row_refs%%save_old%    let saved = db(try sql"UPDATE %table% SET %row_sets%, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at}%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
     %settle_old%saved ?? fail Refused.Conflict%settled%
 }
 
@@ -607,7 +607,7 @@ pub fn %P%.create(input: New%P%) -> %P% needs { %all_needs% } fails { Refused } 
 
 ADD = '''
 /// Adds "by" (negative takes away) under a row lock. Outside min and max is a Conflict.
-pub fn %P%.add_%field%(id: i64, by: i64) -> %P% needs { %needs% } fails { Refused } {
+pub fn %P%.add_%field%(id: i64, by: i64) -> %P% needs { %save_needs% } fails { Refused } {
     let row = %P%.lock(id)?
     let sum = row.%field%.checked_add(by) ?? fail Refused.Conflict
 %bounds%    row.%field% = sum
@@ -1011,16 +1011,17 @@ def body_part(f):
     return f"    {push('input.' + f['name'])}\n" if f["required"] else f"    if input.{f['name']} is .Some(v) {{ {push('v')} }}\n"
 
 
-def own_ref(f, stored=True):
+def own_ref(f, stored=True, at="input", linked=""):
     """A foreign key accepts any user's row: a missing row and a stranger's must look the same.
-    The input of an action is not stored, so no foreign key checks it."""
+    The input of an action is not stored, so no foreign key checks it.
+    "linked" is SQL that also accepts the row a reference already points to."""
     if f["type"] != "ref" or stored and not f["target"]["owner"]:
         return ""
-    mine = " AND owner_id = ${Caller.id()}" * f["target"]["owner"]
-    value = f"input.{f['name']}" if f["required"] else "v"
+    value = f"{at}.{f['name']}" if f["required"] else "v"
+    mine = f" AND (owner_id = ${{Caller.id()}}{linked})" if linked else " AND owner_id = ${Caller.id()}" * f["target"]["owner"]
     found = f'db(try sql"SELECT id FROM {f["target"]["table"]} WHERE id = ${{{value}}}{mine}".scalar_opt<i64>())?'
     body = f"if {found} is .None {{ fail Refused.Conflict }}"
-    return f"    {body}\n" if f["required"] else f"    if input.{f['name']} is .Some(v) {{ {body} }}\n"
+    return f"    {body}\n" if f["required"] else f"    if {at}.{f['name']} is .Some(v) {{ {body} }}\n"
 
 
 def compute_fn(r, f):
@@ -1035,8 +1036,10 @@ def bound(f, value):
 def helpers(r, needs, params, predicates, settle):
     """The short queries of the rules."""
     own = "sql.Db, Caller" if r["owner"] else "sql.Db"
-    common = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": own, **settle}
-    out = fill(HELPERS, all_needs=needs, scope=" AND owner_id = ${Caller.id()}" * r["owner"], save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
+    # Only an owner's row is sure to link to rows of the caller. Others keep a link that another user made.
+    row_refs = "".join(own_ref(f, at="row", linked="" if r["owner"] else f" OR id = (SELECT {f['name']} FROM {r['table']} WHERE id = ${{row.id}})") for f in r["fields"])
+    common = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": own, "save_needs": needs if row_refs else own, **settle}
+    out = fill(HELPERS, row_refs=row_refs, all_needs=needs, scope=" AND owner_id = ${Caller.id()}" * r["owner"], save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
                row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
                row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
     for f in r["fields"]:
@@ -1371,6 +1374,10 @@ def new_user(user, role):
     return f'let {user} = http.call_req(http.TestReq.post("/users").bearer("test-key").json(NewUser {{ name: "{user}", role: UserRole.{pascal(role)} }})).json<UserToken>()?'
 
 
+def signed_in(user, roles):
+    return f'provide {{ SignedIn(User {{ id: {user}.id, name: "{user}", role: UserRole.{pascal(roles[0])}, active: true }}) }}'
+
+
 def older_answer(r, resource, key, but=None):
     """Makes a saved answer look like one from before the fields that a migration can add."""
     later = "".join(f" - '{f['name']}'" for f in r["fields"] if f is not but and ("start" in f or not f["required"]))
@@ -1395,7 +1402,11 @@ def access_tests(r, roles, strict, call):
             continue
         yours = f"your_{f['target']['name']}.id"
         lines += ["{", f"    let bad = {sample_call(r)}", f"    bad.{f['name']} = {yours if f['required'] else f'.Some({yours})'}",
-                  f"    assert {call('post', path, '.json(bad)')}.status == 409", f"    assert {call('put', row, '.json(bad)')}.status == 409", "}"]
+                  f"    assert {call('post', path, '.json(bad)')}.status == 409", f"    assert {call('put', row, '.json(bad)')}.status == 409",
+                  f"    {signed_in('me', roles)} {{ assert (try {r['P']}.save({r['P']} {{ {f['name']}: bad.{f['name']}, ..row.clone() }})).err() == .Some(Refused.Conflict) }}", "}"]
+    if owned and not r["owner"]:
+        # A rule run by another user may still write the row, as long as it keeps the link.
+        lines += [f"{signed_in('you', roles)} {{ assert (try {r['P']}.save(row.clone())).is_ok() }}", put_state(r, {"name": "updated_at"}, "${row.updated_at}")]
     if not r["owner"]:
         return lines
     lines += ["assert row.owner_id == me.id",
