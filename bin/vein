@@ -868,20 +868,30 @@ pub fn before_%name%(_old: %R%%input%) needs { sql.Db } fails { Refused } {
 '''
 
 MAIN = '''
+// One line and no "blood failure" dump.
+fn give_up(message: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(message)
+    std.sys.Process.exit(1)
+}
+
 pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
 %key%        let port = (try std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080")).ok() ?? 0
-        if port < 1 || port > 65535 {
-            std.sys.Stdio.eprintln("PORT must be a number from 1 to 65535")
+        if port < 1 || port > 65535 { give_up("PORT must be a number from 1 to 65535") }
+        // Neither message repeats the URL: it holds the password.
+        let unreachable = "cannot reach the database: check DATABASE_URL and that PostgreSQL is running"
+        let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else {
+            give_up(unreachable)
             fail std.NotFound {}
         }
-        let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
         provide { sql.pg.Pooled(pool), %layers%, Api.App } {
+            // The pool connects on the first query.
+            if (try sql"SELECT 1::bigint".scalar<i64>()).is_err() { give_up(unreachable) }
             let _ = sql.migrate(migrations())?
             std.sys.Stdio.eprintln("http://localhost:${port}")
-            http.serve(port.to_u16())?
+            try { http.serve(port.to_u16())? } catch { _ => give_up("cannot listen on port ${port}: is it in use? Set PORT to another number") }
         }
     }
 }
@@ -889,8 +899,7 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
 
 MAIN_KEY = '''        let key = std.sys.Env.var("API_KEY") ?? ""
         if key.len() < 32 {
-            std.sys.Stdio.eprintln("API_KEY must have at least 32 bytes")
-            fail std.NotFound {}
+            give_up("API_KEY must have at least 32 bytes")
         }
 '''
 
