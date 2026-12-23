@@ -2382,8 +2382,13 @@ def generate():
     files = {n: (ROOT / n).read_text("utf-8-sig") for n in names if (ROOT / n).exists()}
     old = read_lock(lock.read_text()) if lock.exists() else NO_LOCK
     written = []
+    planned = plan(None, old, files)
+    # Left by another branch, a table's file would call rules that are gone.
+    for path in (ROOT / "gen").glob("*.blood"):
+        if f"gen/{path.name}" not in planned:
+            path.unlink()
     # vein.lock comes first in the plan, so an interrupted run is finished by the next one.
-    for name, text in plan(None, old, files).items():
+    for name, text in planned.items():
         path = ROOT / name
         if not path.exists() or path.read_text() != text:
             path.parent.mkdir(exist_ok=True)

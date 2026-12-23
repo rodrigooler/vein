@@ -88,6 +88,13 @@ grep -q note gen/migrations.blood || bad "the new field has no migration"
 commit more; git checkout -q "$main"
 want 0 "vein check: ok" "$vein" check
 grep -q note gen/migrations.blood && bad "gen/ kept the migration of another branch"
+git checkout -q -b crates
+printf '\n@derive(Table)\npub struct Crate { label: str, }\n' >>model.blood
+printf 'namespace app\n\npub fn Crate.before_create(input: NewCrate) {\n}\n' >rules/crate.blood
+want 0 "vein check: ok" "$vein" check
+commit crates; git checkout -q "$main"
+want 0 "vein check: ok" "$vein" check
+[ -e gen/crates.blood ] && bad "gen/ kept the table of another branch"
 git checkout -q -b other
 sed 's/^    @Table(min: 0) stock/    color: Option<str>,\n&/' model.blood >model.tmp && mv model.tmp model.blood
 want 0 "vein check: ok" "$vein" check
