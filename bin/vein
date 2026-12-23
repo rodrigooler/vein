@@ -1101,7 +1101,8 @@ def resource_file(r, needs):
         delete_rule=f"    let old = lock_{r['name']}(id)?\n{frozen}    before_delete_{r['name']}(old)?\n",
         computed="".join(f"    let {f['name']} = {compute_fn(r, f)}(input)?\n{check(f, f['name'])}" for f in computed),
         inputs="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in inputs), **settle,
-        fields="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in fields),
+        # A saved answer from before a start= field existed decodes with the value that its row got.
+        fields="".join(f"    {f['name']}: {blood_type(r, f)}{' = ' + literal(r, f, f['start']) if 'start' in f else ''},\n" for f in fields),
         params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params),
         # shortcut: only ref and unique columns have an index, add one to a filter that gets slow on a big table.
         list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], predicates=predicates,
@@ -1289,6 +1290,7 @@ def action_tests(r, a, roles, strict, call):
     if strict:
         lines += [f"let after = done.json<{r['P']}>()?", "assert after.updated_at > row.updated_at", f"assert {act('once')}.json<{r['P']}>()? == after",
                   f"assert {act('once', target=path.replace('${row.id}', '9223372036854775807'))}.status == 409"]
+        lines += older_answer(r, f"{r['table']}/{a['action']}", "once", but=f) + [f"assert {act('once')}.json<{r['P']}>()? == after"]
         if f:
             lines += [f"assert after.{f['name']} == {literal(r, f, a['to'])}", f"let _ = {call('put', path[:path.rindex('/')], forged(r))}",
                       f"assert {call('get', path[:path.rindex('/')])}.json<{r['P']}>()?.{f['name']} == {literal(r, f, a['to'])}"]
@@ -1366,6 +1368,12 @@ def keyed(key):
 
 def new_user(user, role):
     return f'let {user} = http.call_req(http.TestReq.post("/users").bearer("test-key").json(NewUser {{ name: "{user}", role: UserRole.{pascal(role)} }})).json<UserToken>()?'
+
+
+def older_answer(r, resource, key, but=None):
+    """Makes a saved answer look like one from before the fields that a migration can add."""
+    later = "".join(f" - '{f['name']}'" for f in r["fields"] if f is not but and ("start" in f or not f["required"]))
+    return [f'let _ = sql"UPDATE idempotency_keys SET response = (response::jsonb{later})::text WHERE resource = \'{resource}\' AND key = \'{key}\'".exec()?'] if later else []
 
 
 def access_tests(r, roles, strict, call):
@@ -1488,7 +1496,8 @@ def test_section(r, roles, layers, strict):
     if strict:
         lines += [f"let changed = {call('get', path + '/${row.id}')}.json<{r['P']}>()?",
                   "assert changed.created_at == row.created_at && changed.updated_at > row.updated_at",
-                  f"assert {call('post', path, '.json(input)', key='same-key')}.json<{r['P']}>()? == row"]
+                  *older_answer(r, r["table"], "same-key"), f"let replayed = {call('post', path, '.json(input)', key='same-key')}",
+                  f"assert replayed.status == 201 && replayed.json<{r['P']}>()? == row"]
     expect(call("put", path + "/9223372036854775807", ".json(input)"), 404)
     expect(call("get", path + "/abc"), 404)
     if any(f["required"] for f in from_client(r)):
