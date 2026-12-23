@@ -1,4 +1,4 @@
-namespace vein
+namespace app
 
 // The generated tests order from a new product, which has no stock yet.
 pub fn NewOrder.sample(customer_id: i64, product_id: i64) -> NewOrder needs { sql.Db } {

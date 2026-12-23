@@ -1,6 +1,6 @@
 // What scenarios.vein cannot express: the helpers that rules call, and a row lock beside an open transaction.
-// Commits its rows, so it runs alone and only against the throwaway database of "bin/vein check".
-namespace vein
+// Commits its rows, so it runs alone and only against the throwaway database of "vein check".
+namespace app
 
 struct Setup { status: u16, body: str }
 

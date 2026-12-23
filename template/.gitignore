@@ -1,5 +1,5 @@
 .blood/
 .vein/
-__pycache__/
+gen/
 *.o
-/vein
+/app

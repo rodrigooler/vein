@@ -1,0 +1,7 @@
+namespace app.model
+
+@derive(Table)
+pub struct Product {
+    name: str,
+    price_cents: i64,
+}

@@ -1,4 +1,4 @@
-namespace vein
+namespace app
 
 pub fn Product.before_restock(old: Product, input: RestockProduct) needs { sql.Db } fails { Refused } {
     let _ = Product.add_stock(old.id, input.amount)?

@@ -1,4 +1,4 @@
-namespace vein
+namespace app
 
 pub fn Order.before_call(old: Order) needs { sql.Db } fails { Refused } {
     let _ = Order.add_calls(old.id, 1)?

@@ -1,0 +1,8 @@
+// The tables of the app. "vein check" reads this file. Syntax: AGENTS.md.
+namespace app.model
+
+// @derive(Table)
+// pub struct Customer {
+//     name: str,
+//     @Table(unique: true, max: 254) email: str,
+// }

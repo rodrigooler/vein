@@ -1,0 +1,63 @@
+// Uses every feature that needs no users. check.sh generates everything else in this directory and tests it.
+namespace app.model
+
+@derive(Table) @Table(auth: true)
+pub struct Customer {
+    @Table(filter: true) name: str,
+    @Table(unique: true, max: 254) email: str,
+    @Table(filter: true) born_on: Option<Date>,
+}
+
+pub enum OrderStatus { Open, Paid, Cancelled }
+pub enum OrderSource { Web, Store }
+pub enum OrderStage { New, Packed, Sent }
+
+@derive(Table)
+@Table(auth: true, limit: "20 per customer where status=open", check: "seen_at >= sent_at; total_cents <= 1000000")
+pub struct Order {
+    @Table(filter: true) customer: Customer,
+    @Table(filter: true) status: OrderStatus,
+    @Table(filter: true) source: Option<OrderSource>,
+    @Table(filter: true, min: 1) total_cents: i64,
+    @Table(filter: true) gift: bool,
+    @Table(filter: true, min: 1, max: 99) quantity: Option<i64>,
+    @Table(filter: true) due_on: Date,
+    @Table(filter: true) sent_at: Timestamp,
+    @Table(filter: true) seen_at: Option<Timestamp>,
+    @Table(filter: true, max: 500) note: Option<str>,
+    @Table(filter: true) stage: OrderStage = .New,
+    urgent: bool = false,
+    @Table(min: 0, max: 5) calls: i64 = 0,
+    tip_cents: i64 = 0,
+}
+
+@derive(Action) @Action(change: "stage=new -> packed")
+pub struct PackOrder {}
+
+pub enum SendOrderCarrier { Air, Sea }
+
+@derive(Action) @Action(change: "stage=new,packed -> sent")
+pub struct SendOrder {
+    carrier: SendOrderCarrier,
+    @Action(min: 1, max: 50) weight: i64,
+    cost_cents: Option<i64>,
+    left_on: Date,
+    left_at: Option<Timestamp>,
+    @Action(max: 20) comment: Option<str>,
+    buyer: Customer,
+}
+
+@derive(Action)
+pub struct CallOrder {}
+
+@derive(Table)
+@Table(auth: true, check: "ends_on > starts_on; beds >= adults; children < beds", limit: "10 per customer", freeze: "held=true")
+pub struct Booking {
+    customer: Customer,
+    starts_on: Date,
+    ends_on: Date,
+    @Table(min: 1) adults: i64,
+    beds: i64,
+    children: Option<i64>,
+    held: bool,
+}

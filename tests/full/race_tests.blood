@@ -1,5 +1,5 @@
 // Commits its rows, so it runs alone and only against check.sh's throwaway database, after the generated test migrated it.
-namespace vein
+namespace app
 
 struct Answer { status: u16, body: str }
 

@@ -1,4 +1,4 @@
-# Values that bin/vein fills in by itself: dates, timestamps, unique fields and checks.
+# Values that vein fills in by itself: dates, timestamps, unique fields and checks.
 scenario filled values are valid and unique
   customer a
   customer b

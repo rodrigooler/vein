@@ -1,0 +1,47 @@
+// A shop with real rules in rules/. check.sh generates the rest and tests it.
+namespace app.model
+
+pub enum UserRole { Clerk, Manager }
+
+@derive(Table) @Table(read: "any", write: "manager")
+pub struct Product {
+    name: str,
+    price_cents: i64,
+    @Table(min: 0) stock: i64 = 0,
+}
+
+@derive(Action) @Action(roles: "manager")
+pub struct RestockProduct {
+    @Action(min: 1, max: 1000) amount: i64,
+}
+
+@derive(Table) @Table(read: "any", write: "any")
+pub struct Customer {
+    name: str,
+}
+
+pub enum OrderStatus { Open, Paid, Cancelled }
+
+@derive(Table)
+@Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled", limit: "3 per customer where status=open")
+pub struct Order {
+    @Table(filter: true) customer: Customer,
+    product: Product,
+    @Table(min: 1, max: 100) quantity: i64,
+    @Table(computed: true, min: 1) total_cents: i64,
+    @Table(filter: true) status: OrderStatus = .Open,
+}
+
+@derive(Action) @Action(change: "status=open -> paid", roles: "clerk")
+pub struct PayOrder {}
+
+@derive(Action) @Action(change: "status=open -> cancelled", roles: "any")
+pub struct CancelOrder {
+    @Action(max: 200) reason: str,
+}
+
+@derive(Table) @Table(owner: true, read: "any", write: "manager")
+pub struct Event {
+    @Table(filter: true) order: Order,
+    text: str,
+}

@@ -1,0 +1,45 @@
+// Users, roles and owned rows. check.sh generates everything else in this directory and tests it.
+namespace app.model
+
+pub enum UserRole { Clerk, Manager }
+
+@derive(Table) @Table(read: "any", write: "manager")
+pub struct Product {
+    @Table(unique: true) sku: str,
+    price_cents: i64,
+}
+
+@derive(Table) @Table(owner: true, read: "any", write: "any")
+pub struct Customer {
+    @Table(unique: true, filter: true) email: str,
+}
+
+pub enum OrderStatus { Open, Paid, Shipped }
+
+@derive(Table)
+@Table(owner: true, read: "any", create: "clerk", update: "clerk, manager", delete: "manager", freeze: "status=paid,shipped", limit: "15 per owner where status=open; 12 per customer where status=paid")
+pub struct Order {
+    @Table(filter: true) customer: Customer,
+    product: Product,
+    gift_to: Option<str>,
+    referrer: Option<Customer>,
+    @Table(filter: true) due_on: Option<Date>,
+    status: OrderStatus = .Open,
+}
+
+@derive(Action) @Action(change: "status=open -> paid", roles: "clerk")
+pub struct PayOrder {}
+
+@derive(Action) @Action(change: "status=paid,shipped -> open", roles: "any")
+pub struct ReopenOrder {
+    @Action(max: 20) reason: str,
+    old: Option<Customer>,
+}
+
+@derive(Action) @Action(roles: "manager")
+pub struct PingOrder {}
+
+@derive(Table) @Table(read: "clerk", write: "clerk")
+pub struct Ticket {
+    customer: Customer,
+}
