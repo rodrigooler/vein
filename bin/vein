@@ -139,7 +139,9 @@ def parse_resource(words, roles):
     if roles:
         need("auth" not in options, "with UserRole every table needs a user: drop auth")
     else:
-        need(not options.keys() - {"auth", "key"}, "owner, read, write and the like need an enum UserRole in the model")
+        # "any" is what a table without users already does.
+        need("owner" not in options and all(who == ["any"] for op, who in options.items() if op not in ("auth", "key")), "owner and roles need an enum UserRole in the model")
+        need("auth" not in options or not options.keys() - {"auth", "key"}, "auth asks for the shared key on every request: drop read, write and the like")
     access = {op: options.get(op, options.get("write") if op != "read" else None) for op in ("read", "create", "update", "delete")}
     missing = [op for op, who in access.items() if roles and not who]
     need(not missing, f'say who may {", ".join(missing)}: read: "any", write: "{roles[0] if roles else ""}"')
@@ -189,7 +191,7 @@ def parse_action(r, words, roles):
     if roles:
         need("roles" in options and (who == ["any"] or set(who) <= set(roles)), f'say who may {name}: @Action(roles: "any"), or roles of enum UserRole')
     else:
-        need("roles" not in options, "roles need an enum UserRole in the model")
+        need("roles" not in options or who == ["any"], "roles need an enum UserRole in the model")
     a["roles"] = [] if who in (["any"], [""]) else who
     return a
 
@@ -1787,6 +1789,14 @@ def test_section(r, roles, layers, strict):
     lines += [f'let made_{p["name"]} = http.call_req(http.TestReq.post("/{p["table"]}"){sign_in(p, "post", roles)}{keyed("same-key")}.json({sample_call(p)})).json<{p["P"]}>()?'
               for p in parents(r)]
 
+    # Room for the rules: a stock that a new row takes from, a capacity above what is taken.
+    for p in parents(r):
+        checked = [f for big, small, _ in p["checks"] for f in (big, small)]
+        room = {f["name"]: min(100 if "start" in f else 1000, f.get("max", 1000)) for f in p["fields"]
+                if f["type"] == "int" and not f["unique"] and not f["computed"] and f not in checked and ("min" in f if "start" in f else f["required"])}
+        if room:
+            lines.append(f'let _ = sql"UPDATE {p["table"]} SET {", ".join(f"{name} = {n}" for name, n in room.items())} WHERE id = ${{made_{p["name"]}.id}}".exec()?')
+
     keys = iter(range(1, 10000))
 
     def call(method, target, body="", key=None, **who):
@@ -1804,7 +1814,8 @@ def test_section(r, roles, layers, strict):
     refusable, refused = ([200], [409]) if strict else ([200, 409, 422], [409, 422])
     # Tests that create more rows need room under the limits.
     roomy = strict and all(limit["max"] >= 10 for limit in r["limits"])
-    lines += [f"let input = {sample_call(r)}", f"let made = {call('post', path, forged(r), key='same-key')}", "assert made.status == 201",
+    lines += [f"let input = {sample_call(r)}", f"let made = {call('post', path, forged(r), key='same-key')}",
+              f"assert made.status == 201 // refused by your rules? Write one they accept: pub fn New{r['P']}.sample({sample(r, from_client(r))['params']}) -> New{r['P']}",
               f"let row = made.json<{r['P']}>()?"]
     lines += [f"assert row.{f['name']} == {literal(r, f, f['start'])}" for f in r["fields"] if "start" in f]
     lines += access_tests(r, roles, roomy, call) if roles else []
@@ -2109,7 +2120,7 @@ def world_row(r, roles):
 
     def field(f):
         if f in unique:
-            return f"{f['name']}: Option<{base_type(r, f)}> = .None"
+            return f"{f['name']}: {base_type(r, f)} = " + ('""' if f["type"] == "str" else "0")
         if f in parent:
             return f"{f['name']}: i64 = 0"
         if "start" in f:
@@ -2120,7 +2131,8 @@ def world_row(r, roles):
         name, target = f["name"], f.get("target")
         if f in unique:
             low = f.get("min", 1) - 1
-            return f"{name}: x.{name}.clone() ?? " + (f'"{name}${{scene_next()}}"' if f["type"] == "str" else "scene_next()" + f" + {low}" * (low > 0))
+            empty, new = ('""', f'"{name}${{scene_next()}}"') if f["type"] == "str" else ("0", "scene_next()" + f" + {low}" * (low > 0))
+            return f"{name}: if x.{name} != {empty} {{ x.{name}{'.clone()' * (f['type'] == 'str')} }} else {{ {new} }}"
         if f in parent:
             by = f"by: scene_actor(by, \"{','.join(target['access']['create'] or roles)}\")" if roles and target["owner"] else ""
             return f"{name}: if x.{name} != 0 {{ x.{name} }} else {{ Test{target['P']} {{ {by} }}.made().id }}"
@@ -2230,7 +2242,8 @@ def selftest():
     assert refused(shop.replace("clerk boss", "clerk", 1).replace("clerk,boss delete=boss", "clerk").replace("write=boss", "write=clerk"), three), "role removed"
     assert refused(shop.replace("products read", "products owner read"), three), "owner added to a table with rows"
     assert refused(shop.replace("sales owner", "sales"), three), "owner removed"
-    assert refused(base.replace("products\n", "products owner\n")) and refused(base.replace("products\n", "products read=any\n")), "access without roles"
+    assert refused(base.replace("products\n", "products owner\n")) and refused(base.replace("products\n", "products read=clerk\n")), "access without roles"
+    assert run(base.replace("products\n", "products read=any write=any\n")) == run(base) and refused(base.replace("products\n", "products auth read=any\n")), "any is what no roles means, unless a key is asked"
     # Actions, rules and fields the client may not set.
     acts = more + "  total_cents money computed\n  stage enum(new,sent) start=new\n  action send stage from=new to=sent\n    note str required\n  freeze stage=sent\n  limit 5 per product_id where state=open\n"
     four = run(acts, edited)

@@ -2,7 +2,7 @@
 
 ## HTTP
 
-- `GET`, `POST /orders`; `GET`, `PUT`, `DELETE /orders/{id}`; `POST /orders/{id}/pay`. `PUT` replaces the whole row. An action runs with the row locked and answers the row.
+- `GET`, `POST /orders`; `GET`, `PUT`, `DELETE /orders/{id}`; `POST /orders/{id}/pay`. A create answers 201, the others 200, all with the row (`DELETE` too: the row that is gone). `PUT` replaces the whole row. An action runs with the row locked.
 - A list answers `{"items": [...], "next": 123}` in id order. `?limit=` is 1 to 100 (default 50); pass `next` as `?after=`. `filter` adds `?status=open`, or `?due_on_from=` (inclusive) and `?due_on_before=` (exclusive) on a `Date` or `Timestamp`.
 - Enum values are snake_case in JSON: `InTransit` is `"in_transit"`. A `Date` is `"2026-01-31"`, a `Timestamp` `"2026-01-31T12:00:00Z"` (UTC, up to 6 decimals, years 1678 to 2261).
 - 400 query value of the wrong type or missing `Idempotency-Key`, 401 bad key or token, 403 role, 404 unknown id, 409 duplicate, missing reference, row still referenced or reused `Idempotency-Key`, 422 invalid body, date, `limit` or unknown list parameter.

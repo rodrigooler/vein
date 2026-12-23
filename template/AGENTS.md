@@ -95,17 +95,12 @@ pub fn Order.before_cancel(old: Order, input: CancelOrder) needs { sql.Db } fail
 pub fn Product.before_restock(old: Product, input: RestockProduct) needs { sql.Db } fails { Refused } {
     let _ = Product.add_stock(old.id, input.amount)?
 }
-
-/// A new order that the rules accept, for the generated tests: only when the default one is refused.
-pub fn NewOrder.sample(product_id: i64) -> NewOrder needs { sql.Db } {
-    let _ = (try Product.add_stock(product_id, 100)).ok()
-    NewOrder { product_id, quantity: 1 }
-}
 ```
 
 - Refuse with `fail Refused.Conflict` (409), `Refused.Invalid` (422) or `Refused.Forbidden` (403): everything the request wrote is undone, side effects included. `old` is locked. A side effect of a create usually needs its opposite in update and delete.
 - A rule that only looks at `input` drops `needs { sql.Db }`: it is pure and costs no transaction. Move calculations to small pure functions.
 - Overflow kills the server: `a.checked_add(b) ?? fail Refused.Invalid` on money, also `checked_sub`, `checked_mul`.
+- The generated API test sends its own valid order. Only when your rules refuse it, write `pub fn NewOrder.sample(product_id: i64) -> NewOrder`, with one they accept.
 
 | Helper | |
 |---|---|
@@ -156,8 +151,8 @@ test "a paid order is frozen and private" {
 ```
 
 - Each test with `Fresh` starts with empty tables. Test every rule: what it does, what it refuses, and two at once when it guards a number.
-- `TestOrder { field: value }`: what you leave out is valid, and a missing parent is made. A field with a starting value can be set here. `.made()` creates it and gives the row, `.call()` is only the request.
-- Requests: `o.http_get()`, `o.http_put()`, `o.http_delete()`, `o.http_<action>(input)`. Then `.status()`, `.answer().body`, `.times(8)`, `.by(user)`, or `.key("k")` to send the same request again. `TestCall.together(calls)` sends different ones at once.
+- `TestOrder { field: value }`: what you leave out is valid, and a missing parent is made. A field with a starting value can be set here. A `unique` field gets a new value unless you set it. `.made()` creates it and gives the row, `.call()` is only the request.
+- Requests: `o.http_get()`, `o.http_put()`, `o.http_delete()`, `o.http_pay()`, or `o.http_cancel(CancelOrder { ... })` when the action has fields. A create answers 201, the others 200 with the row. Then `.status()`, `.answer().body`, `.times(8)`, `.by(user)`, or `.key("k")` to send the same request again. `TestCall.together(calls)` sends different ones at once.
 - Who sends: the owner of the row if the role allows it, else a user with an allowed role.
 - `o.now()` reads the row, `Order.all()` every row. To change a row: `..o.now()`, because `..o` would consume `o`.
 - A pure function needs only `test "x" { assert f(2) == 4 }`.

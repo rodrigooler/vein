@@ -64,7 +64,7 @@ echo "$out" | grep -qF "scenarios_tests.blood:7: assert i.http_take().status() =
 echo "$out" | grep -qF "last request: POST /items/1/take" || bad "a failed scenario does not show its last request"
 scenario 'let _ = TestItem { stock: -1 }.made()'
 want 1 "answered 422" "$vein" check
-scenario 'assert TestItem { name: .Some("pen") }.call().times(3) == "3x201"'
+scenario 'assert TestItem { name: "pen" }.call().times(3) == "3x201"'
 want 1 '"1x201 2x409" != "3x201"' "$vein" check
 scenario 'assert i.now().stok == 0'
 want 1 "scenarios_tests.blood:7" "$vein" check

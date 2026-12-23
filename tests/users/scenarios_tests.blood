@@ -5,7 +5,7 @@ test "a user sees and changes only their own orders" {
     provide { Fresh } {
         let ana = test_user(.Clerk)
         let bia = test_user(.Clerk)
-        let p = TestProduct { sku: .Some("pen"), price_cents: 250 }.made()
+        let p = TestProduct { sku: "pen", price_cents: 250 }.made()
         let o = TestOrder { product_id: p.id, due_on: .Some("2026-03-01"), by: ana }.made()
         assert o.owner_id == ana && o.due_on == .Some("2026-03-01")
         assert o.http_get().by(ana).status() == 200
@@ -45,8 +45,8 @@ test "only a clerk pays, and a test can start from a paid order" {
 
 test "a duplicate is refused, and a retry is not one" {
     provide { Fresh } {
-        assert TestProduct { sku: .Some("pen") }.call().status() == 201
-        assert TestProduct { sku: .Some("pen") }.call().status() == 409
+        assert TestProduct { sku: "pen" }.call().status() == 201
+        assert TestProduct { sku: "pen" }.call().status() == 409
         let other = TestProduct {}.call().key("same")
         assert other.status() == 201 && other.status() == 201
         assert Product.all().len() == 2
