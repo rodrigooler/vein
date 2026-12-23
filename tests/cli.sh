@@ -54,21 +54,20 @@ git init -q . && git add -A
 out="$(git ls-files | tr '\n' ' ')"
 [ "$out" = ".gitattributes .gitignore AGENTS.md model.blood package.blood package.lock rules/item.blood vein.lock " ] || bad "files in git"
 
-: >scenarios.vein
-want 1 "scenarios.vein: no scenario" "$vein" check
-printf '# todo\n' >scenarios.vein
-want 1 "scenarios.vein: no scenario" "$vein" check
-printf 'scenario nothing\n\nscenario x\n  item\n' >scenarios.vein
-want 1 "scenarios.vein:1: scenario 'nothing' has no step" "$vein" check
-printf 'scenario take\n  item i stock=1\n  take i\n  expect i stock=0\n  take i -> 409\n' >scenario.vein
-rm scenarios.vein
-want 1 "scenario.vein is not read: rename it to scenarios.vein" "$vein" check
-mv scenario.vein scenarios.vein
-{ printf '\357\273\277'; cat scenarios.vein; } >bom.tmp && mv bom.tmp scenarios.vein
+scenario() { printf 'namespace app\n\ntest "take" {\n    provide { Fresh } {\n        let i = TestItem { stock: 1 }.made()\n        assert i.http_take().status() == 200 && i.now().stock == 0\n        %s\n    }\n}\n' "$1" >scenarios_tests.blood; }
+scenario 'assert i.http_take().status() == 409'
 want 0 "vein check: ok (1 scenario)" "$vein" check
-printf 'scenario race\n  parallel 3 item name=pen -> 3x201\n' >scenarios.vein
-want 1 "expected 3x201, got 1x201 2x409" "$vein" check
-rm scenarios.vein
+scenario 'assert i.http_take().status() == 200'
+want 1 "409 != 200" "$vein" check
+echo "$out" | grep -qF "scenarios_tests.blood:7: assert i.http_take().status() == 200" || bad "a failed scenario does not show its line"
+echo "$out" | grep -qF "last request: POST /items/1/take" || bad "a failed scenario does not show its last request"
+scenario 'let _ = TestItem { stock: -1 }.made()'
+want 1 "answered 422" "$vein" check
+scenario 'assert TestItem { name: .Some("pen") }.call().times(3) == "3x201"'
+want 1 '"1x201 2x409" != "3x201"' "$vein" check
+scenario 'assert i.now().stok == 0'
+want 1 "scenarios_tests.blood:7" "$vein" check
+rm scenarios_tests.blood
 
 # The server of an app, without a database and on a taken port. The URL goes by environment only.
 want 0 "" "$vein"

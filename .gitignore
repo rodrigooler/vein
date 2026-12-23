@@ -1,10 +1,8 @@
 .blood/
 .vein/
 __pycache__/
-# Test apps hold their spec, scenarios, hand-written rules and Blood tests. check.sh writes everything else.
+# Test apps hold their model, rules and tests. check.sh writes everything else.
 /tests/*/*
 !/tests/*/model.blood
-!/tests/*/scenarios.vein
+!/tests/*/*_tests.blood
 !/tests/*/rules
-!/tests/shop/shop_tests.blood
-!/tests/full/race_tests.blood

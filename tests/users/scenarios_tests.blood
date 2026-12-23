@@ -1,0 +1,54 @@
+// Roles, named users and every kind of request.
+namespace app
+
+test "a user sees and changes only their own orders" {
+    provide { Fresh } {
+        let ana = test_user(.Clerk)
+        let bia = test_user(.Clerk)
+        let p = TestProduct { sku: .Some("pen"), price_cents: 250 }.made()
+        let o = TestOrder { product_id: p.id, due_on: .Some("2026-03-01"), by: ana }.made()
+        assert o.owner_id == ana && o.due_on == .Some("2026-03-01")
+        assert o.http_get().by(ana).status() == 200
+        assert o.http_get().by(bia).status() == 404
+        assert Order { gift_to: .Some("Rui"), owner_id: bia, ..o.now() }.http_put().by(ana).status() == 200
+        assert o.now().gift_to == .Some("Rui") && o.now().owner_id == ana
+        assert o.http_delete().by(ana).status() == 403
+        assert o.http_delete().status() == 404
+    }
+}
+
+test "a missing parent is made for the same owner" {
+    provide { Fresh } {
+        let ana = test_user(.Clerk)
+        let o = TestOrder { by: ana }.made()
+        let c = Customer.all()[0].clone()
+        assert o.customer_id == c.id && c.owner_id == ana
+        // A given parent decides who creates.
+        assert TestOrder { customer_id: c.id }.made().owner_id == ana
+    }
+}
+
+test "only a clerk pays, and a test can start from a paid order" {
+    provide { Fresh } {
+        let o = TestOrder {}.made()
+        assert o.http_pay().by(test_user(.Manager)).status() == 403
+        assert o.http_pay().status() == 200
+        assert o.now().status == OrderStatus.Paid
+        assert o.http_reopen(ReopenOrder { reason: "oops" }).status() == 200
+        assert o.now().status == OrderStatus.Open
+        let shipped = TestOrder { status: OrderStatus.Shipped }.made()
+        assert shipped.status == OrderStatus.Shipped
+        assert shipped.http_ping().status() == 404
+        assert shipped.http_pay().status() == 409
+    }
+}
+
+test "a duplicate is refused, and a retry is not one" {
+    provide { Fresh } {
+        assert TestProduct { sku: .Some("pen") }.call().status() == 201
+        assert TestProduct { sku: .Some("pen") }.call().status() == 409
+        let other = TestProduct {}.call().key("same")
+        assert other.status() == 201 && other.status() == 201
+        assert Product.all().len() == 2
+    }
+}

@@ -1,0 +1,42 @@
+// Values that vein fills in by itself: dates, timestamps, unique fields and checks.
+namespace app
+
+test "filled values are valid and unique" {
+    provide { Fresh } {
+        let a = TestCustomer {}.made()
+        let b = TestCustomer {}.made()
+        assert a.email != b.email
+        let _ = TestBooking { customer_id: a.id, beds: 3, adults: 3 }.made()
+        let o = TestOrder { customer_id: a.id, seen_at: .Some("2026-05-01T10:00:00Z"), calls: 2 }.made()
+        assert o.total_cents == 1 && o.stage == OrderStage.New && o.calls == 2
+        assert o.seen_at == .Some("2026-05-01T10:00:00.000000Z")
+        assert o.http_call().status() == 200
+        assert o.now().calls == 3
+        let send = SendOrder { weight: 2, buyer_id: b.id, ..SendOrder.sample(b.id) }
+        assert o.http_send(send).status() == 200
+        assert o.now().stage == OrderStage.Sent
+    }
+}
+
+test "concurrent retries create one row" {
+    provide { Fresh } {
+        let c = TestCustomer {}.made()
+        // A refused create gives its key back.
+        assert TestOrder { customer_id: 9223372036854775807 }.call().key("race").status() == 409
+        assert TestOrder { customer_id: c.id }.call().key("race").times(8) == "8x201"
+        assert Order.all().len() == 1
+
+        // Written by hand: a null for each absent field would make a retry fail after the next field is added.
+        let sent = "customer_id=${c.id}\ndue_on=\"2026-01-31\"\ngift=false\nsent_at=\"2026-01-31T12:00:00Z\"\nstatus=\"open\"\ntotal_cents=1\n"
+        let hash = std.enc.hex_32(std.crypto.sha256(sent))
+        assert sql"SELECT body_hash FROM idempotency_keys WHERE resource = 'orders' AND key = 'race'".scalar<str>()? == hash
+    }
+}
+
+test "a limit holds when requests come together" {
+    provide { Fresh } {
+        let c = TestCustomer {}.made()
+        for _ in 0..9 { let _ = TestBooking { customer_id: c.id }.made() }
+        assert TestBooking { customer_id: c.id }.call().times(8) == "1x201 7x409"
+    }
+}

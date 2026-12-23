@@ -1,31 +1,12 @@
-// What scenarios.vein cannot express: the helpers that rules call, and a row lock beside an open transaction.
-// Commits its rows, so it runs alone and only against the throwaway database of "vein check".
+// The helpers that rules call, and a row lock beside an open transaction.
 namespace app
 
-struct Setup { status: u16, body: str }
-
-fn create(url: str, token: str, path: str, body: str) -> Setup
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return Setup { status: 0, body: "" } }
-    defer pool.close()
-    provide { sql.pg.Pooled(pool), UsersSql, ApiLive("test-key"), Api.App } {
-        let res = http.call_req(http.TestReq.post(path).bearer(token).header("Idempotency-Key", body).body_json(body))
-        Setup { status: res.status, body: (try res.body_text()).ok() ?? "" }
-    }
-}
-
 test "shop helpers" {
-    provide { std.sys.Host } {
-        let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
-        let ana = std.json.decode<UserToken>(create(url, "test-key", "/users", std.json.encode(NewUser { name: "Ana", role: UserRole.Manager })).body)?
-        let clerk = std.json.decode<UserToken>(create(url, "test-key", "/users", std.json.encode(NewUser { name: "Bia", role: UserRole.Clerk })).body)?
-        let product = std.json.decode<Product>(create(url, ana.token, "/products", "{\"name\":\"pen\",\"price_cents\":250}").body)?
-        assert create(url, ana.token, "/products/${product.id}/restock", "{\"amount\":100}").status == 200
-        let customer = std.json.decode<Customer>(create(url, clerk.token, "/customers", "{\"name\":\"Caio\"}").body)?
-
-        let pool = sql.pg.Pool.open_url(url)?
-        defer pool.close()
-        provide { sql.pg.Pooled(pool), SignedIn(User { id: clerk.id, name: "Bia", role: UserRole.Clerk, active: true }) } {
+    provide { Fresh } {
+        let clerk = test_user(.Clerk)
+        let product = TestProduct { stock: 100 }.made()
+        let customer = TestCustomer {}.made()
+        provide { SignedIn(User { id: clerk, name: "Bia", role: UserRole.Clerk, active: true }) } {
             let first = Order.create(NewOrder { customer_id: customer.id, product_id: product.id, quantity: 2 })?
             let second = Order.create(NewOrder { customer_id: customer.id, product_id: product.id, quantity: 1 })?
             assert Product.find(product.id)?.stock == 97
@@ -48,23 +29,22 @@ test "shop helpers" {
             let _ = Event.create(NewEvent { order_id: first.id, text: "kept" })?
         }
         // A rule may lock a row that a new order already references: otherwise two such orders deadlock.
-        let other = sql.pg.Pool.open_url(url)?
+        let other = sql.pg.Pool.open_url(Scene.url())?
         defer other.close()
         let inserting = provide { sql.pg.Pooled(other) } { sql.Db.begin(.Immediate)? }
         provide { sql.pg.Pooled(other), sql.InTx(inserting) } {
-            let _ = sql"INSERT INTO orders(owner_id, customer_id, product_id, quantity, total_cents) VALUES(${clerk.id}, ${customer.id}, ${product.id}, 1, 1)".exec()?
+            let _ = sql"INSERT INTO orders(owner_id, customer_id, product_id, quantity, total_cents) VALUES(${clerk}, ${customer.id}, ${product.id}, 1, 1)".exec()?
         }
-        provide { sql.pg.Pooled(pool) } {
-            let locking = sql.Db.begin(.Immediate)?
-            provide { sql.InTx(locking) } {
-                let _ = sql"SET LOCAL lock_timeout = '2s'".exec()?
-                assert (try Product.lock(product.id)).is_ok()
-            }
-            sql.Db.rollback(locking)?
+        let locking = sql.Db.begin(.Immediate)?
+        provide { sql.InTx(locking) } {
+            let _ = sql"SET LOCAL lock_timeout = '2s'".exec()?
+            assert (try Product.lock(product.id)).is_ok()
         }
+        sql.Db.rollback(locking)?
         provide { sql.pg.Pooled(other) } { sql.Db.rollback(inserting)? }
         // Another user's rows do not exist for the helpers.
-        provide { sql.pg.Pooled(pool), SignedIn(User { id: ana.id, name: "Ana", role: UserRole.Manager, active: true }) } {
+        let ana = test_user(.Manager)
+        provide { SignedIn(User { id: ana, name: "Ana", role: UserRole.Manager, active: true }) } {
             assert (try Order.find(1)).err() == .Some(Refused.Conflict)
             assert (try Order.lock(1)).err() == .Some(Refused.Conflict)
             assert Order.count(OrderFilter { customer_id: .Some(customer.id) })? == 0

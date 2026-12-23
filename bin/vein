@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""model.blood and scenarios.vein -> plain Blood in gen/. Run it in the directory of an app. Syntax: template/AGENTS.md."""
+"""model.blood -> plain Blood in gen/. Run it in the directory of an app. Syntax: template/AGENTS.md."""
 import collections
 import contextlib
 import fcntl
@@ -39,10 +39,10 @@ freeze from full grant group having ilike in initially inner intersect into is i
 limit localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary
 references returning right select session_user similar some symmetric system_user table tablesample then to trailing
 true union unique user using variadic verbose when where window with
-id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle idempotency_keys""".split())
+id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle idempotency_keys by""".split())
 # Action names that would clash with a generated function or path.
 TAKEN = BLOOD_WORDS | set("list get create update delete remove once lock settle handle new str int money bool date timestamp enum ref".split())
-TYPES = "Api ApiLive ScenarioCall ScenarioAnswer Page Refused Self Vec Option Result Map Set Box Copy Eq Show".split()
+TYPES = "Api ApiLive Scene Fresh FreshLive TestWorld TestCall TestAnswer Page Refused Self Vec Option Result Map Set Box Copy Eq Show".split()
 
 
 class SpecError(Exception):
@@ -277,7 +277,7 @@ def parse(text, where=None):
             else:
                 r, action = parse_resource(words, roles), None
                 resources.append(r)
-                new_types = [r["P"], "New" + r["P"], r["S"], r["S"] + "Sql", r["S"] + "Query"]
+                new_types = [r["P"], "New" + r["P"], "Test" + r["P"], r["S"], r["S"] + "Sql", r["S"] + "Query"]
             for t in new_types:
                 need(t not in types, f"generated type name {t} is taken: rename this")
                 types.add(t)
@@ -1159,15 +1159,12 @@ fn text_of(n: u64) -> str {
     s
 }
 %acting%
-// One test on purpose: sql.migrate assumes a single migrator. Every section rolls back.
+// Every section rolls back.
 test "generated API" {
     provide { std.sys.Host } {
-        let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
-        let pool = sql.pg.Pool.open_url(url)?
+        let pool = scene_open(scene_url()?)?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
-            let _ = sql.migrate(migrations())?
-            assert provide { std.tasks.PoolTasks } { run_scenarios(url) }
 %sections%        }
     }
 }
@@ -1477,7 +1474,8 @@ def sample(r, fields, checks=()):
         first = datetime(2026, 1, 31, 12)
         return {"bool": lambda: "false", "date": lambda: f'"{first + timedelta(days=n):%Y-%m-%d}"', "timestamp": lambda: f'"{first + timedelta(hours=n):%Y-%m-%dT%H:%M:%SZ}"',
                 "ref": lambda: f["name"], "enum": lambda: f"{base_type(r, f)}.{pascal(f['args'][0])}"}[f["type"]]()
-    return {"params": ", ".join(f"{f['name']}: i64" for f in must if f["type"] == "ref"), "sample": ", ".join(f"{f['name']}: {value(f)}" for f in must)}
+    values = {f["name"]: value(f) for f in must}
+    return {"params": ", ".join(f"{f['name']}: i64" for f in must if f["type"] == "ref"), "sample": ", ".join(f"{k}: {v}" for k, v in values.items()), "values": values}
 
 
 def sample_call(r):
@@ -1868,7 +1866,7 @@ def test_section(r, roles, layers, strict):
     return section(r["table"], layers, lines)
 
 
-def plan(spec, lock, files, scenarios=None):
+def plan(spec, lock, files):
     """Pure: (spec text or None to read the model files, old lock, existing files) -> files to write. Raises before anything is written."""
     where = None
     if spec is None:
@@ -1909,447 +1907,100 @@ def plan(spec, lock, files, scenarios=None):
         untouched = not any(p["sampled"] or [n for n in p["rules"] if n.startswith("compute_") or n in ("before_create", "before_update", "before_delete")] for p in parents(r) + [r])
         sections += test_section(r, roles, layers_in_tests, untouched)
     out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
-    out["gen/scenarios.blood"] = scenarios_file([] if scenarios is None else parse_scenarios(scenarios, resources, roles), resources, roles, layers_in_tests)
+    out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests)
     out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file()
     out["gen/main.blood"] = HEAD + fill(MAIN, layers=layers + "(key)" * auth, key=MAIN_KEY * auth)
     return out
 
 
-# ---- scenarios ----
+# ---- test helpers ----
 
-TOKENS = re.compile(r'#.*|(?:!?[a-z0-9_]+=)?"(?:[^"\\]|\\.)*"|[^\s#]+')
+WORLD = '''
+/// One request. Sent again it is a new request, unless you give it a key.
+pub struct TestCall { method: str, path: str, body: str = "", key: str = "", user: i64 = 0 }
 
+@derive(Eq, Show)
+pub struct TestAnswer { status: u16, body: str }
 
-def lit(parts):
-    """A Blood str literal. A tuple is an expression to interpolate."""
-    return '"%s"' % "".join("$" + "{%s}" % p[0] if isinstance(p, tuple) else json.dumps(p, ensure_ascii=False)[1:-1].replace("$", "\\$") for p in parts)
+pub service Scene { fn url() -> str }
 
+/// What a test function of your own needs.
+pub bundle TestWorld = { Scene, sql.Db, std.test.Asserts, std.tasks.Tasks, std.sys.Stdio, %net% }
 
-def choose(kind, name, valid):
-    need(name in valid, f"unknown {kind} {name!r}: use {', '.join(valid) or 'none declared above'}")
-    return valid[name]
+/// The app with an empty database%signed_in%. Tests that provide it take turns.
+pub layer Fresh = { std.sys.Host, std.tasks.PoolTasks, FreshLive }
 
+pub layer FreshLive: Scene, sql.Db needs { std.sys.Env, %net% } fails { std.NotFound, sql.Error } {
+    let to: str = scene_url()?
+    let pool: sql.pg.Pool = scene_open(to)?
+    defer sql.pg.Pool.close(move pool)
 
-def assignments(words):
-    out = {}
-    for word in words:
-        key, eq, value = word.partition("=")
-        need(eq and key not in out, f"expected field=value once, got {word!r}")
-        out[key] = value
-    return out
+    fn url() -> str { to.clone() }
+    fn dialect() -> sql.Dialect { .Postgres }
+%db%}
 
+fn scene_url() -> str needs { std.sys.Env } fails { std.NotFound } {
+    std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
+}
 
-def field_named(fields, name):
-    """"product" stands for the ref field product_id."""
-    valid = {f["name"]: f for f in fields}
-    valid.update({f["name"][:-3]: f for f in fields if f["type"] == "ref" and f["name"][:-3] not in valid})
-    return choose("field", name, valid)
-
-
-class Scenario:
-    def __init__(self, name, line, resources, roles):
-        self.name, self.line, self.roles = name, line, roles
-        self.resources = {r["name"]: r for r in resources}
-        self.actions = {a["action"] for r in resources for a in r["actions"]}
-        self.code, self.users, self.rows, self.latest = [], {}, {}, {}
-        self.count, self.previous = 0, None
-
-    def next(self):
-        self.count += 1
-        return self.count
-
-    def fail(self, message):
-        """A Blood statement that ends the scenario with this message."""
-        return "return " + lit([f"scenarios.vein:{self.line}: scenario '{self.name}': "] + message)
-
-    def user(self, who):
-        need(self.roles, "as and user need an enum UserRole in the model")
-        if who not in self.users:
-            choose("user or role", who, {**self.users, **{role: role for role in self.roles}})
-            self.users[who] = {"var": f"user_{who}", "role": who, "name": who}
-        return self.users[who]
-
-    def actor(self, allowed, creator=None, explicit=None):
-        if not self.roles or explicit:
-            return explicit
-        if creator and (not allowed or creator["role"] in allowed):
-            return creator
-        return self.user((allowed or self.roles)[0])
-
-    def row(self, name):
-        row = choose("name", name, self.rows)
-        need(row["var"], f"{name!r} was never created: line {row['line']} expects a refusal")
-        return row
-
-    def value(self, f, text):
-        """The JSON of a value as parts of a str. A quoted value is sent as a string, whatever the type."""
-        if text == "null":
-            return ["null"]
-        if text.startswith('"'):
-            try:
-                value = json.loads(text)
-            except ValueError:
-                raise SpecError(f"bad string {text}") from None
-        elif f["type"] == "ref" and not re.fullmatch(r"-?[0-9]+", text):
-            row = self.row(text)
-            need(row["r"] is f["target"], f"{f['name']} takes a {f['target']['name']}, {text!r} is a {row['r']['name']}")
-            return [(row["var"] + ".id",)]
-        elif f["type"] in ("int", "money", "ref"):
-            need(re.fullmatch(r"-?[0-9]+", text), f"{f['name']} takes a number, not {text!r}")
-            return [text]
-        elif f["type"] == "bool":
-            need(text in ("true", "false"), f"{f['name']} takes true or false, not {text!r}")
-            return [text]
-        elif f["type"] == "enum":
-            need(text in f["args"], f"unknown value {text!r} of {f['name']}: use {', '.join(f['args'])}")
-            value = text
-        else:
-            value = text
-        return [json.dumps(value, ensure_ascii=False)]
-
-    def auto(self, f, given, checks):
-        """A valid value for a required field that the line leaves out, unique when the field is."""
-        n = self.next()
-        if f["type"] == "str":
-            text = f"{f['name']}{n}" if f["unique"] else "sample"
-            return [json.dumps(text.ljust(f["min"], "x")[-f["max"]:] if f["unique"] else text[:f["max"]].ljust(f["min"], "x"))]
-        if f["type"] == "bool":
-            return ["false"]
-        if f["type"] == "enum":
-            return [json.dumps(f["args"][(n - 1) % len(f["args"]) if f["unique"] else 0])]
-        low = max(f.get("min", 1), min(1, f.get("max", 1))) if f["type"] in ("int", "money") else 0
-        value = low + (n - 1 if f["unique"] else 0)
-        # A check against a value on the line, or against another automatic one.
-        for big, small, strict in checks:
-            other, step = (small, strict) if big is f else (big, -strict) if small is f else (None, 0)
-            text = given.get(other["name"], "").strip('"') if other else ""
-            if re.fullmatch(r"-?[0-9]+", text):
-                value = int(text) + step
-            elif other and re.match(r"\d{4}-", text):
-                day = datetime.fromisoformat(text.replace("Z", "+00:00")) + (timedelta(days=step) if f["type"] == "date" else timedelta(hours=step))
-                return [json.dumps(f"{day:%Y-%m-%d}" if f["type"] == "date" else f"{day:%Y-%m-%dT%H:%M:%SZ}")]
-            elif other and big is f:
-                value += strict
-        if f["type"] in ("int", "money"):
-            return [str(value)]
-        first = datetime(2026, 1, 31, 12)
-        return [json.dumps(f"{first + timedelta(days=value):%Y-%m-%d}" if f["type"] == "date" else f"{first + timedelta(hours=value):%Y-%m-%dT%H:%M:%SZ}")]
-
-    def send(self, call, status, answer):
-        self.code += [f"let {answer} = scenario_send(url, {call})",
-                      f"if {answer}.status != {status} {{ {self.fail([f'expected status {status}, got ', (answer + '.status',), ' ', (answer + '.body',)])} }}"]
-
-    def call(self, method, path, body, key, user):
-        token = f"{user['var']}.token.clone()" if user else '"test-key"'
-        return f'ScenarioCall {{ method: "{method}", path: {lit(path)}, body: {lit(body) if body else chr(34) * 2}, key: {lit([key])}, token: {token} }}'
-
-    def body(self, inputs):
-        parts = ["{"]
-        for i, (name, value) in enumerate(inputs.items()):
-            parts += ["," * bool(i) + json.dumps(name) + ":"] + value
-        return parts + ["}"]
-
-    def decode(self, type_name, answer):
-        var = f"v{self.next()}"
-        self.code.append(f"let Result.Ok({var}) = (try std.json.decode<{type_name}>({answer}.body)) else {{ {self.fail(['the answer is not a ' + type_name])} }}")
-        return var
-
-    def wanted(self, r, name, text):
-        """-> (field, the JSON a row must hold, as parts of a str)"""
-        if name == "owner":
-            need(r["owner"], f"{r['name']} has no owner")
-            return OWNER, [(self.user(text)["var"] + ".id",)]
-        f = field_named([OWNER] * r["owner"] + r["fields"], name)
-        want = self.value(f, text)
-        if f["type"] == "timestamp" and want[0] != "null":
-            # The server answers with six decimals.
-            want = [re.sub(r'(T\d\d:\d\d:\d\d)(?:\.(\d*))?Z', lambda m: f"{m[1]}.{(m[2] or ''):0<6}Z", want[0])]
-        return f, want
-
-    def expect_fields(self, r, var, wanted):
-        for name, text in wanted.items():
-            f, want = self.wanted(r, name, text)
-            got = f"std.json.encode({var}.{f['name']})"
-            self.code.append(f"if {got} != {lit(want)} {{ {self.fail([f'expected {name}='] + want + [f', got {name}=', (got,)])} }}")
-
-    def inputs(self, fields, given, forged, checks, user, resource):
-        """The body of a create or an action. -> (fields to send, owner of a referenced row)"""
-        inputs, creator = {}, None
-        by_name = {}
-        for name, text in given.items():
-            f = field_named(fields, name)
-            by_name[f["name"]] = text
-        for f in fields:
-            text = by_name.get(f["name"])
-            if f["type"] == "ref" and (text == "new" or text is None and f["required"]):
-                target = f["target"]
-                found = None if text == "new" else self.latest.get((target["name"], user["name"] if user and target["owner"] else None))
-                row = found or self.make(target, user)
-                inputs[f["name"]] = [(row["var"] + ".id",)]
-                creator = creator or (row["user"] if target["owner"] else None)
-            elif text is not None:
-                inputs[f["name"]] = self.value(f, text)
-                if f["type"] == "ref" and f["target"]["owner"] and text in self.rows:
-                    creator = creator or self.rows[text]["user"]
-            elif f["required"]:
-                inputs[f["name"]] = self.auto(f, by_name, checks)
-        for name, text in forged.items():
-            if name == "owner_id":
-                inputs[name] = [(self.user(text)["var"] + ".id",)]
-                continue
-            f = next((f for f in resource["fields"] if f["name"] == name), {"name": name, "type": "str"})
-            inputs[name] = self.value(f, text)
-        return inputs, creator
-
-    def plain(self, r, given):
-        for name in given:
-            f = next((f for f in r["fields"] if f["name"] == name), None)
-            need(not f or f in from_client(r), f"{name} is set by the rules: 'set <name> {name}=value' prepares it, '!{name}=value' sends a forged value")
-
-    def create(self, r, given, forged, explicit, key=None):
-        """-> (Call, inputs, user)"""
-        self.plain(r, given)
-        user = explicit
-        inputs, creator = self.inputs(from_client(r), given, forged, r["checks"], user, r)
-        user = self.actor(r["access"]["create"], creator, explicit)
-        key = f"k{self.next()}" if key is None else key
-        return self.call("POST", ["/" + r["table"]], self.body(inputs), key, user), inputs, user
-
-    def make(self, r, explicit):
-        """A parent that the line did not name."""
-        if explicit and r["access"]["create"] and explicit["role"] not in r["access"]["create"]:
-            explicit = None
-        call, inputs, user = self.create(r, {}, {}, explicit)
-        answer = f"a{self.next()}"
-        self.send(call, 201, answer)
-        row = {"r": r, "var": self.decode(r["P"], answer), "inputs": inputs, "user": user, "line": self.line}
-        self.latest[r["name"], user["name"] if user and r["owner"] else None] = row
-        return row
-
-    def request(self, words, explicit):
-        """One request of a line -> what to send and what a success means. Called once per parallel request."""
-        verb, rest = words[0], words[1:]
-        forged = assignments([w[1:] for w in rest if w.startswith("!")])
-        rest = [w for w in rest if not w.startswith("!")]
-        name = rest.pop(0) if rest and "=" not in rest[0] else None
-        given = assignments(rest)
-        key = given.pop("key", None)
-        if key is not None:
-            key = key.strip('"')
-        if verb in self.resources:
-            r = self.resources[verb]
-            need(not name or name not in self.rows and name not in ("new", "null") and name not in self.roles and re.fullmatch(r"[a-z_][a-z0-9_]*", name),
-                 f"{name!r} is taken or not a name: use another")
-            call, inputs, user = self.create(r, given, forged, explicit, key)
-            return {"call": call, "r": r, "ok": 201, "name": name, "inputs": inputs, "user": user, "create": True}
-        if verb not in ("update", "delete", "get") and verb not in self.actions:
-            choose("request", verb, dict.fromkeys(list(self.resources) + sorted(self.actions) + ["update", "delete", "get", "retry", "set", "expect", "parallel", "user"]))
-        need(name, f"{verb} needs the name of a row")
-        row = self.row(name)
-        r = row["r"]
-        path = ["/" + r["table"] + "/", (row["var"] + ".id",)]
-        out = {"r": r, "ok": 200, "name": None, "row": row, "inputs": None, "create": False}
-        if verb in ("get", "delete"):
-            need(not given and not forged and key is None, f"{verb} takes only a name")
-            user = self.actor(r["access"]["read" if verb == "get" else "delete"], row["user"], explicit)
-            method = verb.upper()
-            return {**out, "call": self.call(method, path, None, "", user), "user": user}
-        if verb == "update":
-            need(key is None, "update takes no key")
-            self.plain(r, given)
-            inputs = dict(row["inputs"])
-            for field, text in given.items():
-                f = field_named(from_client(r), field)
-                inputs[f["name"]] = self.value(f, text)
-            for field, text in forged.items():
-                f = next((f for f in r["fields"] if f["name"] == field), {"name": field, "type": "str"})
-                inputs[field] = [(self.user(text)["var"] + ".id",)] if field == "owner_id" else self.value(f, text)
-            user = self.actor(r["access"]["update"], row["user"], explicit)
-            kept = {k: v for k, v in inputs.items() if k not in forged}
-            return {**out, "call": self.call("PUT", path, self.body(inputs), "", user), "user": user, "inputs": kept}
-        a = choose(f"action of {r['name']}", verb, {a["action"]: a for a in r["actions"]})
-        inputs, _ = self.inputs(a["fields"], given, {}, [], explicit, r)
-        for field, text in forged.items():
-            inputs[field] = self.value({"name": field, "type": "str"}, text)
-        user = self.actor(a["roles"], row["user"], explicit)
-        key = f"k{self.next()}" if key is None else key
-        body = self.body(inputs) if a["fields"] else None
-        return {**out, "call": self.call("POST", path + ["/" + verb], body, key, user), "user": user}
-
-    def step(self, words):
-        explicit = None
-        if words[0] == "as":
-            need(len(words) > 2, "as takes a role or a user, then a request")
-            explicit, words = self.user(words[1]), words[2:]
-        status, wanted = None, {}
-        if "->" in words:
-            at = words.index("->")
-            words, after = words[:at], words[at + 1:]
-            need(words and after, "expected: request -> status field=value")
-            if words[0] == "parallel":
-                status = after
-            else:
-                if re.fullmatch(r"[1-5][0-9][0-9]", after[0]):
-                    status, after = int(after[0]), after[1:]
-                wanted = assignments(after)
-        verb = words[0]
-        if verb == "user" and self.roles:
-            need(len(words) == 3 and not explicit, "expected: user <name> <role>")
-            name, role = words[1:]
-            need(re.fullmatch(r"[a-z][a-z0-9_]*", name) and name not in self.users and name not in self.roles, f"{name!r} is taken or not a name")
-            choose("role", role, dict.fromkeys(self.roles))
-            self.users[name] = {"var": f"user_{name}", "role": role, "name": name}
-        elif verb == "set":
-            need(len(words) > 2 and not (explicit or status or wanted), "expected: set <name> field=value")
-            row = self.row(words[1])
-            r = row["r"]
-            hidden = {f["name"]: f for f in r["fields"] if f not in from_client(r)}
-            for name, text in assignments(words[2:]).items():
-                f = choose(f"field that 'set' writes ({r['name']})", name, hidden)
-                value = self.value(f, text)[0]
-                need(value != "null" or not f["required"], f"{name} cannot be null")
-                value = "NULL" if value == "null" else str(json.loads(value)).lower() if f["type"] == "bool" else str(json.loads(value))
-                quoted = value if value == "NULL" or f["type"] in ("int", "money", "ref", "bool") else "'%s'" % value.replace("'", "''")
-                statement = f"UPDATE {r['table']} SET {name} = {quoted}, updated_at = clock_timestamp() WHERE id = "
-                query = "sql" + lit([statement, (row["var"] + ".id",)])
-                self.code.append(f"if (try {query}.exec()).is_err() {{ {self.fail([f'cannot set {name}={text}'])} }}")
-        elif verb == "expect":
-            need(len(words) > 2 and not (status or wanted), "expected: expect <name> field=value, or expect <count> <resource> field=value")
-            if words[1].isdigit():
-                self.expect_count(int(words[1]), words[2], assignments(words[3:]), explicit)
-                return
-            row = self.row(words[1])
-            r, answer = row["r"], f"a{self.next()}"
-            user = self.actor(r["access"]["read"], row["user"], explicit)
-            self.send(self.call("GET", ["/" + r["table"] + "/", (row["var"] + ".id",)], None, "", user), 200, answer)
-            self.expect_fields(r, self.decode(r["P"], answer), assignments(words[2:]))
-        elif words == ["retry"]:
-            need(self.previous and not explicit, "retry sends the request above again")
-            call, was, first = self.previous
-            status, answer = status or was, f"a{self.next()}"
-            self.send(call, status, answer)
-            if status < 300 and was < 300:
-                self.code.append(f"if {answer}.body != {first}.body {{ {self.fail(['the retry answered another body: ', (answer + '.body',)])} }}")
-        elif verb == "parallel":
-            self.parallel(words[1:], status, explicit)
-        else:
-            req = self.request(words, explicit)
-            status, answer = status or req["ok"], f"a{self.next()}"
-            need(status < 300 or not wanted, "fields are checked only on a success")
-            call = f"c{self.next()}"
-            self.code.append(f"let {call} = {req['call']}")
-            self.send(call + ".clone()", status, answer)
-            self.previous = (call + ".clone()", status, answer)
-            var = self.decode(req["r"]["P"], answer) if status < 300 and verb != "get" else None
-            if wanted:
-                self.expect_fields(req["r"], var or self.decode(req["r"]["P"], answer), wanted)
-            r, name = req["r"], req["name"]
-            if req["create"]:
-                row = {"r": r, "var": var, "inputs": req["inputs"], "user": req["user"], "line": self.line}
-                if name:
-                    self.rows[name] = row
-                if var:
-                    self.latest[r["name"], req["user"]["name"] if req["user"] and r["owner"] else None] = row
-            elif verb == "update" and var:
-                req["row"].update(inputs=req["inputs"], var=var)
-
-    def parallel(self, words, outcomes, explicit):
-        need(len(words) > 1 and words[0].isdigit() and 1 < int(words[0]) <= 64, "expected: parallel <2 to 64> <request>")
-        n, words = int(words[0]), words[1:]
-        need(words[0] in self.resources or words[0] in self.actions or words[0] in ("update", "delete", "get"), "parallel takes a request")
-        wanted = {}
-        for word in outcomes or []:
-            m = re.fullmatch(r"([0-9]+)x([1-5][0-9][0-9])", word)
-            need(m and int(m[2]) not in wanted, "expected counts like -> 3x201 5x409")
-            wanted[int(m[2])] = int(m[1])
-        need(not wanted or sum(wanted.values()) == n, f"the counts add up to {sum(wanted.values())}, not {n}")
-        first = self.count
-        requests = [self.request(words, explicit) for _ in range(n)]
-        need(not requests[0]["name"], f"parallel requests take no name, {requests[0]['name']!r} is one")
-        wanted = wanted or {requests[0]["ok"]: n}
-        answers = f"all{first}"
-        self.code += [f"let calls{first}: Vec<ScenarioCall> = [{', '.join(r['call'] for r in requests)}]",
-                      f"let {answers} = std.tasks.par_map(calls{first}, |c| scenario_send(url, c.clone()))"]
-        got = " ".join(f"{count}x{status}" for status, count in wanted.items())
-        self.code.append(f"if {' || '.join(f'({answers}.filter {{ a => a.status == {s} }}.len() != {c})' for s, c in wanted.items())} "
-                         f"{{ {self.fail([f'expected {got}, got ', (f'scenario_tally({answers})',)])} }}")
-        self.previous = None
-
-    def expect_count(self, count, name, wanted, explicit):
-        r = choose("resource", name, self.resources)
-        creator = next((self.rows[t]["user"] for t in wanted.values() if t in self.rows), None)
-        user = self.actor(r["access"]["read"], creator, explicit)
-        answer = f"a{self.next()}"
-        self.send(self.call("GET", ["/" + r["table"] + "?limit=100"], None, "", user), 200, answer)
-        page = self.decode(f"Page<{r['P']}>", answer)
-        self.code.append(f"if {page}.next is .Some(_) {{ {self.fail(['expect counts at most 100 rows'])} }}")
-        conds = []
-        for field, text in wanted.items():
-            f, want = self.wanted(r, field, text)
-            conds.append(f"std.json.encode(x.{f['name']}) == {lit(want)}")
-        found = f"{page}.items.filter {{ x => {' && '.join(conds)} }}.len()" if conds else f"{page}.items.len()"
-        label = " ".join([str(count), name] + [f"{k}={v}" for k, v in wanted.items()])
-        self.code.append(f"if ({found} != {count}) {{ {self.fail([f'expected {label}, got ', (found,)])} }}")
-
-    def function(self, n, needs):
-        head = []
-        for user in self.users.values():
-            body = lit([json.dumps({"name": user["name"], "role": user["role"]})])
-            answer = f"new_{user['var']}"
-            head += [f'let {answer} = scenario_send(url, ScenarioCall {{ method: "POST", path: "/users", body: {body}, key: "", token: "test-key" }})',
-                     f"let Result.Ok({user['var']}) = (try std.json.decode<UserToken>({answer}.body)) else {{ {self.fail(['cannot create user ' + user['name']])} }}"]
-        lines = "".join(f"    {line}\n" for line in head + self.code)
-        return f'\nfn scenario_{n}(url: str) -> str needs {{ {needs} }} {{\n{lines}    ""\n}}\n'
-
-
-def parse_scenarios(text, resources, roles):
-    out = []
-    for number, line in enumerate(text.splitlines(), 1):
-        words = [w for w in TOKENS.findall(line) if not w.startswith("#")]
-        if not words:
-            continue
-        try:
-            if not line[0].isspace():
-                need(words[0] == "scenario" and len(words) > 1, "expected 'scenario <name>', or a step indented under one")
-                title = line.split("#")[0].split(None, 1)[1].strip()
-                need(title not in [s.name for s in out], f"two scenarios are named {title!r}")
-                out.append(Scenario(title, number, resources, roles))
-            else:
-                need(out, "a step needs a scenario above it")
-                out[-1].line = number
-                out[-1].step(words)
-        except SpecError as e:
-            raise SpecError(f"scenarios.vein:{number}: {e}") from None
-    # A file that tests nothing must not pass as tested.
-    need(out, "scenarios.vein: no scenario: add 'scenario <name>' with indented steps, or delete the file")
-    for s in out:
-        need(s.code, f"scenarios.vein:{s.line}: scenario '{s.name}' has no step: indent steps under it, or delete it")
-    return out
-
-
-NET = "std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots"
-
-SCENARIOS = '''
-struct ScenarioCall { method: str, path: str, body: str, key: str, token: str }
-
-struct ScenarioAnswer { status: u16, body: str }
+/// Waits for its turn, which lasts until the pool closes, then empties the database, and only one that "vein check" made.
+fn scene_open(url: str) -> sql.pg.Pool needs { %net% } fails { std.NotFound, sql.Error } {
+    let pool = sql.pg.Pool.open_url(url)?
+    errdefer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        let _ = sql"SELECT count(pg_advisory_lock(7)::text)".scalar<i64>()?
+        if !(sql"SELECT current_database()::text".scalar<str>()?).starts_with("vein_check_") { fail std.NotFound {} }
+        let _ = sql.migrate(migrations())?
+        let _ = sql"CREATE SEQUENCE IF NOT EXISTS scene".exec()?
+        let _ = sql"TRUNCATE %tables% RESTART IDENTITY CASCADE".exec()?
+%users%    }
+    pool
+}
 
 // Each request is its own server with its own connection, as two processes behind a load balancer would be.
-fn scenario_send(url: str, move call: ScenarioCall) -> ScenarioAnswer needs { %net% } {
-    let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return ScenarioAnswer { status: 0, body: "no database connection" } }
+fn scene_send(url: str, call: TestCall) -> TestAnswer needs { %net% } {
+    let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return TestAnswer { status: 0, body: "no database connection" } }
     defer pool.close()
     provide { sql.pg.Pooled(pool), %layers%, Api.App } {
         let req = if call.method == "POST" { http.TestReq.post(call.path) } else if call.method == "PUT" { http.TestReq.put(call.path) } else if call.method == "DELETE" { http.TestReq.delete(call.path) } else { http.TestReq.get(call.path) }
-        req = req.bearer(call.token)
+        req = req.bearer(%token%)
         if !call.key.is_empty() { req = req.header("Idempotency-Key", call.key) }
         if !call.body.is_empty() { req = req.body_json(call.body) }
         let res = http.call_req(req)
-        ScenarioAnswer { status: res.status, body: (try res.body_text()).ok() ?? "" }
+        TestAnswer { status: res.status, body: (try res.body_text()).ok() ?? "" }
     }
 }
 
-// Counts per status, written like the expectation: "5x201 3x409".
-fn scenario_tally(answers: Vec<ScenarioAnswer>) -> str {
+fn scene_all(calls: Vec<TestCall>) -> Vec<TestAnswer> needs { TestWorld } {
+    let url = Scene.url()
+    let keyed: Vec<TestCall> = []
+    for c in calls { keyed.push(if c.key.is_empty() && c.method == "POST" { TestCall { key: "scene-${scene_next()}", ..c.clone() } } else { c.clone() }) }
+    let answers = std.tasks.par_map(keyed, |c| scene_send(url, c))
+    for i in 0..answers.len() { std.sys.Stdio.eprintln("VEIN-SAW ${keyed[i].method} ${keyed[i].path} ${keyed[i].body} answered ${answers[i].status} ${answers[i].body}") }
+    answers
+}
+
+fn scene_next() -> i64 needs { sql.Db } {
+    (try sql"SELECT nextval('scene')".scalar<i64>()).ok() ?? 0
+}
+
+pub fn TestCall.answer(c: TestCall) -> TestAnswer needs { TestWorld } { scene_all([c.clone()])[0].clone() }
+
+pub fn TestCall.status(c: TestCall) -> u16 needs { TestWorld } { c.answer().status }
+
+/// Two calls with one key are one request, sent again.
+pub fn TestCall.key(c: TestCall, key: str) -> TestCall { TestCall { key: key.clone(), ..c.clone() } }
+
+/// Sends n copies at the same time and counts the statuses: "3x201 5x409".
+pub fn TestCall.times(c: TestCall, n: u64) -> str needs { TestWorld } {
+    let calls: Vec<TestCall> = []
+    for _ in 0..n { calls.push(c.clone()) }
+    TestCall.together(calls)
+}
+
+/// Like times, for different requests.
+pub fn TestCall.together(calls: Vec<TestCall>) -> str needs { TestWorld } {
+    let answers = scene_all(calls)
     let out = ""
     for status in 0..600 {
         let n = answers.filter { a => a.status == status }.len()
@@ -2359,33 +2010,143 @@ fn scenario_tally(answers: Vec<ScenarioAnswer>) -> str {
     }
     out
 }
-
-/// Empties every table, and only in a database that "vein check" made.
-fn scenario_reset() -> bool needs { sql.Db } {
-    let Result.Ok(name) = (try sql"SELECT current_database()::text".scalar<str>()) else { return false }
-    if !name.starts_with("vein_check_") { return false }
-    (try sql"TRUNCATE %tables% RESTART IDENTITY CASCADE".exec()).is_ok()
-}
-%functions%
-/// False when a scenario failed. Each failure is one line on stderr.
-fn run_scenarios(url: str) -> bool needs { sql.Db, std.tasks.Tasks, %net%, std.sys.Stdio } {
-%runs%}
 '''
 
+WORLD_USERS = '''
+/// The request of this user.
+pub fn TestCall.by(c: TestCall, user: i64) -> TestCall { TestCall { user, ..c.clone() } }
 
-def scenarios_file(scenarios, resources, roles, layers):
-    if not scenarios:
-        return HEAD + "\nfn run_scenarios(_url: str) -> bool { true }\n"
-    runs = "    let ok = true\n"
-    for n, s in enumerate(scenarios, 1):
-        label = f"scenarios.vein: scenario '{s.name}'"
-        runs += (f"    if !scenario_reset() {{\n        std.sys.Stdio.eprintln(\"VEIN-FAIL scenarios empty their database: run vein check\")\n        return false\n    }}\n"
-                 f"    std.sys.Stdio.eprintln({lit(['VEIN-RUN ' + label])})\n"
-                 f"    let why{n} = scenario_{n}(url)\n"
-                 f"    if !why{n}.is_empty() {{\n        std.sys.Stdio.eprintln(\"VEIN-FAIL $why{n}\")\n        ok = false\n    }}\n")
-    tables = ", ".join([r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"])
-    return HEAD + fill(SCENARIOS, net=NET, layers=layers, tables=tables, functions="".join(s.function(n, "sql.Db, std.tasks.Tasks, " + NET) for n, s in enumerate(scenarios, 1)),
-                       runs=runs + "    scenario_reset() && ok\n")
+/// Another signed-in user, for "by".
+pub fn test_user(role: UserRole) -> i64 needs { TestWorld } {
+    let id = (try scene_user(role)).ok() ?? 0
+    assert id > 0
+    id
+}
+
+fn scene_user(role: UserRole) -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = sql"INSERT INTO users(name, role) VALUES('test', ${sql.bind(role)}) RETURNING ${cols_user()}".returning_one<User>()?.id
+    let _ = sql"UPDATE users SET token_hash = ${token_hash("scene-$id")} WHERE id = $id".exec()?
+    id
+}
+
+/// Who acts when the test does not say: the owner if the role allows it, or the first user with an allowed role.
+fn scene_actor(owner: i64, roles: str) -> i64 needs { sql.Db } {
+    (try sql"SELECT id FROM users WHERE role = ANY(string_to_array($roles, ',')) ORDER BY id <> $owner, id LIMIT 1".scalar<i64>()).ok() ?? 0
+}
+'''
+
+WORLD_ROW = '''
+/// A valid %name%, made with Test%P% { field: value }.made().%parents%
+pub struct Test%P% {
+%fields%}
+
+pub fn Test%P%.call(x: Test%P%) -> TestCall needs { TestWorld } {
+%actor%    TestCall { method: "POST", path: "/%table%", body: std.json.encode(New%P% { %input% })%user% }
+}
+
+pub fn Test%P%.made(x: Test%P%) -> %P% needs { TestWorld } {
+    let answer = x.call().answer()
+    assert answer.status == 201
+    let id = if (try std.json.decode<%P%>(answer.body)).ok() is .Some(row) { row.id } else { 0 }
+%hidden%    scene_%name%(id)
+}
+
+fn scene_%name%(id: i64) -> %P% needs { TestWorld } {
+    let rows = (try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id".query_as<%P%>()).ok() ?? []
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+/// The row as the database holds it now.
+pub fn %P%.now(row: %P%) -> %P% needs { TestWorld } { scene_%name%(row.id) }
+
+/// Every row, whoever owns it.
+pub fn %P%.all() -> Vec<%P%> needs { TestWorld } {
+    let rows = try sql"SELECT ${cols_%name%()} FROM %table% ORDER BY id".query_as<%P%>()
+    assert rows.is_ok()
+    rows.ok() ?? []
+}
+
+pub fn %P%.http_get(row: %P%) -> TestCall needs { TestWorld } {
+    TestCall { method: "GET", path: "/%table%/${row.id}"%reader% }
+}
+
+pub fn %P%.http_put(row: %P%) -> TestCall needs { TestWorld } {
+    TestCall { method: "PUT", path: "/%table%/${row.id}", body: std.json.encode(New%P% { %same% })%updater% }
+}
+
+pub fn %P%.http_delete(row: %P%) -> TestCall needs { TestWorld } {
+    TestCall { method: "DELETE", path: "/%table%/${row.id}"%deleter% }
+}
+'''
+
+WORLD_ACTION = '''
+pub fn %P%.http_%action%(row: %P%%input%) -> TestCall needs { TestWorld } {
+    TestCall { method: "POST", path: "/%table%/${row.id}/%action%"%body%%user% }
+}
+'''
+
+NET = "std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots"
+DB_CALLS = """    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut>
+    fn exec_script(s: str)
+    fn begin(mode: sql.TxMode) -> u64
+    fn commit(tx_id: u64)
+    fn rollback(tx_id: u64)
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64)"""
+
+
+def world_row(r, roles):
+    """Test<P>, and what a test asks of a row."""
+    sent, values = from_client(r), sample(r, from_client(r), r["checks"])["values"]
+    hidden = [f for f in r["fields"] if "start" in f]
+    parent = [f for f in sent if f["type"] == "ref" and f["required"]]
+    unique = [f for f in sent if f["unique"] and f["required"] and f["type"] in ("str", "int", "money")]
+    who = lambda op, owner: f", user: scene_actor({owner}, \"{','.join(r['access'][op] or roles)}\")" if roles else ""
+    owner = "row.owner_id" if r["owner"] else "0"
+    copy = lambda f, at: f"{f['name']}: {at}.{f['name']}" + ".clone()" * (f["type"] not in ("int", "money", "ref", "bool"))
+
+    def field(f):
+        if f in unique:
+            return f"{f['name']}: Option<{base_type(r, f)}> = .None"
+        if f in parent:
+            return f"{f['name']}: i64 = 0"
+        if "start" in f:
+            return f"{f['name']}: {base_type(r, f)} = {literal(r, f, f['start'])}"
+        return f"{f['name']}: {blood_type(r, f)}" + (f" = {values[f['name']]}" if f["required"] else "")
+
+    def value(f):
+        name, target = f["name"], f.get("target")
+        if f in unique:
+            low = f.get("min", 1) - 1
+            return f"{name}: x.{name}.clone() ?? " + (f'"{name}${{scene_next()}}"' if f["type"] == "str" else "scene_next()" + f" + {low}" * (low > 0))
+        if f in parent:
+            by = f"by: scene_actor(by, \"{','.join(target['access']['create'] or roles)}\")" if roles and target["owner"] else ""
+            return f"{name}: if x.{name} != 0 {{ x.{name} }} else {{ Test{target['P']} {{ {by} }}.made().id }}"
+        return copy(f, "x")
+
+    actor = ""
+    if roles:
+        actor = "    let by = x.by\n" + "".join(
+            f'    if by == 0 && x.{f["name"]} != 0 {{ by = (try sql"SELECT owner_id FROM {f["target"]["table"]} WHERE id = ${{x.{f["name"]}}}".scalar<i64>()).ok() ?? 0 }}\n' for f in parent if f["target"]["owner"])
+        actor += f"    if x.by == 0 {{ by = scene_actor(by, \"{','.join(r['access']['create'] or roles)}\") }}\n"
+    out = fill(WORLD_ROW, name=r["name"], P=r["P"], table=r["table"], fields="".join(f"    {x},\n" for x in [field(f) for f in sent + hidden] + ["by: i64 = 0"] * bool(roles)),
+               actor=actor, user=", user: by" * bool(roles), parents=" A parent left at 0 is made too." * bool(parent), input=", ".join(map(value, sent)), same=", ".join(copy(f, "row") for f in sent),
+               hidden="".join(f'    if x.{f["name"]} != {literal(r, f, f["start"])} {{ assert (try sql"UPDATE {r["table"]} SET {f["name"]} = ${{sql.bind(x.{f["name"]})}} WHERE id = $id".exec()).is_ok() }}\n' for f in hidden),
+               reader=who("read", owner), updater=who("update", owner), deleter=who("delete", owner))
+    for a in r["actions"]:
+        out += fill(WORLD_ACTION, P=r["P"], table=r["table"], action=a["action"], input=f", input: {a['P']}" * bool(a["fields"]), body=", body: std.json.encode(input)" * bool(a["fields"]),
+                    user=f", user: scene_actor({owner}, \"{','.join(a['roles'] or roles)}\")" if roles else "")
+    return out
+
+
+def world_file(resources, roles, layers):
+    """What the tests of the app use: gen/world_tests.blood, which no build includes."""
+    calls = [(line, re.match(r"\s+fn (\w+)\((.*)\)", line)) for line in DB_CALLS.split("\n")]
+    db = "".join(f"{line} fails {{ sql.Error }} {{ provide {{ sql.pg.Pooled(pool) }} {{ sql.Db.{m[1]}({', '.join(re.findall(r'(\w+):', m[2]))})? }} }}\n" for line, m in calls)
+    return HEAD + fill(WORLD, net=NET, layers=layers, db=db, signed_in=" and one user per role" * bool(roles), token='"scene-${call.user}"' if roles else '"test-key"',
+                       tables=", ".join([r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"]),
+                       users="".join(f"        let _ = scene_user(UserRole.{pascal(role)})?\n" for role in roles)) + WORLD_USERS * bool(roles) + "".join(world_row(r, roles) for r in resources)
 
 
 # ---- self-check ----
@@ -2491,24 +2252,10 @@ def selftest():
     assert refused(base + "  action pay\nresource pay_product pays\n  a int\n"), "two functions with one name"
 
     assert "has_key(r.bearer(), key)" not in one["gen/app.blood"] and run("app auth\n" + base)["gen/app.blood"].count("if !has_key") == 1
-    # Scenarios: a typo is refused with its line, and the database is only emptied when it is a throwaway.
-    def scenario(steps, spec=acts):
-        return plan(spec, json.loads(empty_lock), {"sale.blood": edited["rules/sale.blood"]}, "scenario s\n" + steps)["gen/scenarios.blood"]
-
-    empty_lock = json.dumps(empty)
-    assert 'starts_with("vein_check_")' in scenario("  product p\n")
-    good = ("  product p\n  sale a product=p state=open\n  send a note=x -> 200 stage=sent\n  set a stage=new\n"
-            "  update a state=paid\n  retry\n  expect 1 sale stage=new\n  parallel 2 product -> 2x201\n")
-    assert "std.tasks.par_map" in scenario(good)
-    for bad in ("produt p", "product p prize=1", "product p\n  sale a product=q", "product p\n  sale a product=p state=gone", "product p\n  send p note=x",
-                "product p\n  get p -> 404 name=x", "product p price_cents=abc", "as clerk product p", "parallel 8 product -> 3x201", "set p name=x",
-                "product p\n  product p", "product p -> 422\n  delete p", "retry", "sale a total_cents=1", "expect 1 nothing"):
-        try:
-            scenario(f"  {bad}\n")
-        except SpecError as e:
-            assert str(e).startswith("scenarios.vein:"), e
-        else:
-            raise AssertionError(f"accepted: {bad}")
+    # Test helpers: a hidden field is prepared, a parent is made, and only a throwaway database is emptied.
+    world = run(acts, edited)["gen/world_tests.blood"]
+    assert 'starts_with("vein_check_")' in world and "product_id: i64 = 0" in world and "TestProduct {  }.made().id" in world
+    assert "UPDATE sales SET stage" in world and "total_cents" not in world.split("pub struct TestSale {")[1].split("}")[0]
     # The model: exact lines, then what must be refused with its line.
     model = """namespace app.model
 pub enum UserRole { Clerk, ShopBoss } // roles
@@ -2583,13 +2330,9 @@ def generate():
     names = ["gen/migrations.blood"] + app_sources()
     files = {n: (ROOT / n).read_text("utf-8-sig") for n in names if (ROOT / n).exists()}
     old = json.loads(lock.read_text()) if lock.exists() else {"tables": {}, "migrations": []}
-    scenarios = ROOT / "scenarios.vein"
-    for stray in sorted(ROOT.glob("*.vein")):
-        fix = "move its scenarios into" if scenarios.exists() else "rename it to"
-        need(stray.name == scenarios.name or not stray.is_file(), f"{stray.name} is not read: {fix} scenarios.vein, the only scenario file")
     written = []
     # vein.lock comes first in the plan, so an interrupted run is finished by the next one.
-    for name, text in plan(None, old, files, scenarios.read_text("utf-8-sig") if scenarios.exists() else None).items():
+    for name, text in plan(None, old, files).items():
         path = ROOT / name
         if not path.exists() or path.read_text() != text:
             path.parent.mkdir(exist_ok=True)
@@ -2680,21 +2423,19 @@ def diagnostics(output):
 
 def failure(output):
     """Only what is needed to fix a failed "blood test"."""
-    failed = list(dict.fromkeys(re.findall(r"^VEIN-FAIL (.*)$", output, re.M)))
-    if failed:
-        return "\n".join(failed[:10] + [f"... and {len(failed) - 10} more"] * (len(failed) > 10))
     if errors := diagnostics(output):
         return errors
     out = []
     # A trap prints mangled names and a backtrace that say nothing about the spec or the rules.
-    blocks = re.split(r"^(?=app\.)", re.sub(r"#[0-9a-f]{16,}|VEIN-RUN.*|^(backtrace:|  #\d).*\n", "", output, flags=re.M), flags=re.M)
-    for block in [b for b in blocks if re.search(r"^  fail |blood trap", b, re.M)] or [output]:
-        lines = [x for x in block.split("\n") if x.strip() and not x.startswith(("VEIN-", "  rerun", "query-v2", "listed=", "ok "))]
+    blocks = re.split(r"^(?=app\.)", re.sub(r"#[0-9a-f]{12,}|^(backtrace:|  #\d).*\n", "", output, flags=re.M), flags=re.M)
+    blocks = [re.sub(r"^app\.(.*) \(depth .*", r'test "\1"', re.sub(r"^  fail cases=\d+: ", "  fail\n", b, flags=re.M)) for b in blocks]
+    for block in [b for b in blocks if re.search(r"^  fail$|blood trap", b, re.M)] or [output]:
+        lines = [x for x in block.split("\n") if x.strip() and not x.startswith(("VEIN-", "  rerun", "  fail", "query-v2", "listed=", "ok ", "blood failure: assert failed"))]
         out += list(dict.fromkeys(lines))[:8]
         if at := re.search(r"\(((?:gen|rules)/\w+\.blood|\w+\.blood):(\d+)\)", block):
             out.append(f"{at[1]}:{at[2]}: {(ROOT / at[1]).read_text().split(chr(10))[int(at[2]) - 1].strip()}")
-        if "blood trap" in block and (running := re.findall(r"^VEIN-RUN (.*)$", output, re.M)):
-            out.append(f"the crash was in {running[-1]}")
+        if requests := re.findall(r"^VEIN-SAW (.*)$", block, re.M):
+            out.append(f"last request: {requests[-1][:600]}")
     return "\n".join(out[:30])
 
 
@@ -2704,31 +2445,19 @@ def typecheck():
         sys.exit(f"vein: typecheck failed\n{diagnostics(output) or output[-3000:]}")
 
 
-def test_runs():
-    """Arguments of each "blood test". Tests run side by side, so tests that use the database go one at a time."""
-    texts = [(ROOT / name).read_text() for name in app_sources() if name.endswith("_tests.blood")]
-    if not any("DATABASE_URL" in text for text in texts):
-        return [[]]
-    return [["-k", name] for name in ["generated API"] + [n for text in texts for n in re.findall(r'^test "([^"]+)"', text, re.M)]]
-
-
 def check_app():
     generate()
     typecheck()
     with database(database_name("check"), "1h") as url:
         env = {**os.environ, "DATABASE_URL": url, "BLOOD_NO_VERDICT_CACHE": "1"}
-        for args in test_runs():
-            code, output = run([BLOOD, "test", "--show-output", *args], env)
-            forget_reports(url)
-            if code:
-                print(f"vein check: failed\n{redact(failure(output), url)}", file=sys.stderr)
-                return 1
-    path = ROOT / "scenarios.vein"
-    if not path.exists():
-        print("vein check: ok, but no scenario ran, so the rules are untested: write scenarios.vein")
-        return 0
-    count = len(re.findall(r"^scenario\s", path.read_text("utf-8-sig"), re.M))
-    print(f"vein check: ok ({count} scenario{'s' * (count != 1)})")
+        code, output = run([BLOOD, "test", "--show-output"], env)
+        forget_reports(url)
+        if code:
+            print(f"vein check: failed\n{redact(failure(output), url)}", file=sys.stderr)
+            return 1
+    count = sum(len(re.findall(r"^\s*provide \{ Fresh\b", (ROOT / name).read_text(), re.M)) for name in app_sources() if name.endswith("_tests.blood"))
+    print(f"vein check: ok ({count} scenario{'s' * (count != 1)})" if count else
+          "vein check: ok, but no scenario ran, so the rules are untested: write a test with provide { Fresh } in scenarios_tests.blood")
     return 0
 
 

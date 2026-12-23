@@ -1,0 +1,92 @@
+// The shop rules of rules/, through the real handlers and database.
+namespace app
+
+test "only a manager restocks, and only the rules set the stock" {
+    provide { Fresh } {
+        let p = TestProduct {}.made()
+        assert p.stock == 0
+        assert p.http_restock(RestockProduct { amount: 100 }).by(test_user(.Clerk)).status() == 403
+        assert p.http_restock(RestockProduct { amount: 100 }).status() == 200
+        assert p.now().stock == 100
+        assert Product { price_cents: 300, stock: 7, ..p.now() }.http_put().status() == 200
+        assert p.now().stock == 100 && p.now().price_cents == 300
+    }
+}
+
+test "eight restocks with one key add the stock once" {
+    provide { Fresh } {
+        let p = TestProduct {}.made()
+        assert p.http_restock(RestockProduct { amount: 100 }).key("r").times(8) == "8x200"
+        assert p.now().stock == 100
+    }
+}
+
+test "three open orders per customer, also at the same time" {
+    provide { Fresh } {
+        let p = TestProduct { price_cents: 250, stock: 99 }.made()
+        let c = TestCustomer {}.made()
+        assert TestOrder { product_id: p.id, customer_id: c.id, quantity: 2 }.call().times(8) == "3x201 5x409"
+        assert Order.all().filter { o => o.customer_id == c.id && o.status == OrderStatus.Open }.len() == 3
+        assert p.now().stock == 93
+    }
+}
+
+test "the total is computed and follows a change" {
+    provide { Fresh } {
+        let p = TestProduct { price_cents: 300, stock: 10 }.made()
+        let o = TestOrder { product_id: p.id, quantity: 2 }.made()
+        assert o.total_cents == 600 && o.status == OrderStatus.Open
+        assert Order { quantity: 3, total_cents: 1, ..o.now() }.http_put().status() == 200
+        assert o.now().total_cents == 900
+        assert p.now().stock == 7
+        assert o.http_delete().status() == 200
+        assert o.http_get().status() == 404
+        assert p.now().stock == 10
+    }
+}
+
+test "eight payments pay once and a paid order is frozen" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 10 }.made()
+        let o = TestOrder { product_id: p.id, quantity: 2 }.made()
+        assert o.http_pay().times(8) == "1x200 7x409"
+        assert Event.all().filter { e => e.order_id == o.id && e.text == "paid" }.len() == 1
+        assert Order { quantity: 1, ..o.now() }.http_put().status() == 409
+        assert o.http_delete().status() == 409
+        assert o.http_cancel(CancelOrder { reason: "too late" }).status() == 409
+    }
+}
+
+test "the stock never goes below zero" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 7 }.made()
+        let orders: Vec<TestCall> = []
+        for _ in 0..8 { orders.push(TestOrder { product_id: p.id, quantity: 2 }.call()) }
+        assert TestCall.together(orders) == "3x201 5x409"
+        assert p.now().stock == 1
+    }
+}
+
+test "a refused cancel undoes everything and frees its key" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 10 }.made()
+        let o = TestOrder { product_id: p.id, quantity: 2 }.made()
+        assert o.http_cancel(CancelOrder { reason: "refuse me" }).key("x").status() == 409
+        assert o.now().status == OrderStatus.Open
+        assert p.now().stock == 8 && Event.all().is_empty()
+        let cancel = o.http_cancel(CancelOrder { reason: "late" }).key("x")
+        assert cancel.status() == 200 && cancel.status() == 200
+        assert p.now().stock == 10
+        assert Event.all().len() == 1 && Event.all()[0].text == "late"
+    }
+}
+
+test "another user sees none of it" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 10 }.made()
+        let o = TestOrder { product_id: p.id, quantity: 2 }.made()
+        let other = test_user(.Manager)
+        assert o.http_get().by(other).status() == 404
+        assert o.http_cancel(CancelOrder { reason: "not mine" }).by(other).status() == 404
+    }
+}
