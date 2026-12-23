@@ -8,7 +8,7 @@ A REST API in Blood (pre-alpha). You write tables, business rules and what must 
 | `rules/<table>.blood` | business rules, only the ones you need |
 | `scenarios_tests.blood` | what must happen, over the real API and PostgreSQL |
 
-Run `vein check` after each change: it generates, typechecks and tests on a throwaway database. Done means it passes. No server or curl is needed.
+Run `vein check` after each change: it generates, typechecks, sends every request of the tests to the real API on a throwaway PostgreSQL database, then starts the server. Done means it passes: checking again with a server of your own and curl finds nothing new.
 `gen/` is generated and not in git: read it, never edit it. Commit `vein.lock`, never edit it.
 
 Read when you need it: [llms/api.md](llms/api.md) (HTTP answers, users, migrations, running), [llms/blood/](llms/blood) (the language, from the installed compiler: `effects.md`, `std.md`, `traps.md`, `ownership.md`, `concurrency.md`...). Never guess Blood syntax.

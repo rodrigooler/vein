@@ -3,6 +3,7 @@
 import collections
 import contextlib
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -2476,6 +2477,41 @@ def write_guides(app):
     (folder / "VERSION").write_text(version)
 
 
+def wait_ready(server, port):
+    """-> (does it accept connections, its last lines, the thread that reads them)."""
+    tail, ready = collections.deque(maxlen=40), threading.Event()
+
+    def drain():
+        for line in server.stdout:
+            tail.append(line)
+            if line.startswith("http://localhost:"):
+                ready.set()
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    while server.poll() is None:
+        if ready.wait(0.1):
+            with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 0.2):
+                return True, tail, reader
+    return False, tail, reader
+
+
+def answers(env):
+    """Starts the server as production does and asks for the first list -> what it answered."""
+    port, path = free_port(), "/" + re.search(r'@http.mount\(path: "/(\w+)"\)', (ROOT / "gen/app.blood").read_text())[1]
+    server = start([BLOOD, "run"], {**env, "PORT": str(port), "API_KEY": os.urandom(32).hex()})
+    try:
+        listening, tail, _ = wait_ready(server, port)
+        need(listening, f"the tests pass, but the server does not start\n{redact(''.join(tail), env['DATABASE_URL']).strip()}")
+        client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        client.request("GET", path)
+        status = client.getresponse().status
+        need(status in (200, 401), f"the tests pass, but the server answers {status} to GET {path}")
+        return f"GET {path} {status}"
+    finally:
+        kill_group(server.pid, server.poll)
+
+
 def check_app():
     generate()
     write_guides(ROOT)
@@ -2487,8 +2523,9 @@ def check_app():
         if code:
             print(f"vein check: failed\n{redact(failure(output), url)}", file=sys.stderr)
             return 1
+        served = answers(env)
     count = sum(len(re.findall(r"^\s*provide \{ Fresh\b", (ROOT / name).read_text(), re.M)) for name in app_sources() if name.endswith("_tests.blood"))
-    print(f"vein check: ok ({count} scenario{'s' * (count != 1)})" if count else
+    print(f"vein check: ok ({count} scenario{'s' * (count != 1)} over HTTP and PostgreSQL; the server started and answered {served})" if count else
           "vein check: ok, but no scenario ran, so the rules are untested: write a test with provide { Fresh } in scenarios_tests.blood")
     return 0
 
@@ -2536,22 +2573,8 @@ def serve(url, env, name):
             sys.exit("vein dev: a server of this app is still running and has no record: stop it by hand")
         server = start([BLOOD, "run"], {**env, "DATABASE_URL": url, "PORT": str(port)}, keep=[alive.fileno()])
     (ROOT / ".vein/dev.json").write_text(json.dumps({"database": name, "group": server.pid}))
-    tail, ready = collections.deque(maxlen=40), threading.Event()
-
-    def drain():
-        for line in server.stdout:
-            tail.append(line)
-            if line.startswith("http://localhost:"):
-                ready.set()
-
-    reader = threading.Thread(target=drain, daemon=True)
-    reader.start()
     try:
-        listening = False
-        while server.poll() is None and not listening:
-            if ready.wait(0.1):
-                with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 0.2):
-                    listening = True
+        listening, tail, reader = wait_ready(server, port)
         if listening:
             print(f"http://localhost:{port}", flush=True)
             if "API_KEY" in env:

@@ -57,7 +57,9 @@ for f in CLAUDE.md llms/api.md llms/blood/effects.md vein.lock; do echo "$out" |
 
 scenario() { printf 'namespace app\n\ntest "take" {\n    provide { Fresh } {\n        let i = TestItem { stock: 1 }.made()\n        assert i.http_take().status() == 200 && i.now().stock == 0\n        %s\n    }\n}\n' "$1" >scenarios_tests.blood; }
 scenario 'assert i.http_take().status() == 409'
-want 0 "vein check: ok (1 scenario)" "$vein" check
+want 0 "vein check: ok (1 scenario over HTTP and PostgreSQL; the server started and answered GET /items 200)" "$vein" check
+printf '#!/bin/sh\n[ "$1" = run ] && { echo "boom"; exit 1; }\nexec "$HOME/.blood/bin/blood" "$@"\n' >"$tmp/no-run" && chmod +x "$tmp/no-run"
+want 1 "the tests pass, but the server does not start" env BLOOD="$tmp/no-run" "$vein" check
 scenario 'assert i.http_take().status() == 200'
 want 1 "409 != 200" "$vein" check
 echo "$out" | grep -qF "scenarios_tests.blood:7: assert i.http_take().status() == 200" || bad "a failed scenario does not show its line"
@@ -126,7 +128,7 @@ want 0 "vein check: ok" "$vein" check
 # The examples of AGENTS.md are one app that passes.
 "$vein" new "$tmp/guide" >/dev/null && cd "$tmp/guide" && mkdir rules
 awk '/^```blood /{f=$2; printf "" >f; next} /^```/{f=""} f{print >f}' AGENTS.md
-want 0 "vein check: ok (3 scenarios)" "$vein" check
+want 0 "vein check: ok (3 scenarios over HTTP" "$vein" check
 
 [ $failed = 0 ] && echo "cli: ok"
 exit $failed
