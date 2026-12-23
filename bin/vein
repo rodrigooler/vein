@@ -280,7 +280,7 @@ def parse(text):
                 types.add(t)
         except SpecError as e:
             raise SpecError(f"vein.spec:{number}: {e}") from None
-    need(resources, "vein.spec: no resource declared")
+    need(resources, "vein.spec: no resource yet: add 'resource <singular> <plural>' with its indented fields (see AGENTS.md)")
     need(not (roles and app_auth), "vein.spec: with a roles line every resource needs a user: drop app auth")
     for r in resources:
         need(from_client(r), f"vein.spec: resource {r['name']} has no field that a client sends")
@@ -1569,6 +1569,11 @@ def plan(spec, lock, files, scenarios=None):
     need(current is None or current in [migrations_file(lock["migrations"][:n]) for n in range(len(lock["migrations"]) + 1)],
          "gen/migrations.blood and vein.lock disagree: one was edited or lost. Restore both")
     new = migrate(users + resources, lock)
+    # A rules file left by a removed resource would only show up as a wall of compiler errors.
+    for path, text in sorted(files.items()):
+        left = re.fullmatch(r"rules/(\w+?)(_tests)?\.blood", path)
+        if left and left[1] not in [r["name"] for r in resources]:
+            need(not re.search(rf"\b(sample|before_\w+)_{left[1]}\b", text), f"{path} has no resource {left[1]!r} in vein.spec: delete it, or put the resource back")
     auth = any(r["auth"] for r in users + resources)
     # With roles, each request provides its own Caller and resource layer.
     shared = users or resources
@@ -2450,7 +2455,6 @@ def new(target):
     for name in TEMPLATE:
         shutil.copy(source / name, app / name)
     shutil.copy(__file__, app / "bin/vein")
-    # Nothing is generated yet: vein.lock would hold the placeholder table, and removing a table is refused.
     print(f"vein: created {app}. Read its AGENTS.md")
     return 0
 
