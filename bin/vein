@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -2306,7 +2307,8 @@ USAGE = "usage: vein [check | dev | dev stop | new <dir> | selftest]"
 BLOOD = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
 DEV_TTL, DEV_RENEW_SECONDS = "2h", 600
 # What "new" copies. Only the framework repository has them.
-TEMPLATE = ("package.blood", "package.lock", ".gitignore", ".gitattributes", "model.blood", "AGENTS.md")
+TEMPLATE = ("package.blood", "package.lock", ".gitignore", ".gitattributes", "model.blood", "AGENTS.md", "CLAUDE.md", "llms/api.md")
+GUIDES = ("language", "effects", "ownership", "std", "concurrency", "testing", "traps", "style", "naming", "perf", "bytes")
 
 
 class Stopped(BaseException):
@@ -2445,8 +2447,23 @@ def typecheck():
         sys.exit(f"vein: typecheck failed\n{diagnostics(output) or output[-3000:]}")
 
 
+def write_guides(app):
+    """The language guide of the installed compiler in llms/blood/, written again after an upgrade."""
+    folder = app / "llms/blood"
+    version = run([BLOOD, "--version"])[1]
+    if not (app / "llms").is_dir() or (folder / "VERSION").exists() and (folder / "VERSION").read_text() == version:
+        return
+    folder.mkdir(exist_ok=True)
+    for topic in GUIDES:
+        code, text = run([BLOOD, "guide", topic])
+        need(code == 0, f"'blood guide {topic}' failed: is Blood installed?")
+        (folder / f"{topic}.md").write_text(text)
+    (folder / "VERSION").write_text(version)
+
+
 def check_app():
     generate()
+    write_guides(ROOT)
     typecheck()
     with database(database_name("check"), "1h") as url:
         env = {**os.environ, "DATABASE_URL": url, "BLOOD_NO_VERDICT_CACHE": "1"}
@@ -2588,8 +2605,12 @@ def new(target):
     need(not app.exists() or app.is_dir() and not any(app.iterdir()), f"{target} exists and is not an empty directory")
     app.mkdir(parents=True, exist_ok=True)
     for name in TEMPLATE:
+        (app / name).parent.mkdir(exist_ok=True)
         shutil.copy(source / name, app / name)
+    write_guides(app)
     print(f"vein: created {app}. Read its AGENTS.md")
+    if not shutil.which("vein"):
+        print(f"vein: to run it by name: ln -s {shlex.quote(str(FRAMEWORK / 'bin/vein'))} ~/.local/bin/vein")
     return 0
 
 

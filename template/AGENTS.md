@@ -1,143 +1,172 @@
 # vein app
 
-A REST API in Blood (pre-alpha), generated from a short spec.
+A REST API in Blood (pre-alpha). You write tables, business rules and what must happen. vein generates the rest: SQL, migrations, routes, validation, users, transactions and their tests.
 
-1. Declare resources in `vein.spec`.
-2. Write business rules in `rules/<resource>.blood` (the first check creates them).
-3. Write what must happen in `scenarios.vein`.
-4. Run `bin/vein check`: generates, typechecks, tests on a throwaway database. Done means it passes.
-
-No server or curl is needed: scenarios call the real handlers on real PostgreSQL.
-Never edit `gen/`, `main.blood` or `vein.lock`: `bin/vein` writes them. Commit them.
-
-## vein.spec
-
-```
-roles clerk manager                  # optional, above every resource. Without it, "app auth" or "auth" on a resource asks for one shared key
-
-resource product products read=any write=manager     # singular, plural (table and URL), then access
-  name         str          required max=200
-  price_cents  money        required
-  stock        int          start=0 min=0            # only rules change it
-  action restock roles=manager                       # no state change, only your hook
-    amount     int          required min=1           # the input is indented deeper
-
-resource order orders owner read=any write=any
-  product_id   ref(product) required filter          # declared above
-  quantity     int          required min=1 max=100
-  total_cents  money        required computed        # your compute_total_cents_order, on every POST and PUT
-  status       enum(open,paid,cancelled)  start=open filter
-  action pay status from=open to=paid roles=clerk
-  action cancel status from=open to=cancelled roles=any
-    reason     str          required max=200
-  freeze status=paid,cancelled
-  limit 10 per owner_id where status=open
-```
-
-Fields first, then actions and rules.
-
-| Type | Holds | Modifiers |
-|---|---|---|
-| `str` | text, length in bytes, `max=200` unless set | `min` `max` |
-| `int` | 64-bit integer | `min` `max` |
-| `money` | integer cents, never negative, name ends in `_cents` | `min` `max` |
-| `bool`, `date`, `timestamp` | `true`, `"2026-01-31"`, `"2026-01-31T12:00:00Z"` (UTC, up to 6 decimals, years 1678 to 2261) | |
-| `enum(a,b)` | one of the values | |
-| `ref(x)` | id of another resource, name ends in `_id` | |
-
-Every type takes `required`, `unique` and `filter`; without `required` it may be null or absent. `id`, `created_at` and `updated_at` are automatic.
-Clients that send a `start=` or `computed` field are ignored, not refused. A field that an action changes needs `start=`.
-
-| Rule line | Effect |
+| You write | Holds |
 |---|---|
-| `freeze status=paid` | `PUT`, `DELETE` and actions that do not change `status` answer 409 |
-| `limit 10 per customer_id where status=open` | the 11th answers 409, also under simultaneous requests; `where` is optional; `per owner_id` counts per user |
-| `check ends_on > starts_on` | 422; also `<` `<=` `>=`, between numbers, dates or timestamps, or a number. A null passes |
+| `model.blood` | tables, actions, roles |
+| `rules/<table>.blood` | business rules, only the ones you need |
+| `scenarios_tests.blood` | what must happen, over the real API and PostgreSQL |
 
-`limit` and `check` hold on requests and helpers, not your own SQL. `freeze` stops clients, not rules.
+Run `vein check` after each change: it generates, typechecks and tests on a throwaway database. Done means it passes. No server or curl is needed.
+`gen/` is generated and not in git: read it, never edit it. Commit `vein.lock`, never edit it.
 
-## HTTP
+Read when you need it: [llms/api.md](llms/api.md) (HTTP answers, users, migrations, running), [llms/blood/](llms/blood) (the language, from the installed compiler: `effects.md`, `std.md`, `traps.md`, `ownership.md`, `concurrency.md`...). Never guess Blood syntax.
 
-- `GET`, `POST /orders`; `GET`, `PUT`, `DELETE /orders/{id}`; `POST /orders/{id}/pay`. `PUT` replaces the whole row. An action runs in one transaction with the row locked: 200 with the row, 409 when the state is not in `from`.
-- A list answers `{"items": [...], "next": 123}` in id order. `?limit=` is 1 to 100 (default 50); pass `next` as `?after=`. `filter` adds `?status=open`, or `?due_on_from=` (inclusive) and `?due_on_before=` (exclusive) on a `date` or `timestamp`.
-- 400 query value of the wrong type or missing `Idempotency-Key`, 401 bad key or token, 403 role, 404 unknown id, 409 duplicate, missing reference, row still referenced or reused `Idempotency-Key`, 422 invalid body, date, `limit` or unknown list parameter.
-- `Idempotency-Key` (1 to 255 bytes) is required on every action and on a `POST` to a resource with a `money` field, optional on other creates. Same key and body: the first answer again, nothing runs twice. Other body: 409. A refused create frees its key. Keys are per user and resource and never expire; the saved answer stays in `idempotency_keys` after the row is deleted, so remove it there when personal data must go.
+## model.blood
 
-## Users and roles
+```blood model.blood
+namespace app.model
 
-- `read=`, `create=`, `update=`, `delete=` take roles or `any`; `write=` covers the last three. All four must be covered, and each action says `roles=`.
-- `owner`: a row belongs to the user who created it (`owner_id`). Others get 404 whatever their role, so `roles=` cannot let a manager act on a clerk's row: leave `owner` off for that. `unique` counts per owner, and a `ref` to an `owner` resource accepts only the caller's rows. Only for new tables.
-- A resource without `owner` that refs an `owner` one shows those ids to every reader, and whoever may update it can point the row at their own row. Add `owner` unless you want that.
-- `API_KEY` only manages users: `POST /users` `{"name": "Ana", "role": "clerk"}` answers `{"id": 1, "token": "..."}`, the only time the token is shown (a retry does not repeat it). `GET /users`, `POST` and `DELETE /users/{id}/token` list, replace and revoke.
+pub enum UserRole { Clerk, Manager }        // optional: without it there are no users
 
-## Business rules
+@derive(Table) @Table(read: "any", write: "manager")
+pub struct Product {
+    name: str,
+    price_cents: i64,                       // "_cents" is money: never negative
+    @Table(min: 0) stock: i64 = 0,          // has a starting value: only rules change it
+}
 
-`rules/order.blood` holds empty hooks: `before_create_order(input)`, `before_update_order(old, input)`, `before_delete_order(old)`, one `before_<action>_order(old)` or `(old, input)` per action, and `compute_<field>_order(input)`, which answers 500 until you write it. Rename `_input` to `input` when you use it.
-It holds `sample_order` (and `sample_cancel_order` for an action with input): a valid input your rules accept, for generated tests. If it needs stock: add `needs { sql.Db }` and `let _ = (try Product.add_stock(product_id, 100)).ok()`.
+@derive(Action) @Action(roles: "manager")   // POST /products/{id}/restock
+pub struct RestockProduct {
+    @Action(min: 1) amount: i64,
+}
 
-Refuse with `fail Refused.Conflict` (409) or `fail Refused.Invalid` (422). A hook runs in the transaction of its write, and `old` is locked. Hooks cannot change `input`; use a `computed` field. A `POST` side effect usually needs its opposite in `before_update_order` and `before_delete_order`.
+pub enum OrderStatus { Open, Paid, Cancelled }
 
-```blood
-pub fn compute_total_cents_order(input: NewOrder) -> i64 needs { sql.Db } fails { Refused } {
+@derive(Table)
+@Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled", limit: "10 per owner where status=open")
+pub struct Order {
+    @Table(filter: true) product: Product,  // a reference: product_id in JSON and in rules
+    @Table(min: 1, max: 100) quantity: i64,
+    note: Option<str>,                      // may be null or absent
+    @Table(computed: true) total_cents: i64,
+    @Table(filter: true) status: OrderStatus = .Open,
+}
+
+@derive(Action) @Action(change: "status=open -> paid", roles: "clerk")
+pub struct PayOrder {}
+
+@derive(Action) @Action(change: "status=open -> cancelled", roles: "any")
+pub struct CancelOrder {
+    @Action(max: 200) reason: str,
+}
+```
+
+- Types: `str` (at most 200 bytes unless `max`), `i64`, `bool`, `Date`, `Timestamp`, an enum named table plus field (`OrderStatus`), another table. `id`, `created_at` and `updated_at` are automatic.
+- On a field: `unique`, `filter` (adds `?status=open` to the list), `computed`, `min`, `max`. A field with a starting value or `computed` is ignored when a client sends it.
+- On a table: `read`, `create`, `update`, `delete`, `write` (the last three) take roles or `any`. `owner: true`: only the user who created a row sees it. `auth: true`: one shared key instead of users. `table: "people"`: another plural.
+- `freeze: "status=paid"`: PUT, DELETE and actions that do not change `status` answer 409.
+- `limit: "10 per product where status=open"`: the 11th answers 409, also under simultaneous requests.
+- `check: "ends_on > starts_on; beds >= 1"`: 422. Two limits, checks or freezes go in one string, with `;`.
+- An action is named verb plus table. `change` moves an enum and refuses other states with 409; without it, write its rule.
+
+## Rules
+
+vein calls a rule because of its name. Write only those you need, in any file with `namespace app`:
+`Order.before_create(input)`, `before_update(old, input)`, `before_delete(old)`, `before_<action>(old)` or `(old, input)`, and one `compute_<field>(input)` per computed field.
+
+```blood rules/order.blood
+namespace app
+
+pub fn Order.compute_total_cents(input: NewOrder) -> i64 needs { sql.Db } fails { Refused } {
     Product.find(input.product_id)?.price_cents.checked_mul(input.quantity) ?? fail Refused.Invalid
 }
 
-pub fn before_create_order(input: NewOrder) needs { sql.Db } fails { Refused } {
-    let _ = Product.add_stock(input.product_id, -input.quantity)?    // 409 below min
+pub fn Order.before_create(input: NewOrder) needs { sql.Db } fails { Refused } {
+    let _ = Product.add_stock(input.product_id, -input.quantity)?   // 409 below min
+}
+
+pub fn Order.before_update(old: Order, input: NewOrder) needs { sql.Db } fails { Refused } {
+    let _ = Product.add_stock(old.product_id, old.quantity)?
+    let _ = Product.add_stock(input.product_id, -input.quantity)?
+}
+
+pub fn Order.before_delete(old: Order) needs { sql.Db } fails { Refused } {
+    let _ = Product.add_stock(old.product_id, old.quantity)?
+}
+
+pub fn Order.before_cancel(old: Order, input: CancelOrder) needs { sql.Db } fails { Refused } {
+    if input.reason.trim().is_empty() { fail Refused.Invalid }
+    let _ = Product.add_stock(old.product_id, old.quantity)?
+}
+
+pub fn Product.before_restock(old: Product, input: RestockProduct) needs { sql.Db } fails { Refused } {
+    let _ = Product.add_stock(old.id, input.amount)?
+}
+
+/// A new order that the rules accept, for the generated tests: only when the default one is refused.
+pub fn NewOrder.sample(product_id: i64) -> NewOrder needs { sql.Db } {
+    let _ = (try Product.add_stock(product_id, 100)).ok()
+    NewOrder { product_id, quantity: 1 }
 }
 ```
 
-| Helper, `?` is enough | |
+- Refuse with `fail Refused.Conflict` (409), `Refused.Invalid` (422) or `Refused.Forbidden` (403): everything the request wrote is undone, side effects included. `old` is locked. A side effect of a create usually needs its opposite in update and delete.
+- A rule that only looks at `input` drops `needs { sql.Db }`: it is pure and costs no transaction. Move calculations to small pure functions.
+- Overflow kills the server: `a.checked_add(b) ?? fail Refused.Invalid` on money, also `checked_sub`, `checked_mul`.
+
+| Helper | |
 |---|---|
 | `Order.find(id)?` | the row, 409 when missing |
-| `Order.lock(id)?` | same, nobody else changes it until the request ends: use it before you decide on a value |
-| `Order.save(Order { note: .Some("x"), ..row })?` | writes every field; 409 when `row` is stale or newly points to another user's row. From `old`: `..old.clone()` |
-| `Order.create(NewOrder { ... })?` | like `POST`, rules included |
-| `Product.add_stock(id, -2)?` | each `required` or `start=` `int`/`money`: locked, 409 outside `min`, `max` |
-| `Order.count(OrderFilter { status: .Some(OrderStatus.Open) })?`, `Order.list(...)?` | by the `filter` fields, no page limit |
+| `Order.lock(id)?` | same, and nobody changes it until the request ends: before you decide on a value |
+| `Order.save(Order { note: .Some("x"), ..row })?` | writes every field, 409 when `row` is stale. From `old`: `..old.clone()` |
+| `Order.create(NewOrder { ... })?` | like POST, rules included |
+| `Product.add_stock(id, -2)?` | every number field has one: safe under simultaneous requests, 409 outside `min` and `max` |
+| `Order.count(OrderFilter { status: .Some(OrderStatus.Open) })?`, `Order.list(...)?` | by the `filter` fields |
 
-- On an `owner` resource helpers see only the caller's rows and need `Caller`; so do every `create` with `roles`, and `save` and `add_` on a resource that refs an `owner` one.
-- `needs { sql.Db, Caller }` gives `Caller.id()` and `Caller.role() == UserRole.Manager`. Your own SQL is not limited to the caller's rows: add `AND owner_id = ${Caller.id()}`.
-- Enum values are PascalCase (`in_transit` is `OrderStatus.InTransit`). An optional field is an `Option`: `if input.note is .Some(note) { ... }`. A `date` or `timestamp` is a `str`: compare them in SQL.
-- SQL, when no helper fits: `db(try sql"...".scalar<i64>())?` or `.query_as<Order>()` with `SELECT ${cols_order()}`. `${expr}` is a bound parameter; an enum goes as `${sql.bind(input.status)}`.
-- Overflow kills the whole server: use `a.checked_add(b) ?? fail Refused.Invalid` (also `checked_sub`, `checked_mul`), never `+`, `-` or `*` on money.
+- With an `owner` table, helpers see only the caller's rows and need `needs { sql.Db, Caller }`, which also gives `Caller.id()` and `Caller.role() == UserRole.Manager`. With roles, `create` needs it too.
+- Your own SQL: `db(try sql"SELECT count(*) FROM orders WHERE product_id = ${id}".scalar<i64>())?`, or `.query_as<Order>()` with `SELECT ${cols_order()}`. `${}` is a bound parameter; an enum goes as `${sql.bind(status)}`. It is not limited to the caller's rows.
+- Dates are `str` in rules: compare them in SQL.
 
 ## Scenarios
 
-In `scenarios.vein` only. Steps are indented under `scenario <name>`; `#` starts a comment. Each starts with empty tables and needs a step.
+```blood scenarios_tests.blood
+namespace app
 
+test "a cancel gives the stock back" {
+    provide { Fresh } {
+        let p = TestProduct { price_cents: 200, stock: 5 }.made()
+        let o = TestOrder { product_id: p.id, quantity: 2 }.made()
+        assert o.total_cents == 400 && p.now().stock == 3
+        assert o.http_cancel(CancelOrder { reason: "late" }).status() == 200
+        assert o.now().status == OrderStatus.Cancelled && p.now().stock == 5
+    }
+}
+
+test "the last items sell once" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 5 }.made()
+        assert TestOrder { product_id: p.id }.call().times(8) == "5x201 3x409"
+        assert p.now().stock == 0 && Order.all().len() == 5
+    }
+}
+
+test "a paid order is frozen and private" {
+    provide { Fresh } {
+        let ana = test_user(.Clerk)
+        let p = TestProduct { stock: 5 }.made()
+        let o = TestOrder { product_id: p.id, by: ana }.made()
+        assert o.http_pay().times(2) == "1x200 1x409"
+        assert Order { quantity: 3, ..o.now() }.http_put().status() == 409
+        assert o.http_get().by(test_user(.Manager)).status() == 404
+    }
+}
 ```
-scenario cancel gives the stock back
-  product p price_cents=200
-  set p stock=5                       # writes a start= or computed field straight to the table
-  order o product=p quantity=2 -> 201 total_cents=400 status=open
-  expect p stock=3                    # reads the row
-  cancel o reason="too late" key=k -> 200
-  retry                               # the same request again: same status, same answer
-  expect p stock=5
-  expect 1 order status=cancelled     # how many rows the sender sees, at most 100
-  parallel 8 order product=p quantity=1 -> 5x201 3x409
-```
 
-- Requests: `order o field=value` (POST; the name `o` is optional), `update o field=value` (PUT of what `o` was sent with, plus these; `field=null` clears), `delete o`, `get o -> 404`, `pay o`, `restock p amount=5`. `parallel 8 <request>` sends them at once.
-- `-> status field=value`: optional, default success (201 create, else 200). In `parallel`: counts per status.
-- A required field you leave out gets a valid value, unique when the field is. A required ref you leave out uses the last row of that resource, or a new one; `product=new` makes a new one for this request.
-- `product=p` is short for `product_id=p`. Quote strings with spaces.
-- Each create and action gets its own `Idempotency-Key`; `key=name` sets it, to reuse.
-- `!field=value` sends what a client may not set (`!total_cents=1`), to show it is ignored.
-- With `roles`: `as manager <step>` sends as that role; `user bia clerk` then `as bia <step>` is a second person, and `owner=bia` works in `expect`. Without `as`, the row's creator sends if allowed, else a user of the first allowed role.
+- Each test with `Fresh` starts with empty tables. Test every rule: what it does, what it refuses, and two at once when it guards a number.
+- `TestOrder { field: value }`: what you leave out is valid, and a missing parent is made. A field with a starting value can be set here. `.made()` creates it and gives the row, `.call()` is only the request.
+- Requests: `o.http_get()`, `o.http_put()`, `o.http_delete()`, `o.http_<action>(input)`. Then `.status()`, `.answer().body`, `.times(8)`, `.by(user)`, or `.key("k")` to send the same request again. `TestCall.together(calls)` sends different ones at once.
+- Who sends: the owner of the row if the role allows it, else a user with an allowed role.
+- `o.now()` reads the row, `Order.all()` every row. To change a row: `..o.now()`, because `..o` would consume `o`.
+- A pure function needs only `test "x" { assert f(2) == 4 }`.
 
-What a scenario cannot say (a helper's return in a rule) goes in a Blood `test` in `rules/<resource>_tests.blood`.
+## Blood in short
 
-## Migrations
+- No imports: every file with `namespace app` sees the others. A method is `pub fn Order.is_big(o: Order) -> bool { o.quantity > 50 }`, never in an `impl`.
+- `let` is already mutable. The last expression is the result. `match`, `if x is .Some(v) { }`, `let .Some(v) = x else { return 0 }`, `for i in 0..n`, `xs.filter { x => x.ok }`, `"text $name ${a + b}"`, `xs.len()`.
+- Effects are in the signature: `-> T needs { service } fails { Error }`. `call()?` passes a failure on, `call() ?? value` replaces it, `(try call()).ok()` makes an Option. vein provides `sql.Db` and `Caller` to rules; a rule cannot reach the network or the clock (in SQL: `now()`).
+- There is no async or await: write direct code, the server runs requests in parallel. Tasks and channels: `llms/blood/concurrency.md`.
+- A parameter is borrowed: `.clone()` a `str` to keep it.
 
-Automatic and append-only. Allowed on an existing table: new optional or `start=` fields, new enum values, other `min` or `max`, new actions and rules. Refused: removing or renaming, changing type, `required`, `unique`, `owner` or a ref target, removing a role, and a new `required` field. Never edit `vein.lock` or `gen/` to get around it.
-Start over, only if the app never ran outside `check` and `dev`: `rm -rf gen vein.lock`, delete `rules/<name>.blood` (and `_tests`) of each removed or renamed resource, remove it from `scenarios.vein`, run `check`.
-A field made `computed` or `start=` leaves `NewOrder`: remove it from `sample_order` and your rules.
-
-## Run
-
-`bin/vein dev` serves on a free port with a throwaway database and prints the address; with `auth` or `roles` also the path of a file with a new `API_KEY` (sent as `Authorization: Bearer <key>`). Stop with Ctrl-C, or in the background `bin/vein dev stop` (also after `kill -9`).
-On your own database: `DATABASE_URL=... ~/.blood/bin/blood run` serves port 8080 or `PORT`; `API_KEY` needs 32 bytes.
-
-Never guess Blood syntax: `~/.blood/bin/blood guide`, `guide std`, `show SYM`. Blood TLS and crypto are unaudited: never production, never real money.
+Never production, never real money: Blood TLS and crypto are unaudited.

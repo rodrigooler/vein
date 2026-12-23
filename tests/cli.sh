@@ -52,7 +52,8 @@ rule Item.before_take
 want 0 "no scenario ran, so the rules are untested" "$vein" check
 git init -q . && git add -A
 out="$(git ls-files | tr '\n' ' ')"
-[ "$out" = ".gitattributes .gitignore AGENTS.md model.blood package.blood package.lock rules/item.blood vein.lock " ] || bad "files in git"
+case "$out" in *gen/*|*.blood/pkgs*) bad "generated files in git" ;; esac
+for f in CLAUDE.md llms/api.md llms/blood/effects.md vein.lock; do echo "$out" | grep -qF "$f " || bad "$f is not in git"; done
 
 scenario() { printf 'namespace app\n\ntest "take" {\n    provide { Fresh } {\n        let i = TestItem { stock: 1 }.made()\n        assert i.http_take().status() == 200 && i.now().stock == 0\n        %s\n    }\n}\n' "$1" >scenarios_tests.blood; }
 scenario 'assert i.http_take().status() == 409'
@@ -121,6 +122,11 @@ one_line "leftover rules"
 rm rules/item.blood rules/item_tests.blood
 printf 'namespace app\n\npub fn Thing.before_take(_old: Thing) {\n}\n' >rules/thing.blood
 want 0 "vein check: ok" "$vein" check
+
+# The examples of AGENTS.md are one app that passes.
+"$vein" new "$tmp/guide" >/dev/null && cd "$tmp/guide" && mkdir rules
+awk '/^```blood /{f=$2; printf "" >f; next} /^```/{f=""} f{print >f}' AGENTS.md
+want 0 "vein check: ok (3 scenarios)" "$vein" check
 
 [ $failed = 0 ] && echo "cli: ok"
 exit $failed
