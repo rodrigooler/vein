@@ -1,11 +1,9 @@
 #!/bin/sh
-# The framework's gate: the generator's self-check, every app in tests/, and an app made by "vein new".
+# The framework's gate: the generator's self-check, every app in tests/, and what "vein new" users see.
 # tests/*/vein.spec together use every feature of the generator.
 set -eu
 cd "$(dirname "$0")"
 root="$PWD"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
 
 bin/vein selftest
 for app in demo full users shop; do
@@ -16,5 +14,4 @@ for app in demo full users shop; do
     echo "tests/$app"
     bin/vein check
 done
-"$root/bin/vein" new "$tmp/app"
-"$tmp/app/bin/vein" check
+"$root/tests/cli.sh"
