@@ -1,4 +1,4 @@
-// Business rules for products. Hand-written: bin/vein creates this file once and never touches it again.
+// Business rules for products. Hand-written: bin/vein creates this file, then only adds functions that a new action or computed field needs.
 // Refuse with "fail Refused.Conflict" (409) or "fail Refused.Invalid" (422).
 namespace vein
 

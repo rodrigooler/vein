@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -14,6 +15,7 @@ OWNER = {"name": "owner_id", "type": "ref", "required": True, "unique": False, "
 TIMES = [{"name": n, "type": "timestamp", "required": True, "unique": False, "args": [], "default": "now()"} for n in ("created_at", "updated_at")]
 KEYS = {"name": "create_idempotency_keys", "up": "CREATE TABLE idempotency_keys(caller_id BIGINT NOT NULL, resource TEXT NOT NULL, key TEXT NOT NULL, "
         "body_hash TEXT NOT NULL, response TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (caller_id, resource, key))"}
+FIELD_TYPE = r"(str|int|money|bool|date|timestamp|enum|ref)(?:\(([^()]*)\))?"
 BLOOD_WORDS = set("""break const continue else enum false fn for if let loop match move mut namespace priv recur region
 requires ensures return self struct test true while""".split())
 # PostgreSQL reserved words, then names Postgres or the generated code already uses.
@@ -25,6 +27,8 @@ limit localtime localtimestamp natural not notnull null offset on only or order 
 references returning right select session_user similar some symmetric system_user table tablesample then to trailing
 true union unique user using variadic verbose when where window with
 id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle idempotency_keys""".split())
+# Action names that would clash with a generated function or path.
+TAKEN = BLOOD_WORDS | set("list get create update delete remove once lock settle handle new str int money bool date timestamp enum ref".split())
 TYPES = "Api ApiLive Page Refused Self Vec Option Result Map Set Box Copy Eq Show".split()
 
 
@@ -55,13 +59,20 @@ def fill(template, **values):
 
 # ---- spec ----
 
+def check_bounds(f):
+    need(f.get("min", -10**18) <= f.get("max", 10**18), "min is above max")
+    need(f["type"] not in ("str", "money") or f["min"] >= 0, "min must be 0 or more")
+    if f["type"] in ("int", "money") and "start" in f:
+        need(f.get("min", -10**18) <= int(f["start"]) <= f.get("max", 10**18), "start is outside min and max")
+
+
 def parse_field(words, resources):
-    need(len(words) >= 2, "a field is: name type [required] [unique] [filter] [min=N] [max=N]")
+    need(len(words) >= 2, "a field is: name type [required] [unique] [filter] [min=N] [max=N] [start=VALUE] [computed]")
     name = ident(words[0])
-    m = re.fullmatch(r"(str|int|money|bool|date|timestamp|enum|ref)(?:\(([^()]*)\))?", words[1])
+    m = re.fullmatch(FIELD_TYPE, words[1])
     need(m and (m[2] is not None) == (m[1] in ("enum", "ref")),
          f"bad type {words[1]!r}: use str, int, money, bool, date, timestamp, enum(a,b) or ref(resource)")
-    f = {"name": name, "type": m[1], "required": False, "unique": False, "filter": False, "args": []}
+    f = {"name": name, "type": m[1], "required": False, "unique": False, "filter": False, "computed": False, "args": []}
     if f["type"] == "enum":
         f["args"] = [ident(v, {"self"}) for v in m[2].split(",")]
         need(len({pascal(v) for v in f["args"]}) == len(f["args"]), "enum values repeat")
@@ -76,18 +87,25 @@ def parse_field(words, resources):
         key, eq, value = word.partition("=")
         need(key not in seen, f"{key!r} repeats")
         seen.add(key)
-        if word in ("required", "unique", "filter"):
+        if word in ("required", "unique", "filter", "computed"):
             f[word] = True
+        elif key == "start":
+            valid = {"enum": value in f["args"], "bool": value in ("true", "false"), "int": re.fullmatch(r"-?[0-9]{1,18}", value, re.ASCII),
+                     "money": re.fullmatch(r"[0-9]{1,18}", value, re.ASCII)}
+            need(valid.get(f["type"]), f"bad {word!r}: start= takes one value of an enum, int, money or bool field")
+            # The default fills rows that already exist when the field is new.
+            f.update(start=value, required=True, default=f"'{value}'" if f["type"] == "enum" else value)
         else:
             need(key in ("min", "max") and re.fullmatch(r"-?[0-9]{1,18}", value),
-                 f"bad modifier {word!r}: use required, unique, filter, min=N or max=N")
+                 f"bad modifier {word!r}: use required, unique, filter, computed, start=VALUE, min=N or max=N")
             need(f["type"] in ("str", "int", "money"), f"{key} does not apply to {f['type']}")
             f[key] = int(value)
     if f["type"] == "str":
         f.setdefault("max", 200)
     if f["type"] in ("str", "money"):
-        need(f.setdefault("min", 0) >= 0, "min must be 0 or more")
-    need(f.get("min", -10**18) <= f.get("max", 10**18), "min is above max")
+        f.setdefault("min", 0)
+    check_bounds(f)
+    need("start" not in f or not (f["unique"] or f["computed"]), "start= does not go with unique or computed")
     need(f["type"] != "str" or f["max"] > 0, "max must be 1 or more")
     need(not (f["type"] == "str" and f["unique"] and f["max"] > 2000), "a unique str needs max=2000 or less")
     return f
@@ -112,7 +130,80 @@ def parse_resource(words, roles):
     missing = [op for op, who in access.items() if roles and not who]
     need(not missing, f"say who may {', '.join(missing)}: read=any write={roles[0] if roles else ''}")
     return {"name": name, "table": table, "P": pascal(name), "S": pascal(table), "auth": "auth" in options, "owner": "owner" in options,
-            "access": {op: [] if who == ["any"] else who for op, who in access.items()}, "fields": []}
+            "access": {op: [] if who == ["any"] else who for op, who in access.items()}, "fields": [], "actions": [], "freeze": [], "limits": [], "checks": []}
+
+
+def from_client(r):
+    """The fields a client may send. The others belong to the rules: start= and computed."""
+    return [f for f in r["fields"] if "start" not in f and not f["computed"]]
+
+
+def field_of(r, name):
+    f = next((f for f in [OWNER] * r["owner"] + r["fields"] if f["name"] == name), None)
+    need(f, f"no field {name!r} above this line")
+    return f
+
+
+def condition(r, word):
+    """'status=open,paid' -> (field, values)"""
+    name, eq, values = word.partition("=")
+    f, values = field_of(r, name), values.split(",")
+    allowed = f["args"] if f["type"] == "enum" else ["true", "false"] if f["type"] == "bool" else []
+    need(eq and set(values) <= set(allowed), f"bad condition {word!r}: use field=value[,value] with an enum or bool field")
+    return f, values
+
+
+def parse_action(r, words, roles):
+    need(len(words) > 1, "an action is: action name [field from=a,b to=c] [roles=...]")
+    name = ident(words[1], TAKEN)
+    need(not re.match("(create|update|delete)_", name) and name not in [a["action"] for a in r["actions"]], f"action {name!r} is taken: rename it")
+    state = words[2] if len(words) > 2 and "=" not in words[2] else None
+    options = {}
+    for word in words[3 if state else 2:]:
+        key, eq, value = word.partition("=")
+        need(eq and key in ("from", "to", "roles") and key not in options, f"bad option {word!r}: an action is: action name [field from=a,b to=c] [roles=...]")
+        options[key] = value
+    # name, P and fields make the input of an action look like a resource to the helpers that write fields.
+    a = {"action": name, "name": f"{name}_{r['name']}", "P": pascal(name) + r["P"], "field": None, "fields": [], "owner": False}
+    need(bool(state) == ("from" in options) == ("to" in options), "a state change needs all three: action pay status from=open to=paid")
+    if state:
+        a["field"], a["from"] = condition(r, f"{state}={options['from']}")
+        _, (a["to"], *more) = condition(r, f"{state}={options['to']}")
+        need(not more and a["to"] not in a["from"], "to= is one value that is not in from=")
+        need("start" in a["field"], f"action {name} changes {state}: add start=<first value> to {state}, so that clients cannot set it around the action")
+    who = options.get("roles", "").split(",")
+    if roles:
+        need("roles" in options and (who == ["any"] or set(who) <= set(roles)), f"say who may {name}: roles=any, or roles from the roles line above")
+    else:
+        need("roles" not in options, "roles= needs a 'roles <name>...' line above")
+    a["roles"] = [] if who in (["any"], [""]) else who
+    return a
+
+
+def parse_rule(r, words):
+    if words[0] == "freeze":
+        need(len(words) == 2, "a freeze is: freeze status=paid")
+        r["freeze"].append(condition(r, words[1]))
+    elif words[0] == "limit":
+        need(len(words) in (4, 6) and re.fullmatch(r"[1-9][0-9]{0,8}", words[1], re.ASCII) and words[2] == "per" and words[4:5] in ([], ["where"]),
+             "a limit is: limit 10 per customer_id [where status=open]")
+        parent = field_of(r, words[3])
+        need(parent["type"] == "ref", f"limit counts per ref field: {words[3]} is not one")
+        r["limits"].append({"max": int(words[1]), "per": parent, "where": condition(r, words[5]) if len(words) == 6 else None})
+    else:
+        m = re.fullmatch(r"([a-z][a-z0-9_]*)(<=|>=|<|>)([a-z][a-z0-9_]*|-?[0-9]{1,18})", "".join(words[1:]), re.ASCII)
+        need(m, "a check is: check end_on > start_on, with <, <=, > or >=")
+        left, strict = field_of(r, m[1]), len(m[2]) == 1
+        if re.match("-?[0-9]", m[3]):
+            need(left["type"] in ("int", "money"), "only an int or money field compares with a number")
+            low = m[2][0] == ">"
+            edge = int(m[3]) + (strict if low else -strict)
+            left["min" if low else "max"] = max(edge, left.get("min", edge)) if low else min(edge, left.get("max", edge))
+            return check_bounds(left)
+        right = field_of(r, m[3])
+        kinds = [{"money": "int"}.get(f["type"], f["type"]) for f in (left, right)]
+        need(left is not right and kinds[0] == kinds[1] and kinds[0] in ("int", "date", "timestamp"), "a check compares two different fields, both numbers, both date or both timestamp")
+        r["checks"].append((left, right, strict) if m[2][0] == ">" else (right, left, strict))
 
 
 def users_table(roles):
@@ -131,6 +222,7 @@ def filters(f):
 
 def parse(text):
     resources, roles, app_auth, types = [], [], False, set(TYPES)
+    action, depth = None, 0
     for number, line in enumerate(text.splitlines(), 1):
         line = re.sub(r",\s+", ",", line.split("#")[0].rstrip())
         words = line.split()
@@ -139,11 +231,28 @@ def parse(text):
         try:
             if line[0].isspace():
                 need(resources, "a field needs a resource above it")
-                r = resources[-1]
-                f = parse_field(words, resources[:-1])
-                need(f["name"] not in [x["name"] for x in r["fields"]], f"field {f['name']!r} repeats")
-                r["fields"].append(f)
-                new_types = [r["P"] + pascal(f["name"])] if f["type"] == "enum" else []
+                r, new_types = resources[-1], []
+                indent = len(line.expandtabs()) - len(line.expandtabs().lstrip())
+                a_field = len(words) > 1 and re.fullmatch(FIELD_TYPE, words[1])
+                if action and indent > depth:
+                    f = parse_field(words, resources[:-1])
+                    need(not (f["unique"] or f["filter"] or f["computed"] or "start" in f), "the input of an action takes only required, min= and max=")
+                    need(f["name"] not in [x["name"] for x in action["fields"]], f"field {f['name']!r} repeats")
+                    new_types = [action["P"]] * (not action["fields"]) + [action["P"] + pascal(f["name"])] * (f["type"] == "enum")
+                    action["fields"].append(f)
+                elif words[0] == "action" and not a_field:
+                    action, depth = parse_action(r, words, roles), indent
+                    r["actions"].append(action)
+                elif words[0] in ("freeze", "limit", "check"):
+                    action = None
+                    parse_rule(r, words)
+                else:
+                    need(not (r["actions"] or r["freeze"] or r["limits"] or r["checks"]),
+                         "fields come first, above actions and rules. The input of an action is indented deeper than the action")
+                    f = parse_field(words, resources[:-1])
+                    need(f["name"] not in [x["name"] for x in r["fields"]], f"field {f['name']!r} repeats")
+                    new_types = [r["P"] + pascal(f["name"])] * (f["type"] == "enum") + [r["P"] + "Filter"] * (f["filter"] and not any(x["filter"] for x in r["fields"]))
+                    r["fields"].append(f)
             elif words == ["app", "auth"]:
                 app_auth, new_types = True, []
             elif words[0] == "roles":
@@ -152,7 +261,7 @@ def parse(text):
                 need(len(set(map(pascal, roles))) == len(roles), "roles repeat")
                 new_types = "User NewUser Users UsersSql UsersQuery UserRole UserToken Caller SignedIn".split()
             else:
-                r = parse_resource(words, roles)
+                r, action = parse_resource(words, roles), None
                 resources.append(r)
                 new_types = [r["P"], "New" + r["P"], r["S"], r["S"] + "Sql", r["S"] + "Query"]
             for t in new_types:
@@ -163,8 +272,9 @@ def parse(text):
     need(resources, "vein.spec: no resource declared")
     need(not (roles and app_auth), "vein.spec: with a roles line every resource needs a user: drop app auth")
     for r in resources:
-        need(r["fields"], f"vein.spec: resource {r['name']} has no fields")
+        need(from_client(r), f"vein.spec: resource {r['name']} has no field that a client sends")
         r["auth"] = r["auth"] or app_auth
+        need(not {a["name"] for a in r["actions"]} & {x["name"] for x in resources}, f"vein.spec: resource {r['name']}: an action and a resource make the same name, rename one")
         params = ["after", "limit"] + [p for f in r["fields"] for p, _ in filters(f)]
         need(len(set(params)) == len(params), f"vein.spec: resource {r['name']}: two filters share a query parameter, rename a field")
     return resources, roles
@@ -209,7 +319,7 @@ def migrate(resources, lock):
         for f in columns(r) if old is not None else []:
             if f["name"] not in old:
                 need(f is not OWNER, f"{table}: owner cannot be added to an existing table (old rows have no owner). Drop owner")
-                need(not f["required"] or "default" in f, f"{table}.{f['name']}: a new field on an existing table cannot be required (old rows have no value). Drop 'required' and enforce it in rules/{r['name']}.blood")
+                need(not f["required"] or "default" in f, f"{table}.{f['name']}: a new field on an existing table cannot be required (old rows have no value). Drop 'required' and enforce it in rules/{r['name']}.blood, or use start=VALUE if clients never send it")
                 up = f"ALTER TABLE {table} ADD COLUMN {column(r, f, 'ADD ')}{index.get(f['name'], '')}"
                 migrations.append({"name": f"add_{table}_{f['name']}", "up": up})
         tables[table] = shape
@@ -220,7 +330,7 @@ def migrate(resources, lock):
 
 def migrations_file(migrations):
     for m in migrations:
-        need(re.fullmatch(r"[\w (),;>=]+", m["name"] + m["up"], re.ASCII), "vein.lock was edited: restore it")
+        need(re.fullmatch(r"[\w (),;>='-]+", m["name"] + m["up"], re.ASCII), "vein.lock was edited: restore it")
     items = "".join(fill('''        sql.Migration {
             version: %n%,
             name: "%name%",
@@ -373,7 +483,7 @@ pub struct %P% {
 
 @derive(std.Json)
 pub struct New%P% {
-%fields%}
+%inputs%}
 
 pub fn validate_%name%(%arg%: New%P%) fails { Refused } {
 %checks%}
@@ -409,7 +519,7 @@ pub service %S% {
 
     @http.delete(path: "/{id}")
     fn remove(id: i64) -> %P% fails { std.NotFound, Refused }
-}
+%action_routes%}
 
 pub layer %S%Sql: %S% needs { %needs% } {
 %list%
@@ -428,7 +538,7 @@ pub layer %S%Sql: %S% needs { %needs% } {
 
     fn remove(id: i64) -> %P% fails { std.NotFound, Refused } {
 %may_delete%%tx_delete%    }
-}
+%action_handlers%}
 
 // What an Idempotency-Key is compared by. Absent fields are left out, so adding a field keeps older retries valid.
 fn body_of_%name%(input: New%P%) -> str {
@@ -449,23 +559,142 @@ fn once_%name%(input: New%P%, %once_param%) -> %P% needs { %needs% } fails { Ref
 // Each write runs with its rule in one transaction; update and delete hold the row lock.
 fn create_%name%(input: New%P%) -> %P% needs { %needs% } fails { Refused } {
 %own_refs%    before_create_%name%(input)?
-    db(try sql"INSERT INTO %table%(%names%) VALUES(%values%) RETURNING ${cols_%name%()}".returning_one<%P%>())?
+%computed%    %settle_new%db(try sql"INSERT INTO %table%(%names%) VALUES(%values%) RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
 }
 
 fn update_%name%(id: i64, input: New%P%) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
     let old = lock_%name%(id)?
-%own_refs%    before_update_%name%(old, input)?
-    db(try sql"UPDATE %table% SET %sets%, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?
+%frozen%%own_refs%    before_update_%name%(old, input)?
+%computed%    %settle_old%db(try sql"UPDATE %table% SET %sets%, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
 }
 
 fn delete_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
-    before_delete_%name%(lock_%name%(id)?)?
-    db(try sql"DELETE FROM %table% WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?
+%delete_rule%    db(try sql"DELETE FROM %table% WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?
 }
 
 fn lock_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
     let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope% FOR UPDATE".query_opt<%P%>())?
     found ?? fail std.NotFound {}
+}
+'''
+
+HELPERS = '''
+// For the rules in rules/. A row that does not exist, or belongs to another user, is a Conflict.
+pub fn %P%.find(id: i64) -> %P% needs { %needs% } fails { Refused } {
+    let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope%".query_opt<%P%>())?
+    found ?? fail Refused.Conflict
+}
+
+/// Like find, and nobody else can change the row until this request ends.
+pub fn %P%.lock(id: i64) -> %P% needs { %needs% } fails { Refused } {
+    let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope% FOR UPDATE".query_opt<%P%>())?
+    found ?? fail Refused.Conflict
+}
+
+/// Writes every field. A Conflict when the row changed since it was read, so a stale copy never overwrites.
+pub fn %P%.save(row: %P%) -> %P% needs { %needs% } fails { Refused } {
+%row_checks%%save_old%    let saved = db(try sql"UPDATE %table% SET %row_sets%, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at}%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
+    %settle_old%saved ?? fail Refused.Conflict%settled%
+}
+
+/// The same checks and rules as POST, inside the current transaction.
+pub fn %P%.create(input: New%P%) -> %P% needs { %all_needs% } fails { Refused } {
+    validate_%name%(input)?
+    create_%name%(input)?
+}
+'''
+
+ADD = '''
+/// Adds "by" (negative takes away) under a row lock. Outside min and max is a Conflict.
+pub fn %P%.add_%field%(id: i64, by: i64) -> %P% needs { %needs% } fails { Refused } {
+    let row = %P%.lock(id)?
+    let sum = row.%field%.checked_add(by) ?? fail Refused.Conflict
+%bounds%    row.%field% = sum
+    %P%.save(row)?
+}
+'''
+
+SEARCH = '''
+@derive(Eq, Show)
+pub struct %P%Filter {
+%params%}
+
+fn where_%name%(q: %P%Filter) -> sql.Query needs { %needs% } {
+    sql.and_all([
+        sql"id > 0",
+%predicates%    ])
+}
+
+pub fn %P%.count(q: %P%Filter) -> i64 needs { %needs% } fails { Refused } {
+    db(try sql"SELECT count(*) FROM %table% WHERE ${where_%name%(q)}".scalar<i64>())?
+}
+
+/// Every matching row in id order, with no page limit.
+pub fn %P%.list(q: %P%Filter) -> Vec<%P%> needs { %needs% } fails { Refused } {
+    db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE ${where_%name%(q)} ORDER BY id".query_as<%P%>())?
+}
+'''
+
+SETTLE = '''
+// The checks and limits of vein.spec. Every generated write ends here, so a refusal rolls it back.
+fn settle_%name%(%old%: Option<%P%>, move row: %P%) -> %P% needs { sql.Db } fails { Refused } {
+%rules%    row
+}
+'''
+
+# Taking the parent's lock after the write is safe: it does not conflict with the lock a foreign key takes, and the
+# count starts after the lock is held, so it sees every row committed by the requests that held it before.
+LIMIT = '''    %parent%
+        let counted = %was%
+        if %now%!counted {
+            let _ = db(try sql"SELECT id FROM %parents% WHERE id = ${parent} FOR NO KEY UPDATE".scalar_opt<i64>())?
+            let rows = db(try sql"SELECT count(*) FROM %table% WHERE %per% = ${parent}%where%".scalar<i64>())?
+            if rows > %max% { fail Refused.Conflict }
+        }
+    }
+'''
+
+ACTION_ROUTE = '''
+    @http.post(path: "/{id}/%action%")
+%body%    @http.headers(key: "Idempotency-Key")
+    fn %action%(id: i64, %input%key: str) -> %R% fails { std.NotFound, Refused }
+'''
+
+ACTION_HANDLER = '''
+    fn %action%(id: i64, %input%key: str) -> %R% fails { std.NotFound, Refused } {
+%may%%validate%%tx%    }
+'''
+
+ACTION = '''
+// Retrying with the same key gives the saved answer; the side effects of the rule happen once.
+fn once_%name%(id: i64, %input%key: str) -> %R% needs { %needs% } fails { std.NotFound, Refused } {
+    let body = "id=$id\\n"
+%push%    if replay(%caller%, "%table%/%action%", key, body)? is .Some(saved) {
+        return (try std.json.decode<%R%>(saved)).ok() ?? fail Refused.Unavailable
+    }
+    let row = act_%name%(id%pass%)?
+    remember(%caller%, "%table%/%action%", key, std.json.encode(row))?
+    row
+}
+
+fn act_%name%(id: i64%last%) -> %R% needs { %needs% } fails { std.NotFound, Refused } {
+    let old = lock_%resource%(id)?
+%guards%%own_refs%    before_%name%(old%pass%)?
+    %settle_old%db(try sql"UPDATE %table% SET %set%updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%resource%()}".returning_one<%R%>())?%settled%
+}
+'''
+
+ACTION_INPUT = '''
+@derive(std.Json)
+pub struct %P% {
+%fields%}
+
+pub fn validate_%name%(%arg%: %P%) fails { Refused } {
+%checks%}
+
+fn body_of_%name%(input: %P%) -> str {
+    let text = ""
+%body_parts%    text
 }
 '''
 
@@ -587,7 +816,7 @@ TX = '''        let tx = db(try sql.Db.begin(.Immediate))?
         row
 '''
 
-RULES = '''// Business rules for %table%. Hand-written: bin/vein creates this file once and never touches it again.
+RULES = '''// Business rules for %table%. Hand-written: bin/vein creates this file, then only adds functions that a new action or computed field needs.
 // Refuse with "fail Refused.Conflict" (409) or "fail Refused.Invalid" (422).
 namespace vein
 
@@ -603,6 +832,26 @@ pub fn before_update_%name%(_old: %P%, _input: New%P%) needs { sql.Db } fails { 
 }
 
 pub fn before_delete_%name%(_old: %P%) needs { sql.Db } fails { Refused } {
+}
+'''
+
+COMPUTE_RULE = '''
+/// The value of %field% on every POST and PUT. Write it: until then each of them answers 500.
+pub fn %fn%(_input: New%P%) -> %type% needs { sql.Db } fails { Refused } {
+    fail Refused.Unavailable
+}
+'''
+
+SAMPLE_RULE = '''
+/// A valid input for the action; the generated tests send it.
+pub fn sample_%name%(%params%) -> %P% {
+    %P% { %sample% }
+}
+'''
+
+ACTION_RULE = '''
+/// Side effects of POST /%table%/{id}/%action%. To refuse undoes everything.
+pub fn before_%name%(_old: %R%%input%) needs { sql.Db } fails { Refused } {
 }
 '''
 
@@ -679,8 +928,9 @@ def param_check(f, param):
     return f"        if q.{param} is .Some(v) {{ if {bad} {{ fail Refused.Invalid }} }}\n" if bad else ""
 
 
-def check(f):
-    v = f"input.{f['name']}" if f["required"] else "v"
+def check(f, at=None):
+    at = at or f"input.{f['name']}"
+    v = at if f["required"] else "v"
     if f["type"] == "str":
         # Postgres rejects NUL in TEXT; lengths are bytes.
         conds = [f"{v}.trim().is_empty()"] * f["required"] + [f"{v}.len() < {f['min']}"] * (f["min"] > 1)
@@ -692,7 +942,31 @@ def check(f):
     if not conds:
         return ""
     body = f"if {' || '.join(conds)} {{ fail Refused.Invalid }}"
-    return f"    {body}\n" if f["required"] else f"    if input.{f['name']} is .Some(v) {{ {body} }}\n"
+    return f"    {body}\n" if f["required"] else f"    if {at} is .Some(v) {{ {body} }}\n"
+
+
+def compare(rule, at):
+    """Refuses unless big > small (or >=). A null on either side passes, as in a SQL CHECK."""
+    big, small, strict = rule
+    a, b = (f"{at}.{f['name']}" if f["required"] else v for f, v in ((big, "a"), (small, "b")))
+    line = f"if {a} {'<=' if strict else '<'} {b} {{ fail Refused.Invalid }}"
+    for f, v in ((small, "b"), (big, "a")):
+        line = line if f["required"] else f"if {at}.{f['name']} is .Some({v}) {{ {line} }}"
+    return f"    {line}\n"
+
+
+def literal(r, f, value):
+    return f"{base_type(r, f)}.{pascal(value)}" if f["type"] == "enum" else value
+
+
+def holds(r, cond, at):
+    f, values = cond
+    wrap = "%s" if f["required"] else ".Some(%s)"
+    return "(" + " || ".join(f"{at}.{f['name']} == {wrap % literal(r, f, v)}" for v in values) + ")"
+
+
+def sql_value(f, value):
+    return f"'{value}'" if f["type"] == "enum" else value
 
 
 def enum_file(r, f):
@@ -719,10 +993,10 @@ def users_file(users):
         list=fill(LIST, P="User", S="Users", name="user", table="users", known='"after", "limit"', may_read="", param_checks="", predicates=""))
 
 
-def may(r, op):
-    if not r["access"][op]:
+def may(allowed):
+    if not allowed:
         return ""
-    others = " && ".join(f"Caller.role() != UserRole.{pascal(role)}" for role in r["access"][op])
+    others = " && ".join(f"Caller.role() != UserRole.{pascal(role)}" for role in allowed)
     return f"        if {others} {{ fail Refused.Forbidden }}\n"
 
 
@@ -736,29 +1010,97 @@ def body_part(f):
     return f"    {push('input.' + f['name'])}\n" if f["required"] else f"    if input.{f['name']} is .Some(v) {{ {push('v')} }}\n"
 
 
-def own_ref(f):
-    """A foreign key accepts any user's row: a missing row and a stranger's must look the same."""
-    if f["type"] != "ref" or not f["target"]["owner"]:
+def own_ref(f, stored=True):
+    """A foreign key accepts any user's row: a missing row and a stranger's must look the same.
+    The input of an action is not stored, so no foreign key checks it."""
+    if f["type"] != "ref" or stored and not f["target"]["owner"]:
         return ""
+    mine = " AND owner_id = ${Caller.id()}" * f["target"]["owner"]
     value = f"input.{f['name']}" if f["required"] else "v"
-    found = f'db(try sql"SELECT id FROM {f["target"]["table"]} WHERE id = ${{{value}}} AND owner_id = ${{Caller.id()}}".scalar_opt<i64>())?'
+    found = f'db(try sql"SELECT id FROM {f["target"]["table"]} WHERE id = ${{{value}}}{mine}".scalar_opt<i64>())?'
     body = f"if {found} is .None {{ fail Refused.Conflict }}"
     return f"    {body}\n" if f["required"] else f"    if input.{f['name']} is .Some(v) {{ {body} }}\n"
 
 
-def resource_file(r, needs):
-    fields = r["fields"]
-    names = [f["name"] for f in fields]
+def compute_fn(r, f):
+    return f"compute_{f['name']}_{r['name']}"
+
+
+def bound(f, value):
     # A required enum goes through sql.bind; every other value binds directly.
-    values = ["${sql.bind(input.%s)}" % f["name"] if f["type"] == "enum" and f["required"] else "${input.%s}" % f["name"] for f in fields]
-    checks = "".join(map(check, fields))
+    return "${sql.bind(%s)}" % value if f["type"] == "enum" and f["required"] else "${%s}" % value
+
+
+def helpers(r, needs, params, predicates, settle):
+    """The short queries of the rules."""
+    own = "sql.Db, Caller" if r["owner"] else "sql.Db"
+    common = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": own, **settle}
+    out = fill(HELPERS, all_needs=needs, scope=" AND owner_id = ${Caller.id()}" * r["owner"], save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
+               row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
+               row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
+    for f in r["fields"]:
+        if f["type"] in ("int", "money") and "start" in f:
+            bounds = " || ".join(f"sum {op} {f[k]}" for k, op in (("min", "<"), ("max", ">")) if k in f)
+            out += fill(ADD, field=f["name"], bounds=f"    if {bounds} {{ fail Refused.Conflict }}\n" * bool(bounds), **common)
+    if params:
+        out += fill(SEARCH, params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params), predicates=predicates.replace("            ", "        "), **common)
+    return out
+
+
+def settle_file(r):
+    if not (r["checks"] or r["limits"]):
+        return ""
+    rules = "".join(compare(c, "row") for c in r["checks"])
+    for limit in r["limits"]:
+        per, where = limit["per"], limit["where"]
+        was = f"old is .Some(was) && was.{per['name']} == row.{per['name']}" + (f" && {holds(r, where, 'was')}" if where else "")
+        rules += fill(LIMIT, per=per["name"], parent=f"{{\n        let parent = row.{per['name']}" if per["required"] else f"if row.{per['name']} is .Some(parent) {{", was=was, now=f"{holds(r, where, 'row')} && " if where else "",
+                      parents=per["args"][0], table=r["table"], max=limit["max"],
+                      where=f" AND {where[0]['name']} IN ({', '.join(sql_value(where[0], v) for v in where[1])})" if where else "")
+    return fill(SETTLE, P=r["P"], name=r["name"], old="old" if r["limits"] else "_old", rules=rules)
+
+
+def action_file(r, a, needs, settle):
+    """-> route, handler and functions of one action"""
+    has = bool(a["fields"])
+    f = a["field"]
+    guards = f"    if !{holds(r, (f, a['from']), 'old')} {{ fail Refused.Conflict }}\n" if f else ""
+    # A state change says in from= what it accepts; anything else respects freeze.
+    guards += "".join(f"    if {holds(r, z, 'old')} {{ fail Refused.Conflict }}\n" for z in r["freeze"] if z[0] is not f)
+    common = {"P": a["P"], "R": r["P"], "name": a["name"], "action": a["action"], "table": r["table"], "resource": r["name"], "needs": needs,
+              "input": f"input: {a['P']}, " * has, "last": f", input: {a['P']}" * has, "pass": ", input" * has, "caller": "Caller.id()" if "Caller" in needs else "0", **settle}
+    checks = "".join(map(check, a["fields"]))
+    out = "".join(enum_file(a, x) for x in a["fields"] if x["type"] == "enum")
+    if has:
+        out += fill(ACTION_INPUT, fields="".join(f"    {x['name']}: {blood_type(a, x)},\n" for x in a["fields"]), arg="input" if checks else "_input", checks=checks,
+                    body_parts="".join(map(body_part, sorted(a["fields"], key=lambda x: x["name"]))), **common)
+    out += fill(ACTION, push=f"    body.push(body_of_{a['name']}(input))\n" * has, guards=guards, own_refs="".join(own_ref(x, stored=False) for x in a["fields"]),
+                set=f"{f['name']} = {sql_value(f, a['to'])}, " if f else "", **common)
+    return (fill(ACTION_ROUTE, body="    @http.body(input)\n" * has, **common),
+            fill(ACTION_HANDLER, may=may(a["roles"]), validate=f"        validate_{a['name']}(input)?\n" * has, tx=fill(TX, call=f"once_{a['name']}(id{common['pass']}, key)"), **common), out)
+
+
+def resource_file(r, needs):
+    fields, inputs = r["fields"], from_client(r)
+    computed = [f for f in fields if f["computed"]]
+    values = {f["name"]: sql_value(f, f["start"]) if "start" in f else bound(f, f["name"] if f["computed"] else "input." + f["name"]) for f in fields}
+    names = list(values)
+    checks = "".join(map(check, inputs)) + "".join(compare(c, "input") for c in r["checks"] if c[0] in inputs and c[1] in inputs and c[0]["type"] != "timestamp")
+    ruled = bool(r["checks"] or r["limits"])
+    settle = {"settle_new": f"settle_{r['name']}(.None, " * ruled, "settle_old": f"settle_{r['name']}(.Some(old), " * ruled, "settled": ")?" * ruled}
+    frozen = "".join(f"    if {holds(r, z, 'old')} {{ fail Refused.Conflict }}\n" for z in r["freeze"])
+    acts = [action_file(r, a, needs, settle) for a in r["actions"]]
     tx = {f"tx_{op}": fill(TX, call=f"{op}_{r['name']}({args})") for op, args in (("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?"), ("update", "id, input"), ("delete", "id"))}
     params = [(f, param, op) for f in fields for param, op in filters(f)]
-    allowed = {f"may_{op}": may(r, op) for op in r["access"]}
+    allowed = {f"may_{op}": may(who) for op, who in r["access"].items()}
     predicates = '            sql"owner_id = ${Caller.id()}",\n' * r["owner"] + "".join(
         f"            sql.opt(q.{p}, |v| sql\"{f['name']} {op} ${{sql.bind(v)}}\"),\n" for f, p, op in params)
     return HEAD + "".join(enum_file(r, f) for f in fields if f["type"] == "enum") + fill(
         RESOURCE, P=r["P"], S=r["S"], name=r["name"], table=r["table"], arg="input" if checks else "_input", checks=checks,
+        action_routes="".join(a[0] for a in acts), action_handlers="".join(a[1] for a in acts), frozen=frozen,
+        delete_rule=f"    let old = lock_{r['name']}(id)?\n{frozen}    before_delete_{r['name']}(old)?\n",
+        computed="".join(f"    let {f['name']} = {compute_fn(r, f)}(input)?\n{check(f, f['name'])}" for f in computed),
+        inputs="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in inputs), **settle,
         fields="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in fields),
         params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params),
         # shortcut: only ref and unique columns have an index, add one to a filter that gets slow on a big table.
@@ -767,27 +1109,48 @@ def resource_file(r, needs):
                   param_checks="".join(param_check(f, p) for f, p, _ in params)),
         owner_field="    owner_id: i64,\n" * r["owner"], scope=" AND owner_id = ${Caller.id()}" * r["owner"],
         # By name, so a field added or moved in the spec does not reorder an older body.
-        body_parts="".join(map(body_part, sorted(fields, key=lambda f: f["name"]))),
+        body_parts="".join(map(body_part, sorted(inputs, key=lambda f: f["name"]))),
         key_source='@http.headers(key: "Idempotency-Key")' if needs_key(r) else "@http.request(req)",
         key_param="key: str" if needs_key(r) else "req: http.Request", once_param="key: str" if needs_key(r) else "given: Option<str>",
         no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input)? }}\n",
         caller="Caller.id()" if "Caller" in needs else "0",
-        needs=needs, own_refs="".join(map(own_ref, fields)),
-        cols=", ".join(["id"] + [select(f) for f in columns(r)]), names=", ".join(["owner_id"] * r["owner"] + names), values=", ".join(["${Caller.id()}"] * r["owner"] + values),
-        sets=", ".join(f"{n} = {v}" for n, v in zip(names, values)), **allowed, **tx)
+        needs=needs, own_refs="".join(map(own_ref, inputs)),
+        cols=", ".join(["id"] + [select(f) for f in columns(r)]), names=", ".join(["owner_id"] * r["owner"] + names), values=", ".join(["${Caller.id()}"] * r["owner"] + list(values.values())),
+        sets=", ".join(f"{n} = {v}" for n, v in values.items() if n not in [f["name"] for f in fields if "start" in f]), **allowed, **tx
+    ) + helpers(r, needs, params, predicates, settle) + settle_file(r) + "".join(a[2] for a in acts)
 
 
-def rules_file(r):
-    def sample(f):
+def sample(r, fields, checks=()):
+    must = [f for f in fields if f["required"]]
+    # Numbers as they are, dates in days and timestamps in hours after a fixed one, raised until every check holds.
+    rank = {f["name"]: max(f.get("min", 1), min(1, f.get("max", 1))) if f["type"] in ("int", "money") else 0 for f in must if f["type"] in ("int", "money", "date", "timestamp")}
+    for big, small, strict in [c for _ in checks for c in checks if c[0] in must and c[1] in must]:
+        rank[big["name"]] = max(rank[big["name"]], rank[small["name"]] + strict)
+
+    def value(f):
+        n = rank.get(f["name"])
         if f["type"] == "str":
             return '"%s"' % "sample"[:f["max"]].ljust(f["min"], "x")
         if f["type"] in ("int", "money"):
-            return max(f.get("min", 1), min(1, f.get("max", 1)))
-        return {"bool": "false", "date": '"2026-01-31"', "timestamp": '"2026-01-31T12:00:00Z"', "ref": f["name"], "enum": f"{base_type(r, f)}.{pascal((f['args'] or [''])[0])}"}[f["type"]]
-    must = [f for f in r["fields"] if f["required"]]
-    return fill(RULES, P=r["P"], name=r["name"], table=r["table"],
-                params=", ".join(f"{f['name']}: i64" for f in must if f["type"] == "ref"),
-                sample=", ".join(f"{f['name']}: {sample(f)}" for f in must))
+            return n
+        first = datetime(2026, 1, 31, 12)
+        return {"bool": lambda: "false", "date": lambda: f'"{first + timedelta(days=n):%Y-%m-%d}"', "timestamp": lambda: f'"{first + timedelta(hours=n):%Y-%m-%dT%H:%M:%SZ}"',
+                "ref": lambda: f["name"], "enum": lambda: f"{base_type(r, f)}.{pascal(f['args'][0])}"}[f["type"]]()
+    return {"params": ", ".join(f"{f['name']}: i64" for f in must if f["type"] == "ref"), "sample": ", ".join(f"{f['name']}: {value(f)}" for f in must)}
+
+
+def later_rules(r):
+    """Functions that a rules file needs for actions and computed fields: name -> text."""
+    out = {compute_fn(r, f): fill(COMPUTE_RULE, field=f["name"], fn=compute_fn(r, f), P=r["P"], type=blood_type(r, f).split(" =")[0]) for f in r["fields"] if f["computed"]}
+    for a in r["actions"]:
+        if a["fields"]:
+            out[f"sample_{a['name']}"] = fill(SAMPLE_RULE, name=a["name"], P=a["P"], **sample(a, a["fields"]))
+        out[f"before_{a['name']}"] = fill(ACTION_RULE, name=a["name"], table=r["table"], action=a["action"], R=r["P"], input=f", _input: {a['P']}" * bool(a["fields"]))
+    return out
+
+
+def rules_file(r):
+    return fill(RULES, P=r["P"], name=r["name"], table=r["table"], **sample(r, from_client(r), r["checks"])) + "".join(later_rules(r).values())
 
 
 def sample_call(r):
@@ -852,7 +1215,7 @@ def retry_tests(r, call):
     lines = [f"let again = {call('post', path, '.json(input)', key='same-key')}",
              f"assert again.status == 201 && again.json<{r['P']}>()? == row",
              f"assert {call('post', path, '.json(input)', key='${text_of(256)}')}.status == 422"]
-    change = next(((f, v) for f in r["fields"] if f["required"] and (v := other_value({**f, "model": base_type(r, f)}))), None)
+    change = next(((f, v) for f in from_client(r) if f["required"] and (v := other_value({**f, "model": base_type(r, f)}))), None)
     if change:
         lines += ["{", f"    let other = {sample_call(r)}", f"    other.{change[0]['name']} = {change[1]}",
                   f"    assert {call('post', path, '.json(other)', key='same-key')}.status == 409", "}"]
@@ -864,6 +1227,130 @@ def retry_tests(r, call):
 
 
 OPS = {"get": "read", "post": "create", "put": "update", "delete": "delete"}
+
+
+def bad_values(f):
+    if f["type"] == "str":
+        return [f"text_of({f['max'] + 1})", '"a\\0"'] + ['" "'] * f["required"] + [f"text_of({f['min'] - 1})"] * (f["min"] > 1)
+    if f["type"] in ("int", "money"):
+        return [str(f[k] + step) for k, step in (("min", -1), ("max", 1)) if k in f]
+    if f["type"] == "date":
+        return ['"2026-02-30"', '"2026-1-31"', '"0000-01-31"', '"2026-01-31T12:00:00Z"', '""']
+    if f["type"] == "timestamp":
+        return ['"2026-02-30T12:00:00Z"', '"2026-01-31T12:00:00"', '"2026-01-31T12:00:00+20:00"', '"2026-01-31"', '"2026-01-31T12:00:00.0000000Z"', '"2261-12-31T23:59:59.9999999Z"', '"1677-12-31T23:59:59Z"', '"2262-01-01T00:00:00Z"', '""']
+    return ["9223372036854775807"] if f["type"] == "ref" else []
+
+
+def forged(r):
+    """The sample plus every field the client may not set, each with a value it must not get."""
+    extra = ""
+    for f in r["fields"]:
+        if "start" in f or f["computed"]:
+            other = '\\"2199-12-31\\"'
+            if f["type"] == "enum":
+                other = next((f'\\"{v}\\"' for v in f["args"] if v != f.get("start")), None)
+            if f["type"] == "bool":
+                other = "true" if f.get("start") == "false" else "false"
+            if f["type"] in ("int", "money"):
+                other = int(f.get("start", 0)) + 1
+            extra += f'\\"{f["name"]}\\":{other},' if other is not None else ""
+    return f'.body_json(std.json.encode(input).replace("{{", "{{{extra}"))' if extra else ".json(input)"
+
+
+def put_state(r, f, value):
+    """Straight to the table: what clients cannot do."""
+    return f'let _ = sql"UPDATE {r["table"]} SET {f["name"]} = {value} WHERE id = ${{row.id}}".exec()?'
+
+
+def restore(r, f):
+    return put_state(r, f, bound(f, "row." + f["name"]) if f["required"] else "NULL")
+
+
+def action_tests(r, a, roles, strict, call):
+    path, f, codes = f"/{r['table']}/${{row.id}}/{a['action']}", a["field"], [200] if strict else [200, 409, 422]
+    sample_of = f"sample_{a['name']}({', '.join('made_%s.id' % x['target']['name'] for x in a['fields'] if x['type'] == 'ref' and x['required'])})"
+    body = f".json({sample_of})" if a["fields"] else ""
+    role, start = (a["roles"] or roles or [None])[0], [put_state(r, f, sql_value(f, a["from"][0]))] if f else []
+
+    def act(key, body=body, target=path, role=role, **who):
+        return call("post", target, body, key=key, role=role, **who)
+
+    lines = start + [f"assert {act('refused', role=x)}.status == 403" for x in roles if a["roles"] and x not in a["roles"]]
+    if r["auth"] or roles:
+        lines += [f'assert http.call_req(http.TestReq.post("{path}"){bearer}{keyed("refused")}{body}).status == 401' for bearer in ("", '.bearer("wrong")')]
+    if r["owner"]:
+        lines.append(f"assert {act('refused', user='you')}.status == 404")
+    lines += [f"assert {act('')}.status == 400", f"assert {act('refused', target=path.replace('${row.id}', '9223372036854775807'))}.status == 404"]
+    for x in a["fields"]:
+        for value in bad_values(x):
+            lines += ["{", f"    let bad = {sample_of}", f"    bad.{x['name']} = {value if x['required'] else f'.Some({value})'}",
+                      f"    assert {act('refused', '.json(bad)')}.status == {409 if x['type'] == 'ref' else 422}", "}"]
+    lines += [f"let done = {act('once')}", "assert " + " || ".join(f"done.status == {c}" for c in codes)]
+    if strict:
+        lines += [f"let after = done.json<{r['P']}>()?", "assert after.updated_at > row.updated_at", f"assert {act('once')}.json<{r['P']}>()? == after",
+                  f"assert {act('once', target=path.replace('${row.id}', '9223372036854775807'))}.status == 409"]
+        if f:
+            lines += [f"assert after.{f['name']} == {literal(r, f, a['to'])}", f"let _ = {call('put', path[:path.rindex('/')], forged(r))}",
+                      f"assert {call('get', path[:path.rindex('/')])}.json<{r['P']}>()?.{f['name']} == {literal(r, f, a['to'])}"]
+    if f:
+        for value in f["args"]:
+            if value not in a["from"]:
+                lines += [put_state(r, f, sql_value(f, value)), f"assert {act('refused')}.status == 409", f"assert {call('get', path[:path.rindex('/')])}.json<{r['P']}>()?.{f['name']} == {literal(r, f, value)}"]
+        lines.append(restore(r, f))
+    return ["{"] + ["    " + line for line in lines] + ["}"]
+
+
+def freeze_tests(r, roles, call):
+    row, lines = f"/{r['table']}/${{row.id}}", []
+    for f, values in r["freeze"]:
+        for value in values:
+            lines += [put_state(r, f, sql_value(f, value)), f"assert {call('put', row, '.json(input)')}.status == 409", f"assert {call('delete', row)}.status == 409"]
+            lines += [f"assert {call('post', row + '/' + a['action'], key='frozen', role=(a['roles'] or roles or [None])[0])}.status == 409" for a in r["actions"] if not a["field"] and not a["fields"]]
+        lines.append(restore(r, f))
+    return lines
+
+
+def check_tests(r, call):
+    """The nearest values that break each check."""
+    lines = []
+    for big, small, strict in r["checks"]:
+        if big not in from_client(r) or small not in from_client(r):
+            continue
+        low = max(f.get("min", -10**18) for f in (big, small))
+        if big["type"] in ("int", "money"):
+            pair = (max(low, 0), max(low, 0) + (not strict))
+        else:
+            end = "T12:00:00Z" * (big["type"] == "timestamp")
+            pair = (f'"2026-01-30{end}"', f'"2026-01-3{0 if strict else 1}{end}"')
+        lines += ["{", f"    let bad = {sample_call(r)}"]
+        lines += [f"    bad.{f['name']} = {v if f['required'] else f'.Some({v})'}" for f, v in zip((big, small), pair)]
+        lines += [f"    assert {call('post', '/' + r['table'], '.json(bad)')}.status == 422", f"    assert {call('put', '/' + r['table'] + '/${row.id}', '.json(bad)')}.status == 422", "}"]
+    return lines
+
+
+def limit_tests(r, roles, call):
+    """Fills the table past the limit, then tries every way in."""
+    names, lines = ", ".join(f["name"] for f in columns(r)), []
+    for limit in r["limits"]:
+        per, where, row = limit["per"], limit["where"], f"/{r['table']}/${{row.id}}"
+        if not per["required"] or any(f["unique"] for f in r["fields"]):
+            continue
+        f, values = where or (None, [])
+        lines += ["{"] + ([put_state(r, f, sql_value(f, values[0]))] if f else [])
+        lines += [f'let _ = sql"INSERT INTO {r["table"]}({names}) SELECT {names} FROM {r["table"]}, generate_series(1, {limit["max"]}) AS filler WHERE id = ${{row.id}}".exec()?']
+        sent = f in from_client(r)
+        if not f or sent or f["start"] in values:
+            lines += [f"let more = {sample_call(r)}"] + ([f"more.{f['name']} = {literal(r, f, values[0]) if f['required'] else f'.Some({literal(r, f, values[0])})'}"] if sent else [])
+            lines += [f"assert {call('post', '/' + r['table'], '.json(more)')}.status == 409"]
+            out = next((v for v in (f["args"] or ["true", "false"]) if v not in values), None) if sent else None
+            if out and not r["freeze"]:
+                # A counted row may still change; one that is not counted may not come in.
+                lines += [f"assert {call('put', row, '.json(more)')}.status == 200", put_state(r, f, sql_value(f, out)), f"assert {call('put', row, '.json(more)')}.status == 409"]
+        for a in r["actions"]:
+            if f and a["field"] is f and a["to"] in values and not a["fields"] and a["from"][0] not in values:
+                lines += [put_state(r, f, sql_value(f, a["from"][0])), f"assert {call('post', row + '/' + a['action'], key='full', role=(a['roles'] or roles or [None])[0])}.status == 409"]
+        lines += [f'let _ = sql"DELETE FROM {r["table"]} WHERE id > ${{row.id}}".exec()?'] + ([restore(r, f)] if f else []) + ["}"]
+    return lines
 
 
 def sign_in(r, method, roles, user="me", role=None):
@@ -970,11 +1457,16 @@ def test_section(r, roles, layers, strict):
         lines.append(f"assert {expr}.status == {codes[0]}" if len(codes) == 1 else
                      f"let {(v := 's%d' % len(lines))} = {expr}.status\nassert " + " || ".join(f"{v} == {c}" for c in codes))
 
+    # A row that is frozen from the start refuses like a hand-written rule.
+    strict = strict and not any(f.get("start", (f["args"] or ["false"])[0]) in values for f, values in r["freeze"])
     # Hand-written rules may refuse the sample's update or delete, or answer 422 before a foreign key answers 409.
     refusable, refused = ([200], [409]) if strict else ([200, 409, 422], [409, 422])
-    lines += [f"let input = {sample_call(r)}", f"let made = {call('post', path, '.json(input)', key='same-key')}", "assert made.status == 201",
+    # Tests that create more rows need room under the limits.
+    roomy = strict and all(limit["max"] >= 10 for limit in r["limits"])
+    lines += [f"let input = {sample_call(r)}", f"let made = {call('post', path, forged(r), key='same-key')}", "assert made.status == 201",
               f"let row = made.json<{r['P']}>()?"]
-    lines += access_tests(r, roles, strict, call) if roles else []
+    lines += [f"assert row.{f['name']} == {literal(r, f, f['start'])}" for f in r["fields"] if "start" in f]
+    lines += access_tests(r, roles, roomy, call) if roles else []
     lines += retry_tests(r, call)
     lines += [f"assert {call('get', path + '/${row.id}')}.json<{r['P']}>()? == row",
               f"let page = {call('get', path + '?limit=1&after=${row.id - 1}')}.json<Page<{r['P']}>>()?",
@@ -985,22 +1477,23 @@ def test_section(r, roles, layers, strict):
     for f in r["fields"]:
         if f["filter"]:
             lines += filter_tests(r, f, strict, lambda target: call("get", target))
-    if strict and not any(f["unique"] for f in r["fields"]):
+    if roomy and not any(f["unique"] for f in r["fields"]):
         lines += [f"let second = {call('post', path, '.json(input)')}.json<{r['P']}>()?",
                   f"let first_page = {call('get', path + '?limit=1&after=${row.id - 1}')}.json<Page<{r['P']}>>()?",
                   "assert first_page.items.len() == 1 && first_page.items[0] == row && first_page.next == .Some(row.id)",
                   f"let last_page = {call('get', path + '?limit=1&after=${row.id}')}.json<Page<{r['P']}>>()?",
                   "assert last_page.items.len() == 1 && last_page.items[0] == second && last_page.next == .None"]
-    expect(call("put", path + "/${row.id}", ".json(input)"), *refusable)
+    expect(call("put", path + "/${row.id}", forged(r)), *refusable)
+    lines += [f"assert {call('get', path + '/${row.id}')}.json<{r['P']}>()?.{f['name']} == row.{f['name']}" for f in r["fields"] if "start" in f]
     if strict:
         lines += [f"let changed = {call('get', path + '/${row.id}')}.json<{r['P']}>()?",
                   "assert changed.created_at == row.created_at && changed.updated_at > row.updated_at",
                   f"assert {call('post', path, '.json(input)', key='same-key')}.json<{r['P']}>()? == row"]
     expect(call("put", path + "/9223372036854775807", ".json(input)"), 404)
     expect(call("get", path + "/abc"), 404)
-    if any(f["required"] for f in r["fields"]):
+    if any(f["required"] for f in from_client(r)):
         expect(call("post", path, '.body_json("{}")'), 422)
-    if any(f["unique"] for f in r["fields"]):
+    if any(f["unique"] for f in from_client(r)):
         expect(call("post", path, ".json(input)"), 409)
     if r["auth"] or roles:
         for method, target in (("get", path), ("post", path), ("get", path + "/${row.id}"), ("put", path + "/${row.id}"), ("delete", path + "/${row.id}")):
@@ -1008,26 +1501,19 @@ def test_section(r, roles, layers, strict):
             lines.append(f'assert http.call_req(http.TestReq.{method}("{target}").bearer("wrong")).status == 401')
             if roles:
                 lines.append(f'assert http.call_req(http.TestReq.{method}("{target}").bearer("test-key")).status == 401')
-    for f in r["fields"]:
-        bad = []
-        if f["type"] == "str":
-            bad = [f"text_of({f['max'] + 1})", '"a\\0"'] + ['" "'] * f["required"] + [f"text_of({f['min'] - 1})"] * (f["min"] > 1)
-        elif f["type"] in ("int", "money"):
-            bad = [str(f[k] + step) for k, step in (("min", -1), ("max", 1)) if k in f]
-        elif f["type"] == "date":
-            bad = ['"2026-02-30"', '"2026-1-31"', '"0000-01-31"', '"2026-01-31T12:00:00Z"', '""']
-        elif f["type"] == "timestamp":
-            bad = ['"2026-02-30T12:00:00Z"', '"2026-01-31T12:00:00"', '"2026-01-31T12:00:00+20:00"', '"2026-01-31"', '"2026-01-31T12:00:00.0000000Z"', '"2261-12-31T23:59:59.9999999Z"', '"1677-12-31T23:59:59Z"', '"2262-01-01T00:00:00Z"', '""']
-        elif f["type"] == "ref":
-            bad = ["9223372036854775807"]
-        for value in bad:
+    for f in from_client(r):
+        for value in bad_values(f):
             lines += ["{", f"    let bad = {sample_call(r)}", f"    bad.{f['name']} = {value if f['required'] else f'.Some({value})'}"]
             expect(call("post", path, ".json(bad)"), *(refused if f["type"] == "ref" else [422]))
             lines[-1] = "    " + lines[-1].replace("\n", "\n    ")
             lines.append("}")
-        for value in ('"1678-01-01T00:00:00Z"', '"2261-12-31T23:59:59.999999Z"') if f["type"] == "timestamp" and strict and not f["unique"] else ():
+        for value in ('"1678-01-01T00:00:00Z"', '"2261-12-31T23:59:59.999999Z"') if f["type"] == "timestamp" and roomy and not (f["unique"] or r["checks"]) else ():
             lines += ["{", f"    let edge = {sample_call(r)}", f"    edge.{f['name']} = {value if f['required'] else f'.Some({value})'}"]
             lines += [f"    assert {call('post', path, '.json(edge)')}.status == 201", "}"]
+    lines += check_tests(r, call) + freeze_tests(r, roles, call)
+    for a in r["actions"]:
+        lines += action_tests(r, a, roles, strict, call)
+    lines += limit_tests(r, roles, call) if strict else []
     for p in {f["target"]["name"]: f["target"] for f in r["fields"] if f["type"] == "ref" and f["required"]}.values():
         expect(f'http.call_req(http.TestReq.delete("/{p["table"]}/${{made_{p["name"]}.id}}"){sign_in(p, "delete", roles)})', *refused)
     expect(call("delete", path + "/${row.id}"), *refusable)
@@ -1067,10 +1553,11 @@ def plan(spec, lock, files):
         sections = users_section(resources[0], roles, layers_in_tests)
     for r in resources:
         rules = f"rules/{r['name']}.blood"
-        if rules not in files:
-            out[rules] = rules_file(r)
+        missing = [] if rules not in files else [text for name, text in later_rules(r).items() if not re.search(rf"^\s*(pub\s+)?fn\s+{name}\(", files[rules], re.M)]
+        if rules not in files or missing:
+            out[rules] = files[rules].rstrip("\n") + "\n" + "".join(missing) if missing else rules_file(r)
         out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles else "sql.Db")
-        untouched = all(files.get(f"rules/{p['name']}.blood", rules_file(p)) == rules_file(p) for p in parents(r) + [r])
+        untouched = all(files.get(f"rules/{p['name']}.blood", rules_file(p)).partition("namespace")[2] == rules_file(p).partition("namespace")[2] for p in parents(r) + [r])
         sections += test_section(r, roles, layers_in_tests, untouched)
     out["gen/app_tests.blood"] = HEAD + fill(TESTS, sections=sections, acting=ACTING * bool(roles))
     out["main.blood"] = HEAD + fill(MAIN, layers=layers + "(key)" * auth, key=MAIN_KEY * auth)
@@ -1149,6 +1636,27 @@ def selftest():
     assert refused(shop.replace("products read", "products owner read"), three), "owner added to a table with rows"
     assert refused(shop.replace("sales owner", "sales"), three), "owner removed"
     assert refused(base.replace("products\n", "products owner\n")) and refused(base.replace("products\n", "products read=any\n")), "access without roles"
+    # Actions, rules and fields the client may not set.
+    acts = more + "  total_cents money computed\n  stage enum(new,sent) start=new\n  action send stage from=new to=sent\n    note str required\n  freeze stage=sent\n  limit 5 per product_id where state=open\n"
+    four = run(acts, edited)
+    assert "ADD COLUMN stage TEXT NOT NULL DEFAULT 'new'" in four["gen/migrations.blood"] and run(acts, four) == four
+    assert four["rules/sale.blood"].startswith("mine\n") and re.findall(r"^pub fn (\w+)", four["rules/sale.blood"], re.M) == ["compute_total_cents_sale", "sample_send_sale", "before_send_sale"]
+    sent = re.search(r"pub struct NewSale {.*?\n}", four["gen/sales.blood"], re.S)[0]
+    assert "stage" not in sent and "total_cents" not in sent, "a client can set a field of the rules"
+    assert "stage = " not in re.search(r"fn update_sale.*?\n}", four["gen/sales.blood"], re.S)[0], "PUT bypasses the action"
+    ends = "  a_on date required\n  b_on date required\n  check b_on > a_on\n  check price_cents <= 50\n"
+    assert 'b_on: "2026-02-01"' in run(base + ends)["rules/product.blood"] and "price_cents > 50" in run(base + ends)["gen/products.blood"]
+    assert not refused(base + "  action str required\n"), "a field named action"
+    for before, after in ((" start=new", ""), ("start=new", "start=old"), ("start=new", "start=new unique"), ("from=new to=sent", "from=new"), ("from=new", "from=new,sent"), ("to=sent", "to=gone"),
+                          ("action send stage", "action send nope"), ("action send", "action list"), ("action send", "action create_x"), ("to=sent", "to=sent roles=boss"), ("    note str", "    note str unique"),
+                          ("    note str", "  note str"), ("freeze stage=sent", "freeze stage=x"), ("freeze stage=sent", "freeze product_id=1"), ("limit 5", "limit 0"), ("per product_id", "per state"),
+                          ("where state=open", "when state=open"), ("computed", "computed start=1"), ("freeze stage=sent", "check state > stage"), ("freeze stage=sent", "check total_cents > stage"),
+                          ("freeze stage=sent", "check total_cents < 0"), ("freeze stage=sent", "action send stage from=new to=sent")):
+        assert before in acts and refused(acts.replace(before, after, 1), two), f"accepted: {after or 'without ' + before}"
+    assert refused(shop + "  stage enum(a,b) start=a\n  action go stage from=a to=b\n", three), "an action open to every role by default"
+    assert not refused(shop + "  stage enum(a,b) start=a\n  action go stage from=a to=b roles=boss\n", three)
+    assert refused(base + "  action pay\nresource pay_product pays\n  a int\n"), "two functions with one name"
+
     assert "has_key(r.bearer(), key)" not in one["gen/app.blood"] and run("app auth\n" + base)["gen/app.blood"].count("if !has_key") == 1
     print("vein selftest: ok")
 

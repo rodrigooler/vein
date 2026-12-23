@@ -134,11 +134,38 @@ fn update_product(id: i64, input: NewProduct) -> Product needs { sql.Db } fails 
 }
 
 fn delete_product(id: i64) -> Product needs { sql.Db } fails { std.NotFound, Refused } {
-    before_delete_product(lock_product(id)?)?
+    let old = lock_product(id)?
+    before_delete_product(old)?
     db(try sql"DELETE FROM products WHERE id = $id RETURNING ${cols_product()}".returning_one<Product>())?
 }
 
 fn lock_product(id: i64) -> Product needs { sql.Db } fails { std.NotFound, Refused } {
     let found = db(try sql"SELECT ${cols_product()} FROM products WHERE id = $id FOR UPDATE".query_opt<Product>())?
     found ?? fail std.NotFound {}
+}
+
+// For the rules in rules/. A row that does not exist, or belongs to another user, is a Conflict.
+pub fn Product.find(id: i64) -> Product needs { sql.Db } fails { Refused } {
+    let found = db(try sql"SELECT ${cols_product()} FROM products WHERE id = $id".query_opt<Product>())?
+    found ?? fail Refused.Conflict
+}
+
+/// Like find, and nobody else can change the row until this request ends.
+pub fn Product.lock(id: i64) -> Product needs { sql.Db } fails { Refused } {
+    let found = db(try sql"SELECT ${cols_product()} FROM products WHERE id = $id FOR UPDATE".query_opt<Product>())?
+    found ?? fail Refused.Conflict
+}
+
+/// Writes every field. A Conflict when the row changed since it was read, so a stale copy never overwrites.
+pub fn Product.save(row: Product) -> Product needs { sql.Db } fails { Refused } {
+    if row.name.trim().is_empty() || row.name.len() > 200 || row.name.contains("\0") { fail Refused.Invalid }
+    if row.price_cents < 0 { fail Refused.Invalid }
+    let saved = db(try sql"UPDATE products SET name = ${row.name}, price_cents = ${row.price_cents}, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at} RETURNING ${cols_product()}".returning_opt<Product>())?
+    saved ?? fail Refused.Conflict
+}
+
+/// The same checks and rules as POST, inside the current transaction.
+pub fn Product.create(input: NewProduct) -> Product needs { sql.Db } fails { Refused } {
+    validate_product(input)?
+    create_product(input)?
 }
