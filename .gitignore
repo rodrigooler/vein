@@ -1,14 +1,11 @@
 .blood/
-*.exe
-*.dll
-*.pdb
-*.lib
-*.exp
-*.o
-*.obj
-/vein
+.vein/
+__pycache__/
+# Test apps hold their spec, scenarios, hand-written rules and Blood tests. check.sh writes everything else.
 /tests/*/*
 !/tests/*/vein.spec
-!/tests/full/race_tests.blood
+!/tests/*/scenarios.vein
+!/tests/demo/rules
 !/tests/shop/rules
 !/tests/shop/shop_tests.blood
+!/tests/full/race_tests.blood
