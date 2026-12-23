@@ -53,12 +53,12 @@ def fill(template, **values):
 # ---- spec ----
 
 def parse_field(words, resources):
-    need(len(words) >= 2, "a field is: name type [required] [unique] [min=N] [max=N]")
+    need(len(words) >= 2, "a field is: name type [required] [unique] [filter] [min=N] [max=N]")
     name = ident(words[0])
     m = re.fullmatch(r"(str|int|money|bool|date|timestamp|enum|ref)(?:\(([^()]*)\))?", words[1])
     need(m and (m[2] is not None) == (m[1] in ("enum", "ref")),
          f"bad type {words[1]!r}: use str, int, money, bool, date, timestamp, enum(a,b) or ref(resource)")
-    f = {"name": name, "type": m[1], "required": False, "unique": False, "args": []}
+    f = {"name": name, "type": m[1], "required": False, "unique": False, "filter": False, "args": []}
     if f["type"] == "enum":
         f["args"] = [ident(v, {"self"}) for v in m[2].split(",")]
         need(len({pascal(v) for v in f["args"]}) == len(f["args"]), "enum values repeat")
@@ -73,11 +73,11 @@ def parse_field(words, resources):
         key, eq, value = word.partition("=")
         need(key not in seen, f"{key!r} repeats")
         seen.add(key)
-        if word in ("required", "unique"):
+        if word in ("required", "unique", "filter"):
             f[word] = True
         else:
             need(key in ("min", "max") and re.fullmatch(r"-?[0-9]{1,18}", value),
-                 f"bad modifier {word!r}: use required, unique, min=N or max=N")
+                 f"bad modifier {word!r}: use required, unique, filter, min=N or max=N")
             need(f["type"] in ("str", "int", "money"), f"{key} does not apply to {f['type']}")
             f[key] = int(value)
     if f["type"] == "str":
@@ -88,6 +88,15 @@ def parse_field(words, resources):
     need(f["type"] != "str" or f["max"] > 0, "max must be 1 or more")
     need(not (f["type"] == "str" and f["unique"] and f["max"] > 2000), "a unique str needs max=2000 or less")
     return f
+
+
+def filters(f):
+    """Query parameters of a field, each with its SQL operator."""
+    if not f["filter"]:
+        return []
+    if f["type"] in ("date", "timestamp"):
+        return [(f["name"] + "_from", ">="), (f["name"] + "_before", "<")]
+    return [(f["name"], "=")]
 
 
 def parse(text):
@@ -123,6 +132,8 @@ def parse(text):
     for r in resources:
         need(r["fields"], f"vein.spec: resource {r['name']} has no fields")
         r["auth"] = r["auth"] or app_auth
+        params = ["after", "limit"] + [p for f in r["fields"] for p, _ in filters(f)]
+        need(len(set(params)) == len(params), f"vein.spec: resource {r['name']}: two filters share a query parameter, rename a field")
     return resources
 
 
@@ -245,7 +256,7 @@ pub fn valid_timestamp(s: str) -> bool {
 '''
 
 ENUM = '''
-@derive(std.Json, Copy, Eq, Show)
+@derive(std.Json, http.ParamValue, Copy, Eq, Show)
 pub enum %E% {
 %variants%}
 
@@ -287,7 +298,7 @@ fn cols_%name%() -> sql.Query {
 pub struct %S%Query {
     after: i64 = 0,
     limit: i64 = 50,
-}
+%params%}
 
 @derive(http.Api)
 pub service %S% {
@@ -313,8 +324,11 @@ pub service %S% {
 pub layer %S%Sql: %S% needs { sql.Db } {
     fn list(q: %S%Query) -> Page<%P%> fails { Refused } {
         if q.limit < 1 || q.limit > 100 { fail Refused.Invalid }
+%param_checks%        let matches = sql.and_all([
+            sql"id > ${q.after}",
+%predicates%        ])
         // One row more than asked tells whether there is a next page.
-        let items = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id > ${q.after} ORDER BY id LIMIT ${q.limit + 1}".query_as<%P%>())?
+        let items = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE $matches ORDER BY id LIMIT ${q.limit + 1}".query_as<%P%>())?
         let next: Option<i64> = .None
         if items.len() > q.limit.to_u64() {
             items = items.slice(0, q.limit.to_u64())
@@ -431,9 +445,18 @@ test "generated API" {
 '''
 
 
+def base_type(r, f):
+    return {"str": "str", "date": "str", "timestamp": "str", "bool": "bool", "enum": r["P"] + pascal(f["name"])}.get(f["type"], "i64")
+
+
 def blood_type(r, f):
-    t = {"str": "str", "date": "str", "timestamp": "str", "bool": "bool", "enum": r["P"] + pascal(f["name"])}.get(f["type"], "i64")
+    t = base_type(r, f)
     return t if f["required"] else f"Option<{t}> = .None"
+
+
+def param_check(f, param):
+    bad = {"str": 'v.contains("\\0")', "date": "!valid_date(v)", "timestamp": "!valid_timestamp(v)"}.get(f["type"])
+    return f"        if q.{param} is .Some(v) {{ if {bad} {{ fail Refused.Invalid }} }}\n" if bad else ""
 
 
 def check(f):
@@ -456,7 +479,7 @@ def enum_file(r, f):
     values = [(v, pascal(v)) for v in f["args"]]
     e = r["P"] + pascal(f["name"])
     return fill(ENUM, E=e,
-                variants="".join(f'    @std.Json(rename: "{v}") {p},\n' for v, p in values),
+                variants="".join(f'    @std.Json(rename: "{v}") @http.ParamValue(rename: "{v}") {p},\n' for v, p in values),
                 to="".join(f'            {e}.{p} => sql.text("{v}"),\n' for v, p in values),
                 **{"from": "".join(f'        if s == "{v}" {{ return {e}.{p} }}\n' for v, p in values)})
 
@@ -475,9 +498,14 @@ def resource_file(r):
     values = ["${sql.bind(input.%s)}" % f["name"] if f["type"] == "enum" and f["required"] else "${input.%s}" % f["name"] for f in fields]
     checks = "".join(map(check, fields))
     tx = {f"tx_{op}": fill(TX, call=f"{op}_{r['name']}({args})") for op, args in (("create", "input"), ("update", "id, input"), ("delete", "id"))}
+    params = [(f, param, op) for f in fields for param, op in filters(f)]
     return HEAD + "".join(enum_file(r, f) for f in fields if f["type"] == "enum") + fill(
         RESOURCE, P=r["P"], S=r["S"], name=r["name"], table=r["table"], arg="input" if checks else "_input", checks=checks,
         fields="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in fields),
+        params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params),
+        param_checks="".join(param_check(f, p) for f, p, _ in params),
+        # shortcut: only ref and unique columns have an index, add one to a filter that gets slow on a big table.
+        predicates="".join(f"            sql.opt(q.{p}, |v| sql\"{f['name']} {op} ${{sql.bind(v)}}\"),\n" for f, p, op in params),
         cols=", ".join(["id"] + [select(f) for f in columns(r)]), names=", ".join(names), values=", ".join(values),
         sets=", ".join(f"{n} = {v}" for n, v in zip(names, values)), **tx)
 
@@ -488,7 +516,7 @@ def rules_file(r):
             return '"%s"' % "sample"[:f["max"]].ljust(f["min"], "x")
         if f["type"] in ("int", "money"):
             return max(f.get("min", 1), min(1, f.get("max", 1)))
-        return {"bool": "false", "date": '"2026-01-31"', "timestamp": '"2026-01-31T12:00:00Z"', "ref": f["name"], "enum": f"{blood_type(r, f)}.{pascal((f['args'] or [''])[0])}"}[f["type"]]
+        return {"bool": "false", "date": '"2026-01-31"', "timestamp": '"2026-01-31T12:00:00Z"', "ref": f["name"], "enum": f"{base_type(r, f)}.{pascal((f['args'] or [''])[0])}"}[f["type"]]
     must = [f for f in r["fields"] if f["required"]]
     return fill(RULES, P=r["P"], name=r["name"], table=r["table"],
                 params=", ".join(f"{f['name']}: i64" for f in must if f["type"] == "ref"),
@@ -506,6 +534,38 @@ def parents(r):
         if f["type"] == "ref" and f["required"]:
             out += [p for p in parents(f["target"]) + [f["target"]] if p not in out]
     return out
+
+
+def filter_tests(r, f, strict, get):
+    """Lines that fail when a filter is ignored, inverted or lets a bad value through."""
+    name, kind, model = f["name"], f["type"], base_type(r, f)
+    path = f"/{r['table']}"
+
+    def listed(param, value):
+        query = f"{r['S']}Query {{ after: row.id - 1, {param}: .Some({value}) }}"
+        url = f'{r["S"]}.Url {{ prefix: "{path}" }}.list({query})'
+        return f"{get('${' + url + '}')}.json<Page<{r['P']}>>()?.items.contains(row)"
+
+    if kind in ("date", "timestamp"):
+        far = '"2200-01-31"' if kind == "date" else '"2200-01-31T12:00:00Z"'
+        lines = [f"assert {get(f'{path}?{p}=2026-02-30')}.status == 422" for p, _ in filters(f)]
+        if f["required"]:
+            same = f'"${{row.{name}}}"'
+            return lines + [f"assert {listed(name + '_from', same)}", f"assert !{listed(name + '_from', far)}",
+                            f"assert !{listed(name + '_before', same)}", f"assert {listed(name + '_before', far)}"]
+        return lines + [f"assert !{listed(name + '_before', far)}"] * strict
+    lines = [] if kind == "str" else [f"assert {get(f'{path}?{name}=nope')}.status == 400"]
+    if kind == "str":
+        lines = [f"assert {get(f'{path}?{name}=%00')}.status == 422"]
+    if not f["required"]:
+        value = {"str": '"x"', "bool": "false", "enum": f"{model}.{pascal((f['args'] or [''])[0])}"}.get(kind, "1")
+        return lines + [f"assert !{listed(name, value)}"] * strict
+    same, other = {"str": (f'"${{row.{name}}}"', f'"${{row.{name}}}x"'), "bool": (f"row.{name}", f"!row.{name}"),
+                   "enum": (f"row.{name}", "")}.get(kind, (f"row.{name}", f"row.{name} + 1"))
+    if kind == "enum" and len(f["args"]) > 1:
+        a, b = (f"{model}.{pascal(v)}" for v in f["args"][:2])
+        other = f"if row.{name} == {a} {{ {b} }} else {{ {a} }}"
+    return lines + [f"assert {listed(name, same)}"] + [f"assert !{listed(name, other)}"] * bool(other)
 
 
 def test_section(r, layers, strict):
@@ -528,6 +588,9 @@ def test_section(r, layers, strict):
               f"assert {call('get', path + '?after=${row.id}')}.json<Page<{r['P']}>>()?.items.is_empty()"]
     for limit, code in ((0, 422), (1, 200), (100, 200), (101, 422), ("x", 400)):
         expect(call("get", f"{path}?limit={limit}"), code)
+    for f in r["fields"]:
+        if f["filter"]:
+            lines += filter_tests(r, f, strict, lambda target: call("get", target))
     if strict and not any(f["unique"] for f in r["fields"]):
         lines += [f"let second = {call('post', path, '.json(input)')}.json<{r['P']}>()?",
                   f"let first_page = {call('get', path + '?limit=1&after=${row.id - 1}')}.json<Page<{r['P']}>>()?",
@@ -658,7 +721,7 @@ def selftest():
 
     for line in ('x" str', "x;drop str", "X str", "é str", "order str", "self str", "id int", "x str max=1;", "x str max=${y}", "x str max=1 max=2",
                  "x enum(a,b')", 'x enum(a")', "x enum()", "x enum(a,a)", "x_id ref(nope)", "price money", "x bool min=1", "x int min=2 max=1",
-                 "x text", "x date max=3", "x timestamp(3)", "created_at timestamp", "x str(3)", "x", "x str uniq", "price_cents int", "x int min=٣", "a" * 29 + " int"):
+                 "x text", "x date max=3", "x int filter=1", "x int filter filter", "after int filter", "x date filter\n  x_from int filter", "x timestamp(3)", "created_at timestamp", "x str(3)", "x", "x str uniq", "price_cents int", "x int min=٣", "a" * 29 + " int"):
         assert refused(base + f"  {line}\n"), f"accepted: {line}"
     for head in ("resource a;b cs", "resource product things", "resource thing products", "resource thing user", "resource match matches", "resource option options",
                  "resource x pg_x", "resource x xs open", "app open", "resource x_tests xs"):

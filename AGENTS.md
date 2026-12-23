@@ -20,7 +20,8 @@ resource customer customers auth           # singular, plural (table and URL), o
 resource order orders auth
   customer_id  ref(customer)    required   # customer must be declared above
   total_cents  money            required min=1
-  status       enum(open,paid)  required
+  status       enum(open,paid)  required filter
+  due_on       date             filter
   note         str              max=500
 ```
 
@@ -35,10 +36,11 @@ resource order orders auth
 | `enum(a,b)` | one of the values | |
 | `ref(x)` | id of another resource, name ends in `_id` | |
 
-Every type takes `required` and `unique`. Without `required` the field may be null or absent. `id`, `created_at` and `updated_at` are automatic.
+Every type takes `required`, `unique` and `filter`. Without `required` the field may be null or absent. `id`, `created_at` and `updated_at` are automatic.
 
 Each resource answers `GET` and `POST /orders`, `GET`, `PUT` and `DELETE /orders/{id}`. `PUT` replaces the whole row.
 A list answers `{"items": [...], "next": 123}` in id order: `?limit=` is 1 to 100 (default 50). Pass `next` as `?after=` for the next page; `next` is null on the last one.
+`filter` adds `?status=open`; on a `date` or `timestamp` it adds `?due_on_from=` (inclusive) and `?due_on_before=` (exclusive). Filters combine with AND; an unknown parameter is ignored.
 Status codes: 400 malformed query, 401 bad or missing key, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body.
 
 ## Migrations

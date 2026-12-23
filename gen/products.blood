@@ -55,8 +55,11 @@ pub service Products {
 pub layer ProductsSql: Products needs { sql.Db } {
     fn list(q: ProductsQuery) -> Page<Product> fails { Refused } {
         if q.limit < 1 || q.limit > 100 { fail Refused.Invalid }
+        let matches = sql.and_all([
+            sql"id > ${q.after}",
+        ])
         // One row more than asked tells whether there is a next page.
-        let items = db(try sql"SELECT ${cols_product()} FROM products WHERE id > ${q.after} ORDER BY id LIMIT ${q.limit + 1}".query_as<Product>())?
+        let items = db(try sql"SELECT ${cols_product()} FROM products WHERE $matches ORDER BY id LIMIT ${q.limit + 1}".query_as<Product>())?
         let next: Option<i64> = .None
         if items.len() > q.limit.to_u64() {
             items = items.slice(0, q.limit.to_u64())
