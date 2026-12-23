@@ -44,7 +44,7 @@ pub layer ApiKeysLive: ApiKeys needs { sql.Db, Caller } {
 A HTTP call: need `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`, then `provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { (try http.Client.get(url)).ok() }`. Never inside a transaction: it would hold a connection.
 In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-api-key", "k")] }.answer()`.
 
-**SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of `model.blood`. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `Fresh` empties only the tables of `model.blood`: a scenario empties yours with its own `TRUNCATE`.
+**SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of `model.blood`. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `MIGRATE=off` starts without touching the schema, for a server whose role may not change it: apply the files first with one that may. `Fresh` empties only the tables of `model.blood`: a scenario empties yours with its own `TRUNCATE`.
 
 **Who calls**: write `authenticate` and it guards every generated table and every `Live` layer, instead of `UserRole`, `/users` and `API_KEY`.
 
@@ -63,6 +63,17 @@ pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs
 - `db` holds PostgreSQL settings, applied with `set_config(name, value, true)` in every statement and transaction of the request and gone after it: `role` and what your row level security policies read. `[]` for none. A single statement then costs a transaction. `authenticate` itself and `Public` layers use the plain connection; a `Public` one scopes itself with `provide { DbAs([("role", "app_user")]) } { ... }`.
 - `Caller.id()` and `Caller.principal()` in rules and routes. `owner: true` compares `owner_id` with `Principal.id`. The database role needs rights on the generated tables: `ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;` in your first file.
 - vein has no credentials here, so it generates no API test: write the 401, the 403 and the other account in scenarios. `TestOrder { by: headers.clone() }.made()`, `o.http_get().by(headers)` with `headers: Vec<(str, str)>`.
+
+**Around every request**: `pub layer AppAround: http.App needs { http.App }`, at most one, sees each request before its route and authentication, also one that no route answers, and each answer after them: a header on every answer, a size limit, a log line, a fallback. It may also need `sql.Db`, `std.sys.*` and your `Once` services. To tell a handler something, copy the request with a header of yours before those of the client: `with_first_header` in vein's `tests/tenants/rules/around.blood`.
+
+```blood
+pub layer AppAround: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req).with_header("x-content-type-options", "nosniff") }
+    ..
+}
+```
+
+**State that requests share** (a rate limiter, a cache): `pub shareable service Hits { fn next() -> u64 }` with `pub layer HitsOnce: Hits { let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64) ... }`. The server makes it once; `Live`, `Public`, `authenticate` and `AppAround` may need `Hits`. Use `Atomic` or `Mutex`: requests run at the same time. Each process has its own, and in a scenario so has each request.
 
 ## Run
 

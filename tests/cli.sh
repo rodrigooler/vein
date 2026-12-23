@@ -141,6 +141,9 @@ printf 'CREATE TABLE half (id BIGINT);\n' >migrations/004_half.sql
 want 1 "cannot listen on port" start
 echo "-- a word" >>migrations/002_verifications.sql
 want 1 "migrations/002_verifications.sql changed after it was applied" start
+export MIGRATE=off
+want 1 "cannot listen on port" start
+unset MIGRATE
 cp "$root/tests/tenants/migrations/002_verifications.sql" migrations/
 
 # The scenarios of tests/tenants see a tenant that reads the rows of another, and a door left open.
@@ -153,6 +156,7 @@ breaks() {
 breaks migrations/002_verifications.sql 's/USING (account_id = app_tenant())/USING (true)/' "row level security keeps the rows"
 breaks rules/auth.blood 's/("role", "pg_monitor"), //' "row level security keeps the rows"
 breaks rules/auth.blood 's/"csrf_failed"/"other"/' "session without its csrf token"
+breaks rules/around.blood 's/, "x-request-id", id)$/, "x-other", id)/' "names every request and stops a large one"
 breaks rules/verifications.blood 's/VerificationsLive/VerificationsPublic/' "VerificationsPublic answers anyone, so it has no Caller"
 breaks rules/verifications.blood 's/SharedLinksPublic/SharedLinksOpen/' "write one layer for SharedLinks: SharedLinksLive asks who the caller is, SharedLinksPublic answers anyone"
 breaks model.blood 's/key: true/auth: true/' "authenticate already guards every table: drop auth"

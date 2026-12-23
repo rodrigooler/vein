@@ -45,7 +45,7 @@ pub layer VerificationsLive: Verifications needs { sql.Db, Caller, std.sys.Env, 
         let url = std.sys.Env.var("SOURCE_URL") ?? "http://127.0.0.1:1/"
         let started = std.sys.Clock.now()
         let reached = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { (try http.Client.get(url)).is_ok() }
-        "scopes=${Caller.principal().scopes} reached=$reached later=${std.sys.Clock.now() >= started}"
+        "request=${Caller.principal().request} scopes=${Caller.principal().scopes} reached=$reached later=${std.sys.Clock.now() >= started}"
     }
 }
 

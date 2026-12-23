@@ -1,0 +1,32 @@
+namespace app
+
+/// State that every request shares: one per server, made before the first request.
+pub shareable service Served { fn next() -> u64 }
+
+pub layer ServedOnce: Served {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn next() -> u64 { count.fetch_add(1u64, .Relaxed) + 1 }
+}
+
+/// Every request passes here, also one that no route answers. What it learns reaches authenticate and the handlers as a header.
+pub layer AppAround: http.App needs { http.App, Served } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let id = "r${Served.next()}"
+        if req.body_bytes().len > 2000 { return http.Response.error_json(413, "body_too_large", "send less").with_header("x-request-id", id) }
+        let inner = with_first_header(req, "x-request-id", id)
+        http.App.handle(mut inner).with_header("x-request-id", id)
+    }
+    ..
+}
+
+/// A copy of the request with this header before the ones of the client, so req.header finds it and never a forged one.
+fn with_first_header(req: http.Request, name: str, value: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(req.rx.view_of())
+    let start = rx.len()
+    rx.push_str("$name: $value\r\n")
+    rx.push_bytes(req.rx.view_span(req.head.headers))
+    let head = http.RequestHead { headers: std.bytes.Span { off: start.to_u32(), len: (rx.len() - start).to_u32() }, header_count: req.head.header_count + 1u32, header_mask: 0xffu8, ..req.head }
+    http.Request { head, body_span: req.body_span, trailers: req.trailers, params: req.params, param_count: req.param_count, route_id: req.route_id, match_status: req.match_status, allow: req.allow.clone(), pattern: req.pattern.clone(), rx }
+}

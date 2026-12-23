@@ -81,3 +81,15 @@ test "a generated table belongs to the account" {
         assert TestWatchList { name: "a" }.call().by(bia).key("k").answer().body.contains("\"owner_id\":2")
     }
 }
+
+test "the app around the app names every request and stops a large one" {
+    provide { Fresh } {
+        let (ana, _) = accounts()
+        let forged = ana.clone()
+        forged.push(("x-request-id", "forged"))
+        assert get("/v1/verifications/sources").by(forged).answer().body.contains("request=r1 ")
+        // Before authentication, and also where no route answers.
+        for path in ["/v1/verifications", "/nowhere"] { assert TestCall { method: "POST", path: path.clone(), body: "{\"subject\":\"${"x".repeat(2000)}\"}" }.status() == 413 }
+        assert get("/nowhere").status() == 404
+    }
+}

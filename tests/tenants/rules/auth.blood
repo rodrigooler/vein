@@ -4,6 +4,7 @@ pub struct Principal {
     id: i64,
     db: Vec<(str, str)>,
     scopes: str,
+    request: str,
 }
 
 pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {
@@ -17,7 +18,7 @@ fn by_key(req: http.Request, key: str) -> Result<Principal, http.Response> needs
     let row = found.ok() ?? return .Err(http.Response.error_json(503, "auth_unavailable", "try again"))
     let known = row ?? return .Err(http.Response.error_json(401, "unauthorized", "unknown key"))
     if !is_read(req) && !known.detail.contains("write") { return .Err(http.Response.error_json(403, "forbidden", "the key only reads")) }
-    .Ok(account(known.id, known.detail))
+    .Ok(account(req, known.id, known.detail))
 }
 
 fn by_session(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {
@@ -26,14 +27,14 @@ fn by_session(req: http.Request) -> Result<Principal, http.Response> needs { sql
     let row = found.ok() ?? return .Err(http.Response.error_json(503, "auth_unavailable", "try again"))
     let known = row ?? return .Err(http.Response.error_json(401, "unauthorized", "sign in"))
     if !is_read(req) && !std.crypto.ct_eq(digest(req.header("x-csrf") ?? ""), digest(known.detail)) { return .Err(http.Response.error_json(403, "csrf_failed", "send x-csrf")) }
-    .Ok(account(known.id, "read write"))
+    .Ok(account(req, known.id, "read write"))
 }
 
 @derive(sql.Row)
 struct Credential { id: i64, detail: str }
 
-fn account(id: i64, scopes: str) -> Principal {
-    Principal { id, db: tenant(id), scopes: scopes.clone() }
+fn account(req: http.Request, id: i64, scopes: str) -> Principal {
+    Principal { id, db: tenant(id), scopes: scopes.clone(), request: req.header("x-request-id") ?? "" }
 }
 
 fn tenant(id: i64) -> Vec<(str, str)> { [("role", "pg_monitor"), ("app.tenant_id", "$id")] }
