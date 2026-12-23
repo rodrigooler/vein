@@ -30,10 +30,12 @@ resource order orders auth
 | `int` | 64-bit integer | `min` `max` |
 | `money` | integer cents, never negative, name ends in `_cents` | `min` `max` |
 | `bool` | `true` or `false` | |
+| `date` | `"2026-01-31"` | |
+| `timestamp` | UTC instant, `"2026-01-31T12:00:00Z"`, years 1678 to 2261 | |
 | `enum(a,b)` | one of the values | |
 | `ref(x)` | id of another resource, name ends in `_id` | |
 
-Every type takes `required` and `unique`. Without `required` the field may be null or absent. `id` is automatic.
+Every type takes `required` and `unique`. Without `required` the field may be null or absent. `id`, `created_at` and `updated_at` are automatic.
 
 Each resource answers `GET` and `POST /orders`, `GET`, `PUT` and `DELETE /orders/{id}`. `PUT` replaces the whole row.
 A list answers `{"items": [...], "next": 123}` in id order: `?limit=` is 1 to 100 (default 50). Pass `next` as `?after=` for the next page; `next` is null on the last one.
@@ -42,7 +44,7 @@ Status codes: 400 malformed query, 401 bad or missing key, 404 unknown id, 409 d
 ## Migrations
 
 Automatic and append-only. Allowed on an existing table: new optional fields, new enum values, other `min` or `max`.
-Refused, with a message: removing or renaming, changing type, `required`, `unique` or a ref target, and a new `required` field. Do what the message says; never edit `vein.lock` or `gen/migrations.blood` to get around it.
+Refused, with a message: removing or renaming, changing type, `required`, `unique` or a ref target, and a new `required` field. Tables from before `created_at` and `updated_at` existed get both, filled with the time of the migration. Do what the message says; never edit `vein.lock` or `gen/migrations.blood` to get around it.
 
 ## Business rules
 
@@ -72,6 +74,7 @@ pub fn before_delete_order(old: Order) needs { sql.Db } fails { Refused } {
 
 - Enum values are PascalCase in Blood: `in_transit` is `OrderStatus.InTransit`.
 - An optional field is an `Option`: `if input.note is .Some(note) { ... }`.
+- A `date` or `timestamp` is a `str` in Blood. Compare timestamps in SQL (`WHERE sent_at < now()`), not as text.
 - Wrap every query as above: `db(try sql"...".scalar<i64>())?`, or `.query_as<Order>()` for rows (`sql"SELECT ${cols_order()} FROM orders WHERE ..."` selects every column).
 - `${expr}` in `sql"..."` is a bound parameter, never pasted text. An enum goes as `${sql.bind(input.status)}`.
 - Overflow kills the whole server: for money use `let sum = a.checked_add(b) ?? fail Refused.Invalid` (also `checked_sub`, `checked_mul`), never `+`, `-` or `*`.
@@ -98,5 +101,5 @@ test "a paid order is frozen" {
 ## Beyond the spec
 
 - Do not guess Blood syntax or APIs: `~/.blood/bin/blood guide` (laws), `guide std`, `show SYM`, `map --sig`. Errors as JSON: `blood --json check`.
-- `bin/vein` is the generator; `bin/vein selftest` checks it. Change the templates there, not their output.
+- `bin/vein` is the generator; `bin/vein selftest` checks it, and `tests/full/vein.spec` uses every feature: extend it with yours. Change the templates there, not their output.
 - Blood TLS and crypto are unaudited: never production, never real money.

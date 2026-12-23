@@ -6,6 +6,8 @@ pub struct Product {
     id: i64,
     name: str,
     price_cents: i64,
+    created_at: str = "",
+    updated_at: str = "",
 }
 
 @derive(std.Json)
@@ -20,7 +22,7 @@ pub fn validate_product(input: NewProduct) fails { Refused } {
 }
 
 fn cols_product() -> sql.Query {
-    sql.frag("id, name, price_cents")
+    sql.frag("id, name, price_cents, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS updated_at")
 }
 
 @derive(http.Query)
@@ -103,7 +105,7 @@ fn create_product(input: NewProduct) -> Product needs { sql.Db } fails { Refused
 
 fn update_product(id: i64, input: NewProduct) -> Product needs { sql.Db } fails { std.NotFound, Refused } {
     before_update_product(lock_product(id)?, input)?
-    db(try sql"UPDATE products SET name = ${input.name}, price_cents = ${input.price_cents} WHERE id = $id RETURNING ${cols_product()}".returning_one<Product>())?
+    db(try sql"UPDATE products SET name = ${input.name}, price_cents = ${input.price_cents}, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_product()}".returning_one<Product>())?
 }
 
 fn delete_product(id: i64) -> Product needs { sql.Db } fails { std.NotFound, Refused } {

@@ -37,6 +37,8 @@ test "generated API" {
                     let last_page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id}")).json<Page<Product>>()?
                     assert last_page.items.len() == 1 && last_page.items[0] == second && last_page.next == .None
                     assert http.call_req(http.TestReq.put("/products/${row.id}").json(input)).status == 200
+                    let changed = http.call_req(http.TestReq.get("/products/${row.id}")).json<Product>()?
+                    assert changed.created_at == row.created_at && changed.updated_at > row.updated_at
                     assert http.call_req(http.TestReq.put("/products/9223372036854775807").json(input)).status == 404
                     assert http.call_req(http.TestReq.get("/products/abc")).status == 404
                     assert http.call_req(http.TestReq.post("/products").body_json("{}")).status == 422

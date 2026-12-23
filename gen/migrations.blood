@@ -8,5 +8,15 @@ pub fn migrations() -> Vec<sql.Migration> {
             name: "create_products",
             up: "CREATE TABLE products(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, price_cents BIGINT NOT NULL CHECK (price_cents >= 0))",
         },
+        sql.Migration {
+            version: 2,
+            name: "add_products_created_at",
+            up: "ALTER TABLE products ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+        },
+        sql.Migration {
+            version: 3,
+            name: "add_products_updated_at",
+            up: "ALTER TABLE products ADD COLUMN updated_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+        },
     ]
 }

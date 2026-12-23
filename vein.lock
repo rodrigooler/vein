@@ -12,6 +12,18 @@
     "required": true,
     "unique": false,
     "args": []
+   },
+   "created_at": {
+    "type": "timestamp",
+    "required": true,
+    "unique": false,
+    "args": []
+   },
+   "updated_at": {
+    "type": "timestamp",
+    "required": true,
+    "unique": false,
+    "args": []
    }
   }
  },
@@ -19,6 +31,14 @@
   {
    "name": "create_products",
    "up": "CREATE TABLE products(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, price_cents BIGINT NOT NULL CHECK (price_cents >= 0))"
+  },
+  {
+   "name": "add_products_created_at",
+   "up": "ALTER TABLE products ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now()"
+  },
+  {
+   "name": "add_products_updated_at",
+   "up": "ALTER TABLE products ADD COLUMN updated_at TIMESTAMPTZ NOT NULL DEFAULT now()"
   }
  ]
 }

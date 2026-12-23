@@ -7,3 +7,5 @@
 *.o
 *.obj
 /vein
+/tests/full/*
+!/tests/full/vein.spec
