@@ -18,7 +18,7 @@ resource order orders owner read=any write=any
   total_cents  money          required computed min=1
   status       enum(open,paid,cancelled)  start=open filter
   action pay status from=open to=paid roles=clerk
-  action cancel status from=open,paid to=cancelled roles=any
+  action cancel status from=open to=cancelled roles=any
     reason     str            required max=200
   freeze status=paid,cancelled
   limit 3 per customer_id where status=open

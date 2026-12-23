@@ -60,6 +60,9 @@ test "shop rules hold under concurrency" {
         assert send(url, clerk.token, http.TestReq.put("/orders/${first.id}").body_json(order_of(customer.id, product.id, 1))).status == 409
         assert send(url, clerk.token, http.TestReq.delete("/orders/${first.id}")).status == 409
 
+        // Cancel gives the stock back and no refund, so a paid order refuses it.
+        assert send(url, clerk.token, post("/orders/${first.id}/cancel", "paid", "{\"reason\":\"too late\"}")).status == 409
+
         // Seven units left for eight buyers of two: three orders pass and the stock never goes below zero.
         let scarce = std.json.decode<Product>(send(url, ana.token, post("/products", "p2", "{\"name\":\"ink\",\"price_cents\":1}")).body)?
         assert send(url, ana.token, post("/products/${scarce.id}/restock", "r2", "{\"amount\":7}")).status == 200
