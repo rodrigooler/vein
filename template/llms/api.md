@@ -18,6 +18,7 @@
 ## Migrations
 
 Automatic and append-only. Allowed on an existing table: a new optional field or one with a starting value, new enum values, other `min` or `max`, new actions and rules. Refused: removing or renaming, changing a type, `unique`, `owner` or a reference, removing a role, and a new required field. Never edit `vein.lock` or `gen/` to get around it.
+Two branches changed the model: keep both sides in `model.blood`, leave `vein.lock` as git left it (`git checkout --theirs vein.lock` if the other branch is the deployed one), run `vein check`, commit.
 Start over, only if the app never ran outside `vein check` and `vein dev`: `rm -rf gen vein.lock`, delete the rules and scenarios of each removed or renamed table, run `vein check`.
 
 ## Run
