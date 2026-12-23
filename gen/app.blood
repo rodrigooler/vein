@@ -41,6 +41,12 @@ pub fn known_params(req: http.Request, names: Vec<str>) fails { Refused } {
     }
 }
 
+/// None when the header is absent. A key that is not UTF-8 must not pass for an absent one.
+pub fn idempotency_key(req: http.Request) -> Option<str> fails { Refused } {
+    if (try http.header(req.rx.view_of(), req.head, "Idempotency-Key")).is_err() { return .None }
+    .Some(req.header("Idempotency-Key") ?? fail Refused.Invalid)
+}
+
 /// Claims an Idempotency-Key inside the create's transaction, or returns the answer saved under it.
 /// A concurrent request with the same key waits here until the first one commits or rolls back.
 pub fn replay(caller: i64, resource: str, key: str, body: str) -> Option<str> needs { sql.Db } fails { Refused } {

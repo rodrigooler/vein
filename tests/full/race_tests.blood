@@ -34,6 +34,11 @@ test "concurrent retries create one row" {
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
             assert sql"SELECT count(*) FROM orders WHERE customer_id = ${customer.id}".scalar<i64>()? == 1
+
+            // Written by hand: a null for each absent field would make a retry fail after the next field is added.
+            let sent = "customer_id=${customer.id}\ndue_on=\"2026-01-31\"\ngift=false\nsent_at=\"2026-01-31T12:00:00Z\"\nstatus=\"open\"\ntotal_cents=1\n"
+            let hash = std.enc.hex_32(std.crypto.sha256(sent))
+            assert sql"SELECT body_hash FROM idempotency_keys WHERE resource = 'orders' AND key = 'race'".scalar<str>()? == hash
         }
     }
 }

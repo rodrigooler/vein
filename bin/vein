@@ -273,6 +273,12 @@ pub fn known_params(req: http.Request, names: Vec<str>) fails { Refused } {
     }
 }
 
+/// None when the header is absent. A key that is not UTF-8 must not pass for an absent one.
+pub fn idempotency_key(req: http.Request) -> Option<str> fails { Refused } {
+    if (try http.header(req.rx.view_of(), req.head, "Idempotency-Key")).is_err() { return .None }
+    .Some(req.header("Idempotency-Key") ?? fail Refused.Invalid)
+}
+
 /// Claims an Idempotency-Key inside the create's transaction, or returns the answer saved under it.
 /// A concurrent request with the same key waits here until the first one commits or rolls back.
 pub fn replay(caller: i64, resource: str, key: str, body: str) -> Option<str> needs { sql.Db } fails { Refused } {
@@ -394,8 +400,8 @@ pub service %S% {
 
     @http.post(path: "/", status: 201)
     @http.body(input)
-    @http.headers(key: "Idempotency-Key")
-    fn create(input: New%P%, key: %key_type%) -> %P% fails { Refused }
+    %key_source%
+    fn create(input: New%P%, %key_param%) -> %P% fails { Refused }
 
     @http.put(path: "/{id}")
     @http.body(input)
@@ -412,7 +418,7 @@ pub layer %S%Sql: %S% needs { %needs% } {
         found ?? fail std.NotFound {}
     }
 
-    fn create(input: New%P%, key: %key_type%) -> %P% fails { Refused } {
+    fn create(input: New%P%, %key_param%) -> %P% fails { Refused } {
 %may_create%        validate_%name%(input)?
 %tx_once%    }
 
@@ -424,9 +430,15 @@ pub layer %S%Sql: %S% needs { %needs% } {
 %may_delete%%tx_delete%    }
 }
 
+// What an Idempotency-Key is compared by. Absent fields are left out, so adding a field keeps older retries valid.
+fn body_of_%name%(input: New%P%) -> str {
+    let text = ""
+%body_parts%    text
+}
+
 // Saves the answer under its Idempotency-Key, so a retry gets it back and creates nothing.
-fn once_%name%(input: New%P%, %key_param%) -> %P% needs { %needs% } fails { Refused } {
-%no_key%    if replay(%caller%, "%table%", key, std.json.encode(input))? is .Some(saved) {
+fn once_%name%(input: New%P%, %once_param%) -> %P% needs { %needs% } fails { Refused } {
+%no_key%    if replay(%caller%, "%table%", key, body_of_%name%(input))? is .Some(saved) {
         return (try std.json.decode<%P%>(saved)).ok() ?? fail Refused.Unavailable
     }
     let row = create_%name%(input)?
@@ -625,6 +637,14 @@ fn acting(user: UserToken, role: UserRole) -> str needs { sql.Db } fails { sql.E
 '''
 
 TESTS = '''
+/// Sends the request with the "~" of its Idempotency-Key replaced by a byte that is not UTF-8.
+fn call_bad_key(req: http.TestReq) -> http.TestRes needs { http.App } fails { http.TestReqError } {
+    let raw = req.to_http1_bytes()?
+    let at = std.bytes.find_byte_opt(raw, '~') ?? 0
+    raw[at] = 255
+    http.call_raw(raw, http.Config {})
+}
+
 fn text_of(n: u64) -> str {
     let s = std.text.with_capacity(n)
     for _ in 0..n { s.push("a") }
@@ -711,6 +731,11 @@ def needs_key(r):
     return any(f["type"] == "money" for f in r["fields"])
 
 
+def body_part(f):
+    push = lambda v: f'text.push("{f["name"]}=${{std.json.encode({v})}}\\n")'
+    return f"    {push('input.' + f['name'])}\n" if f["required"] else f"    if input.{f['name']} is .Some(v) {{ {push('v')} }}\n"
+
+
 def own_ref(f):
     """A foreign key accepts any user's row: a missing row and a stranger's must look the same."""
     if f["type"] != "ref" or not f["target"]["owner"]:
@@ -727,7 +752,7 @@ def resource_file(r, needs):
     # A required enum goes through sql.bind; every other value binds directly.
     values = ["${sql.bind(input.%s)}" % f["name"] if f["type"] == "enum" and f["required"] else "${input.%s}" % f["name"] for f in fields]
     checks = "".join(map(check, fields))
-    tx = {f"tx_{op}": fill(TX, call=f"{op}_{r['name']}({args})") for op, args in (("once", "input, key"), ("update", "id, input"), ("delete", "id"))}
+    tx = {f"tx_{op}": fill(TX, call=f"{op}_{r['name']}({args})") for op, args in (("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?"), ("update", "id, input"), ("delete", "id"))}
     params = [(f, param, op) for f in fields for param, op in filters(f)]
     allowed = {f"may_{op}": may(r, op) for op in r["access"]}
     predicates = '            sql"owner_id = ${Caller.id()}",\n' * r["owner"] + "".join(
@@ -741,7 +766,10 @@ def resource_file(r, needs):
                   known=", ".join(f'"{p}"' for p in ["after", "limit"] + [p for _, p, _ in params]), may_read=allowed["may_read"],
                   param_checks="".join(param_check(f, p) for f, p, _ in params)),
         owner_field="    owner_id: i64,\n" * r["owner"], scope=" AND owner_id = ${Caller.id()}" * r["owner"],
-        key_type="str" if needs_key(r) else "Option<str>", key_param="key: str" if needs_key(r) else "given: Option<str>",
+        # By name, so a field added or moved in the spec does not reorder an older body.
+        body_parts="".join(map(body_part, sorted(fields, key=lambda f: f["name"]))),
+        key_source='@http.headers(key: "Idempotency-Key")' if needs_key(r) else "@http.request(req)",
+        key_param="key: str" if needs_key(r) else "req: http.Request", once_param="key: str" if needs_key(r) else "given: Option<str>",
         no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input)? }}\n",
         caller="Caller.id()" if "Caller" in needs else "0",
         needs=needs, own_refs="".join(map(own_ref, fields)),
@@ -830,6 +858,8 @@ def retry_tests(r, call):
                   f"    assert {call('post', path, '.json(other)', key='same-key')}.status == 409", "}"]
     if needs_key(r):
         lines.append(f"assert {call('post', path, '.json(input)', key='')}.status == 400")
+    bad_key = call('post', path, '.json(input)', key='~').replace("http.call_req(", "call_bad_key(", 1)
+    lines.append(f"assert {bad_key}?.status == {400 if needs_key(r) else 422}")
     return lines
 
 
@@ -1087,6 +1117,10 @@ def selftest():
     edited = {**two, "rules/sale.blood": "mine"}
     assert run(more, edited)["rules/sale.blood"] == "mine", "rules overwritten"
     assert not refused(more.replace("open,paid", "open,paid,void"), two)
+    hashed = lambda files: re.search(r"fn body_of_sale.*?\n}", files["gen/sales.blood"], re.S)[0].split("\n")
+    grown = hashed(run(more.replace("  product_id", "  note str\n  product_id"), two))
+    assert [x for x in grown if "input.note" not in x] == hashed(two) and [x for x in grown if "input.note" in x][0].startswith("    if input.note is .Some(v)"), \
+        "a new optional field changes the hash of an older request"
 
     for spec in (more.replace("  sku str unique\n", ""), base, more.replace("sku str", "sku int"), more.replace("open,paid", "open"),
                  more.replace("max=200", "max=200 unique"), more.replace("sku str unique", "sku str unique\n  extra int required")):

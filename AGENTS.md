@@ -45,8 +45,8 @@ Status codes: 400 a query value of the wrong type (`?limit=x`) or a missing `Ide
 
 ## Safe retries
 
-Send `Idempotency-Key: <1 to 255 bytes, new per attempt to create>` on a `POST` that creates a row. A resource with a `money` field requires it (400 without it); elsewhere it is optional.
-Same key and same body: the original answer again, and no new row. Same key, other body: 409. A refused create frees its key. Keys are kept per user (one shared space without `roles`) and per resource, and never expire. The saved answer stays in `idempotency_keys` after the row is deleted: remove it there too when personal data must go.
+Send `Idempotency-Key: <1 to 255 bytes of UTF-8, new for each row you want>` on a `POST` that creates a row. A resource with a `money` field requires it (400 without it); elsewhere it is optional.
+Same key and same body (a null field counts as absent): the original answer again, and no new row. Same key, other body: 409. A refused create frees its key. Keys are kept per user (one shared space without `roles`) and per resource, and never expire. The saved answer stays in `idempotency_keys` after the row is deleted: remove it there too when personal data must go.
 `POST /users` ignores the key, because saving its answer would save a token. If the answer is lost, find the user in `GET /users` and replace the token.
 
 ## Users and roles

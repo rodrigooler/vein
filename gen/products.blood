@@ -103,9 +103,17 @@ pub layer ProductsSql: Products needs { sql.Db } {
     }
 }
 
+// What an Idempotency-Key is compared by. Absent fields are left out, so adding a field keeps older retries valid.
+fn body_of_product(input: NewProduct) -> str {
+    let text = ""
+    text.push("name=${std.json.encode(input.name)}\n")
+    text.push("price_cents=${std.json.encode(input.price_cents)}\n")
+    text
+}
+
 // Saves the answer under its Idempotency-Key, so a retry gets it back and creates nothing.
 fn once_product(input: NewProduct, key: str) -> Product needs { sql.Db } fails { Refused } {
-    if replay(0, "products", key, std.json.encode(input))? is .Some(saved) {
+    if replay(0, "products", key, body_of_product(input))? is .Some(saved) {
         return (try std.json.decode<Product>(saved)).ok() ?? fail Refused.Unavailable
     }
     let row = create_product(input)?
