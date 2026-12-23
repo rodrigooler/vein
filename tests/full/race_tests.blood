@@ -8,7 +8,7 @@ fn call(url: str, path: str, key: str, body: str) -> Answer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return Answer { status: 0, body: "" } }
     defer pool.close()
-    provide { sql.pg.Pooled(pool), CustomersSql, OrdersSql, ApiLive("test-key"), Api.App } {
+    provide { sql.pg.Pooled(pool), CustomersSql, OrdersSql, BookingsSql, ApiLive("test-key"), Api.App } {
         let res = http.call_req(http.TestReq.post(path).bearer("test-key").header("Idempotency-Key", key).body_json(body))
         Answer { status: res.status, body: (try res.body_text()).ok() ?? "" }
     }
@@ -40,5 +40,11 @@ test "concurrent retries create one row" {
             let hash = std.enc.hex_32(std.crypto.sha256(sent))
             assert sql"SELECT body_hash FROM idempotency_keys WHERE resource = 'orders' AND key = 'race'".scalar<str>()? == hash
         }
+
+        // limit 10 per customer_id: with nine bookings, one of eight simultaneous ones fits.
+        let booking = std.json.encode(sample_booking(customer.id))
+        for n in 1..10 { assert call(url, "/bookings", "fill$n", booking).status == 201 }
+        let booked = provide { std.tasks.PoolTasks } { std.tasks.par_map(clients, |n| call(url, "/bookings", "last$n", booking)) }
+        assert booked.filter { a => a.status == 201 }.len() == 1 && booked.filter { a => a.status == 409 }.len() == 7
     }
 }

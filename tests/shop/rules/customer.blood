@@ -1,0 +1,17 @@
+// Business rules for customers. Hand-written: bin/vein creates this file once and never touches it again.
+// Refuse with "fail Refused.Conflict" (409) or "fail Refused.Invalid" (422).
+namespace vein
+
+/// A valid input that the rules accept; the generated tests create it.
+pub fn sample_customer() -> NewCustomer {
+    NewCustomer { name: "sample" }
+}
+
+pub fn before_create_customer(_input: NewCustomer) needs { sql.Db } fails { Refused } {
+}
+
+pub fn before_update_customer(_old: Customer, _input: NewCustomer) needs { sql.Db } fails { Refused } {
+}
+
+pub fn before_delete_customer(_old: Customer) needs { sql.Db } fails { Refused } {
+}

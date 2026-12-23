@@ -10,3 +10,5 @@
 /tests/*/*
 !/tests/*/vein.spec
 !/tests/full/race_tests.blood
+!/tests/shop/rules
+!/tests/shop/shop_tests.blood

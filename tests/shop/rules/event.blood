@@ -1,0 +1,17 @@
+// Business rules for events. Hand-written: bin/vein creates this file once and never touches it again.
+// Refuse with "fail Refused.Conflict" (409) or "fail Refused.Invalid" (422).
+namespace vein
+
+/// A valid input that the rules accept; the generated tests create it.
+pub fn sample_event(order_id: i64) -> NewEvent {
+    NewEvent { order_id: order_id, text: "sample" }
+}
+
+pub fn before_create_event(_input: NewEvent) needs { sql.Db } fails { Refused } {
+}
+
+pub fn before_update_event(_old: Event, _input: NewEvent) needs { sql.Db } fails { Refused } {
+}
+
+pub fn before_delete_event(_old: Event) needs { sql.Db } fails { Refused } {
+}

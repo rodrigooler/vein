@@ -23,9 +23,14 @@ check_app() {
 bin/vein selftest
 pgboxdb start >/dev/null
 check_app
-for app in full users; do
+for app in full users shop; do
     cd "$root/tests/$app"
-    rm -rf gen rules vein.lock
+    rm -rf gen vein.lock
+    [ "$app" = shop ] || rm -rf rules
     cp -R "$root/bin" "$root/package.blood" "$root/package.lock" .
-    if [ "$app" = full ]; then check_app "generated API" "concurrent retries"; else check_app; fi
+    case "$app" in
+        full) check_app "generated API" "concurrent retries" ;;
+        shop) check_app "generated API" "shop rules" ;;
+        *) check_app ;;
+    esac
 done

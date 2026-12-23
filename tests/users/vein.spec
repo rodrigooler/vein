@@ -14,6 +14,15 @@ resource order orders owner read=any create=clerk update=clerk,manager delete=ma
   gift_to      str
   referrer_id  ref(customer)
   due_on       date           filter
+  status       enum(open,paid,shipped)  start=open
+  action pay status from=open to=paid roles=clerk
+  action reopen status from=paid,shipped to=open roles=any
+    reason     str            required max=20
+    old_id     ref(customer)
+  action ping roles=manager
+  freeze status=paid,shipped
+  limit 15 per owner_id where status=open
+  limit 12 per customer_id where status=paid
 
 resource ticket tickets read=clerk write=clerk
   customer_id  ref(customer)  required
