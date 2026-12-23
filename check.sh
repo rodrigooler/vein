@@ -22,12 +22,14 @@ check_app() {
 
 bin/vein selftest
 pgboxdb start >/dev/null
+# A directory with its own package.blood is left out of the root app. Without this a fresh clone loads tests/*/rules into it.
+for app in full users shop; do cp package.blood package.lock "tests/$app/"; done
 check_app
 for app in full users shop; do
     cd "$root/tests/$app"
     rm -rf gen vein.lock
     [ "$app" = shop ] || rm -rf rules
-    cp -R "$root/bin" "$root/package.blood" "$root/package.lock" .
+    cp -R "$root/bin" .
     case "$app" in
         full) check_app "generated API" "concurrent retries" ;;
         shop) check_app "generated API" "shop rules" ;;
