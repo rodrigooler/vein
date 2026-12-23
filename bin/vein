@@ -1560,7 +1560,7 @@ def test_section(r, roles, layers, strict):
     return section(r["table"], layers, lines)
 
 
-def plan(spec, lock, files, scenarios=""):
+def plan(spec, lock, files, scenarios=None):
     """Pure: (spec text, old lock, existing files) -> files to write. Raises before anything is written."""
     resources, roles = parse(spec)
     users = [users_table(roles)] if roles else []
@@ -1598,7 +1598,7 @@ def plan(spec, lock, files, scenarios=""):
         untouched = all(files.get(f"rules/{p['name']}.blood", rules_file(p)).partition("namespace")[2] == rules_file(p).partition("namespace")[2] for p in parents(r) + [r])
         sections += test_section(r, roles, layers_in_tests, untouched)
     out["gen/app_tests.blood"] = HEAD + fill(TESTS, sections=sections, acting=ACTING * bool(roles))
-    out["gen/scenarios.blood"] = scenarios_file(parse_scenarios(scenarios, resources, roles), resources, roles, layers_in_tests)
+    out["gen/scenarios.blood"] = scenarios_file([] if scenarios is None else parse_scenarios(scenarios, resources, roles), resources, roles, layers_in_tests)
     out["main.blood"] = HEAD + fill(MAIN, layers=layers + "(key)" * auth, key=MAIN_KEY * auth)
     return out
 
@@ -2008,6 +2008,10 @@ def parse_scenarios(text, resources, roles):
                 out[-1].step(words)
         except SpecError as e:
             raise SpecError(f"scenarios.vein:{number}: {e}") from None
+    # A file that tests nothing must not pass as tested.
+    need(out, "scenarios.vein: no scenario: add 'scenario <name>' with indented steps, or delete the file")
+    for s in out:
+        need(s.code, f"scenarios.vein:{s.line}: scenario '{s.name}' has no step: indent steps under it, or delete it")
     return out
 
 
@@ -2032,9 +2036,15 @@ fn scenario_send(url: str, move call: ScenarioCall) -> ScenarioAnswer needs { %n
     }
 }
 
+// Counts per status, written like the expectation: "5x201 3x409".
 fn scenario_tally(answers: Vec<ScenarioAnswer>) -> str {
     let out = ""
-    for a in answers { out.push("${a.status} ") }
+    for status in 0..600 {
+        let n = answers.filter { a => a.status == status }.len()
+        if n == 0 { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push("${n}x${status}")
+    }
     out
 }
 
@@ -2204,9 +2214,12 @@ def generate():
     files = {n: (ROOT / n).read_text() for n in names if (ROOT / n).exists()}
     old = json.loads(lock.read_text()) if lock.exists() else {"tables": {}, "migrations": []}
     scenarios = ROOT / "scenarios.vein"
+    for stray in sorted(ROOT.glob("*.vein")):
+        fix = "move its scenarios into" if scenarios.exists() else "rename it to"
+        need(stray.name == scenarios.name or not stray.is_file(), f"{stray.name} is not read: {fix} scenarios.vein, the only scenario file")
     written = []
     # vein.lock comes first in the plan, so an interrupted run is finished by the next one.
-    for name, text in plan((ROOT / "vein.spec").read_text(), old, files, scenarios.read_text() if scenarios.exists() else "").items():
+    for name, text in plan((ROOT / "vein.spec").read_text("utf-8-sig"), old, files, scenarios.read_text("utf-8-sig") if scenarios.exists() else None).items():
         path = ROOT / name
         if not path.exists() or path.read_text() != text:
             path.parent.mkdir(exist_ok=True)
@@ -2334,7 +2347,10 @@ def check_app():
                 print(f"vein check: failed\n{redact(failure(output), url)}", file=sys.stderr)
                 return 1
     path = ROOT / "scenarios.vein"
-    count = len(re.findall(r"^scenario\s", path.read_text(), re.M)) if path.exists() else 0
+    if not path.exists():
+        print("vein check: ok, but no scenario ran, so the rules are untested: write scenarios.vein")
+        return 0
+    count = len(re.findall(r"^scenario\s", path.read_text("utf-8-sig"), re.M))
     print(f"vein check: ok ({count} scenario{'s' * (count != 1)})")
     return 0
 
