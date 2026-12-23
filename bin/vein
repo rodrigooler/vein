@@ -45,6 +45,7 @@ true union unique user using variadic verbose when where window with
 id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle idempotency_keys by""".split())
 # Action names that would clash with a generated function or path.
 TAKEN = BLOOD_WORDS | set("list get create update delete remove once lock settle handle new str int money bool date timestamp enum ref".split())
+HOOK_TYPES = "Principal Caller SignedIn DbAs".split()
 TYPES = "Api ApiLive Scene Fresh FreshLive TestWorld TestCall TestAnswer Page Refused Self Vec Option Result Map Set Box Copy Eq Show".split()
 
 
@@ -127,27 +128,30 @@ def parse_field(words, resources):
     return f
 
 
-def parse_resource(words, roles):
+def parse_resource(words, roles, hook=False):
     need(words[0] == "resource" and len(words) >= 3, "expected 'resource <singular> <plural> [options]', 'roles <name>...', 'app auth' or an indented field")
     name, table = ident(words[1], BLOOD_WORDS), ident(words[2])
     options = {}
     for word in words[3:]:
         key, eq, value = word.partition("=")
         need(key not in options, f"{key!r} repeats")
-        need(word in ("auth", "owner", "key", "key=false") or eq and key in ("read", "write", "create", "update", "delete"),
-             f"bad option {word!r}: use auth, or with a roles line: owner, read=, write=, create=, update=, delete=")
+        need(word in ("auth", "owner", "key", "key=false") or eq and key in ("path", "read", "write", "create", "update", "delete"),
+             f"bad option {word!r}: use auth, path=, or with a roles line: owner, read=, write=, create=, update=, delete=")
+        need(key != "path" or re.fullmatch(r"(/[a-z0-9]+([._-][a-z0-9]+)*)+", value), f'bad path {value!r}: write it like "/v1/price-lists"')
         options[key] = value.split(",")
-        need(not eq or key == "key" or value == "any" or set(options[key]) <= set(roles), f"{word!r}: use any, or roles of enum UserRole")
+        need(not eq or key in ("key", "path") or value == "any" or set(options[key]) <= set(roles), f"{word!r}: use any, or roles of enum UserRole")
+    path = options.pop("path", [f"/{table}"])[0]
     if roles:
         need("auth" not in options, "with UserRole every table needs a user: drop auth")
     else:
         # "any" is what a table without users already does.
-        need("owner" not in options and all(who == ["any"] for op, who in options.items() if op not in ("auth", "key")), "owner and roles need an enum UserRole in the model")
+        need(("owner" not in options or hook) and all(who == ["any"] for op, who in options.items() if op not in ("auth", "key", "owner")), "owner and roles need an enum UserRole in the model")
+        need(not (hook and "auth" in options), "authenticate already guards every table: drop auth")
         need("auth" not in options or not options.keys() - {"auth", "key"}, "auth asks for the shared key on every request: drop read, write and the like")
     access = {op: options.get(op, options.get("write") if op != "read" else None) for op in ("read", "create", "update", "delete")}
     missing = [op for op, who in access.items() if roles and not who]
     need(not missing, f'say who may {", ".join(missing)}: read: "any", write: "{roles[0] if roles else ""}"')
-    return {"name": name, "table": table, "P": pascal(name), "S": pascal(table), "auth": "auth" in options, "owner": "owner" in options, "key": options["key"] == [""] if "key" in options else None,
+    return {"name": name, "table": table, "path": path, "P": pascal(name), "S": pascal(table), "auth": "auth" in options, "owner": "owner" in options, "hook": hook, "key": options["key"] == [""] if "key" in options else None,
             "access": {op: [] if who == ["any"] else who for op, who in access.items()}, "fields": [], "actions": [], "freeze": [], "limits": [], "checks": []}
 
 
@@ -226,7 +230,7 @@ def parse_rule(r, words):
 
 def users_table(roles):
     fields = ("name str required", f"role enum({','.join(roles)}) required", "token_hash str unique")
-    return {"name": "user", "table": "users", "P": "User", "S": "Users", "auth": True, "owner": False, "fields": [parse_field(f.split(), []) for f in fields]}
+    return {"name": "user", "table": "users", "path": "/users", "P": "User", "S": "Users", "auth": True, "owner": False, "fields": [parse_field(f.split(), []) for f in fields]}
 
 
 def filters(f):
@@ -238,9 +242,9 @@ def filters(f):
     return [(f["name"], "=")]
 
 
-def parse(text, where=None):
+def parse(text, where=None, tables_needed=True, hook=False):
     """The lines of spec_of() -> resources. "where" says which line of the model each one came from."""
-    resources, roles, app_auth, types = [], [], False, set(TYPES)
+    resources, roles, app_auth, types = [], [], False, {*TYPES, *HOOK_TYPES * hook}
     action, depth = None, 0
     for number, line in enumerate(text.splitlines(), 1):
         line = re.sub(r",\s+", ",", line.split("#")[0].rstrip())
@@ -280,7 +284,7 @@ def parse(text, where=None):
                 need(len(set(map(pascal, roles))) == len(roles), "roles repeat")
                 new_types = "User NewUser Users UsersSql UsersQuery UserRole UserToken Caller SignedIn".split()
             else:
-                r, action = parse_resource(words, roles), None
+                r, action = parse_resource(words, roles, hook), None
                 resources.append(r)
                 new_types = [r["P"], "New" + r["P"], "Test" + r["P"], r["S"], r["S"] + "Sql", r["S"] + "Query"]
             for t in new_types:
@@ -288,8 +292,11 @@ def parse(text, where=None):
                 types.add(t)
         except SpecError as e:
             raise SpecError(f"{where[number - 1] if where else number}: {e}") from None
-    need(resources, "no table yet: write a struct with @derive(Table) in model.blood (see AGENTS.md)")
+    need(resources or not (tables_needed or roles), "no table yet: write a struct with @derive(Table) in model.blood (see AGENTS.md)")
+    need(not (hook and roles), "authenticate decides who may do what: drop enum UserRole")
     need(not (roles and app_auth), "with roles every table needs a user: drop app auth")
+    paths = ["/users"] * bool(roles) + [r["path"] for r in resources]
+    need(len(set(paths)) == len(paths), "two tables share a path")
     for r in resources:
         need(from_client(r), f"{r['P']} has no field that a client sends")
         r["auth"] = r["auth"] or app_auth
@@ -303,7 +310,7 @@ def parse(text, where=None):
 
 # What app.model needs to compile. The compiler checks names and types, bin/vein reads the values.
 MODEL = '''
-/// On the struct: table, auth, owner, key, read, create, update, delete, write, freeze, limit, check. On a field: unique, filter, computed, min, max.
+/// On the struct: table, path, auth, owner, key, read, create, update, delete, write, freeze, limit, check. On a field: unique, filter, computed, min, max.
 pub struct TableAttrs {
 %table%}
 
@@ -338,7 +345,7 @@ pub trait Table { fn marker() -> bool }
 pub trait Action { fn marker() -> bool }
 '''
 ON_FIELD = {"unique": "bool", "filter": "bool", "computed": "bool", "min": "i64", "max": "i64"}
-ON_TABLE = {"table": "str", "auth": "bool", "owner": "bool", "key": "bool", **dict.fromkeys(("read", "create", "update", "delete", "write", "freeze", "limit", "check"), "str")}
+ON_TABLE = {"table": "str", "path": "str", "auth": "bool", "owner": "bool", "key": "bool", **dict.fromkeys(("read", "create", "update", "delete", "write", "freeze", "limit", "check"), "str")}
 ON_ACTION = {"roles": "str", "change": "str"}
 SCALARS = {"str": "str", "i64": "int", "bool": "bool", "Date": "date", "Timestamp": "timestamp"}
 MODEL_TOKEN = re.compile(r'//[^\n]*|("(?:[^"\\\n]|\\.)*"|[A-Za-z_]\w*|-?[0-9][0-9_]*|[^\w\s])')
@@ -537,7 +544,8 @@ def column(r, f, add=""):
     sql += " NOT NULL" * f["required"] + " UNIQUE" * (f["unique"] and not r["owner"]) + (f" DEFAULT {f['default']}" if "default" in f else "")
     if f["type"] == "money":
         sql += f" CHECK ({f['name']} >= 0)"
-    if f["type"] == "ref":
+    # With authenticate the owner is whoever the app says, not a row of users.
+    if f["type"] == "ref" and not (f is OWNER and r["hook"]):
         sql += f" REFERENCES {f['args'][0]}(id)"
     # Unique per owner: a global one would tell a user which values the others hold.
     return sql + f", {add}UNIQUE (owner_id, {f['name']})" * (f["unique"] and r["owner"])
@@ -567,7 +575,7 @@ def read_lock(text):
     return lock
 
 
-def migrate(resources, lock):
+def migrate(resources, lock, keys):
     """Appends migrations for what is new, refuses what could lose or break stored rows."""
     tables, migrations = dict(lock["tables"]), list(lock["migrations"])
     gone = set(tables) - {r["table"] for r in resources}
@@ -593,8 +601,8 @@ def migrate(resources, lock):
                 up = f"ALTER TABLE {table} ADD COLUMN {column(r, f, 'ADD ')}{index.get(f['name'], '')}"
                 migrations.append({"name": f"add_{table}_{f['name']}", "up": up})
         tables[table] = shape
-    if all(m["up"] != KEYS["up"] for m in migrations):
-        migrations.append(KEYS)
+    if resources and all(m["name"] != f"create_{keys}" for m in migrations):
+        migrations.append({k: v.replace("idempotency_keys", keys) for k, v in KEYS.items()})
     return {"tables": tables, "migrations": migrations}
 
 
@@ -610,7 +618,133 @@ def migrations_file(migrations):
     return HEAD + f"\npub fn migrations() -> Vec<sql.Migration> {{\n    [\n{items}    ]\n}}\n"
 
 
+SQL_TOKEN = re.compile(r"""--[^\n]*|/\*|(?<!\w)[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|"[^"]*"|(?<![\w$])\$(\w*)\$.*?\$\1\$|;|.""", re.S)
+
+
+def sql_statements(text):
+    """Without comments and transaction control: each file is one transaction anyway."""
+    # shortcut: a function body written as BEGIN ATOMIC is cut at its semicolons, use $$ for it.
+    out, at = [""], 0
+    while m := SQL_TOKEN.match(text, at):
+        at, token = m.end(), m[0]
+        if token == "/*":
+            depth = 1
+            while depth and (edge := re.compile(r"/\*|\*/").search(text, at)):
+                depth, at = depth + (1 if edge[0] == "/*" else -1), edge.end()
+            token = " " if not depth else text[at:]
+        if token == ";":
+            out.append("")
+        else:
+            out[-1] += " " if token.startswith("--") else token
+    control = r"(BEGIN|COMMIT|END|ROLLBACK|ABORT|START)(\s+(TRANSACTION|WORK))?(\s+(ISOLATION|READ|NOT\s+DEFERRABLE|DEFERRABLE)\b.*)?"
+    return [s for s in map(str.strip, out) if s and not re.fullmatch(control, s, re.I | re.S)]
+
+
+def blood_text(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$").replace("\r", "").replace("\n", "\\n") + '"'
+
+
+def sql_files_file(sources):
+    """The app's migrations/*.sql, each as the scripts to send: one is one transaction."""
+    items = ""
+    for path, text in sorted(sources.items()):
+        name, total = path.split("/")[-1], hashlib.sha256(text.encode()).hexdigest()
+        need(re.fullmatch(r"[\w.-]+", name, re.ASCII), f"{path}: use letters, digits, _, - and . in the name")
+        need("\0" not in text, f"{path}: holds a NUL byte")
+        record, statements = f"INSERT INTO vein_sql_files(name, sum) VALUES('{name}', '{total}')", sql_statements(text)
+        apart = any(re.match(r"(CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+INDEX|REINDEX\b[^;]*?)\s+CONCURRENTLY\b", s, re.I) for s in statements)
+        # RESET ALL: a plain SET in a file must not stay on a connection of the pool.
+        parts = statements + ["RESET ALL", record] if apart else [";\n".join([record] + statements + ["RESET ALL"])]
+        items += fill(SQL_FILE, name=name, sum=total, scripts="".join(f"            {blood_text(p)},\n" for p in parts))
+    return fill(SQL_FILES, files=items)
+
+
 # ---- Blood ----
+
+SQL_FILE = '''        SqlFile { name: "%name%", sum: "%sum%", scripts: [
+%scripts%        ] },
+'''
+
+SQL_FILES = '''
+struct SqlFile { name: str, sum: str, scripts: Vec<str> }
+
+fn sql_files() -> Vec<SqlFile> {
+    [
+%files%    ]
+}
+
+/// Applies the files of migrations/ that this database does not have, in name order. Answers what went wrong.
+pub fn apply_sql_files() -> Option<str> needs { sql.Db, sql.pg.Pg } {
+    if (try sql"CREATE TABLE IF NOT EXISTS vein_sql_files(name TEXT PRIMARY KEY, sum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())".exec()).is_err() {
+        return .Some("cannot create table vein_sql_files")
+    }
+    for file in sql_files() {
+        match (try apply_sql_file(file)) {
+            .Ok(true) => (),
+            .Ok(false) => { return .Some("migrations/${file.name} changed after it was applied: put it back and write a new file") },
+            .Err(_) => {
+                let why = if sql.pg.Pg.last_server_error() is .Some(e) { e.message.clone() } else { "no answer from the database" }
+                return .Some("migrations/${file.name} failed: $why")
+            },
+        }
+    }
+    .None
+}
+
+fn apply_sql_file(file: SqlFile) -> bool needs { sql.Db } fails { sql.Error } {
+    let applied = sql"SELECT sum FROM vein_sql_files WHERE name = ${file.name}".scalar_opt<str>()?
+    if applied is .Some(sum) { return sum == file.sum }
+    for script in file.scripts { sql.exec_script(script)? }
+    true
+}
+'''
+
+HOOK = '''
+/// Who sends the request, as authenticate said. A rule reads it after adding Caller to its needs.
+pub service Caller {
+    fn id() -> i64
+    fn principal() -> Principal
+}
+
+pub layer SignedIn(who: Principal): Caller {
+    fn id() -> i64 { who.id }
+    fn principal() -> Principal { who.clone() }
+}
+
+/// The database with these settings, such as ("role", "app_user"), in every statement and transaction, and never after them.
+pub layer DbAs(settings: Vec<(str, str)>): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if settings.is_empty() || tx is .In(_) { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        let id = begin_as(.Immediate, settings)?
+        errdefer { let _ = (try sql.Db.rollback(id)).ok() }
+        let out = sql.Db.run(.In(id), kind, s, params, stmt_id)?
+        sql.Db.commit(id)?
+        out
+    }
+    // A script would run without the settings.
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { begin_as(mode, settings)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+fn begin_as(mode: sql.TxMode, settings: Vec<(str, str)>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(mode)?
+    if settings.is_empty() { return id }
+    errdefer { let _ = (try sql.Db.rollback(id)).ok() }
+    let calls: Vec<sql.Query> = []
+    for (name, value) in settings { calls.push(sql"set_config($name, $value, true)") }
+    provide { sql.InTx(id) } { let _ = sql"SELECT concat(${sql.join_queries(calls, ", ")})".scalar<str>()? }
+    id
+}
+'''
+
+HOOK_MOUNT = '''        match authenticate(r.req) {
+            .Err(refusal) => refusal,
+            .Ok(who) => provide { DbAs(who.db.clone()), SignedIn(who), %layer% } { %S%.handle(mut r) },
+        }
+'''
 
 APP = '''
 /// 422, 409, 403 and 500. Bodies never carry database details.
@@ -1098,7 +1232,7 @@ pub layer UsersSql: Users needs { sql.Db, std.sys.Random } {
 
 USER_MOUNT = '''        let .Some(found) = (try caller(r.bearer())).ok() else { return http.Response.status(500) }
         let .Some(user) = found else { return unauthorized() }
-        provide { SignedIn(user), %S%Sql } { %S%.handle(mut r) }
+        provide { SignedIn(user), %layer% } { %S%.handle(mut r) }
 '''
 
 SAMPLE = '''
@@ -1137,12 +1271,14 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
         provide { sql.pg.Pooled(pool), %layers%, Api.App } {
             // The pool connects on the first query.
             if (try sql"SELECT 1::bigint".scalar<i64>()).is_err() { give_up(unreachable) }
-            let _ = sql.migrate(migrations())?
-            std.sys.Stdio.eprintln("http://localhost:${port}")
+%migrate%            std.sys.Stdio.eprintln("http://localhost:${port}")
             try { http.serve(port.to_u16())? } catch { _ => give_up("cannot listen on port ${port}: is it in use? Set PORT to another number") }
         }
     }
 }
+'''
+
+MAIN_FILES = '''            if apply_sql_files() is .Some(problem) { give_up(problem) }
 '''
 
 MAIN_KEY = '''        let key = std.sys.Env.var("API_KEY") ?? ""
@@ -1352,6 +1488,37 @@ def attach_rules(resources, files):
                  f"pub fn {r['P']}.before_{a['action']}(old: {r['P']}{', input: ' + a['P'] if a['fields'] else ''}) needs {{ sql.Db }} fails {{ Refused }} {{\n}}")
 
 
+# What a request may use of the host: the services that the tasks of the tests can share, and Env, which they copy.
+HOST_NAMES = "Clock Dns Env Fs Net Poll Process Random Stdio TlsRoots"
+HOST = ["std.sys." + n for n in HOST_NAMES.split()]
+
+
+def needs_of(head):
+    m = re.search(r"\bneeds\s*\{([^}]*)\}", head)
+    return [x.strip() for x in m[1].split(",") if x.strip()] if m else []
+
+
+def own_routes(files):
+    """The http.Api services that the app wrote, each with its layer: XLive runs behind authentication, XPublic for anyone."""
+    texts = {path: re.sub(r"//.*", "", text) for path, text in files.items()}
+    layers = {}
+    for text in texts.values():
+        for m in re.finditer(r"\blayer\s+(\w+)(Live|Public)\s*:\s*\1\b[^{]*(?:\{[^}]*\})?", text):
+            layers.setdefault(m[1], []).append((m[2], needs_of(m[0])))
+    routes = []
+    for path, text in texts.items():
+        for m in re.finditer(r"\bservice\s+(\w+)", text):
+            if "http.Api" not in text[:m.start()].rsplit("}", 1)[-1]:
+                continue
+            at, S, found = f"{path}:{text.count(chr(10), 0, m.start()) + 1}", m[1], layers.get(m[1], [])
+            need(len(found) == 1, f"{at}: write one layer for {S}: {S}Live asks who the caller is, {S}Public answers anyone")
+            kind, needs = found[0]
+            wrong = [n for n in needs if n not in ("sql.Db", "Caller", *HOST)]
+            need(not wrong, f"{at}: {S}{kind} needs {', '.join(wrong)}: only sql.Db, Caller and std.sys.{HOST_NAMES} come from vein, provide the others inside")
+            routes.append({"at": at, "S": S, "layer": S + kind, "public": kind == "Public", "needs": needs})
+    return routes
+
+
 def is_pure(name, rule):
     """The rules that a write without a transaction may call."""
     return not rule["needs"] and (name == "before_create" or name.startswith("compute_"))
@@ -1522,7 +1689,7 @@ def parents(r):
 def filter_tests(r, f, strict, get):
     """Lines that fail when a filter is ignored, inverted or lets a bad value through."""
     name, kind, model = f["name"], f["type"], base_type(r, f)
-    path = f"/{r['table']}"
+    path = r["path"]
 
     def listed(param, value):
         query = f"{r['S']}Query {{ after: row.id - 1, {param}: .Some({value}) }}"
@@ -1564,7 +1731,7 @@ def other_value(f):
 
 def retry_tests(r, call):
     """A retry must answer with the first row; the list assertions after these prove it added none."""
-    path = f"/{r['table']}"
+    path = r["path"]
     lines = [f"let again = {call('post', path, '.json(input)', key='same-key')}",
              f"assert again.status == 201 && again.json<{r['P']}>()? == row",
              f"assert {call('post', path, '.json(input)', key='${text_of(256)}')}.status == 422"]
@@ -1620,7 +1787,7 @@ def restore(r, f):
 
 
 def action_tests(r, a, roles, strict, call):
-    path, f, codes = f"/{r['table']}/${{row.id}}/{a['action']}", a["field"], [200] if strict else [200, 409, 422]
+    path, f, codes = f"{r['path']}/${{row.id}}/{a['action']}", a["field"], [200] if strict else [200, 409, 422]
     sample_of = f"{a['P']}.sample({', '.join('made_%s.id' % x['target']['name'] for x in a['fields'] if x['type'] == 'ref' and x['required'])})"
     body = f".json({sample_of})" if a["fields"] else ""
     role, start = (a["roles"] or roles or [None])[0], [put_state(r, f, sql_value(f, a["from"][0]))] if f else []
@@ -1655,7 +1822,7 @@ def action_tests(r, a, roles, strict, call):
 
 
 def freeze_tests(r, roles, call):
-    row, lines = f"/{r['table']}/${{row.id}}", []
+    row, lines = f"{r['path']}/${{row.id}}", []
     for f, values in r["freeze"]:
         for value in values:
             lines += [put_state(r, f, sql_value(f, value)), f"assert {call('put', row, '.json(input)')}.status == 409", f"assert {call('delete', row)}.status == 409"]
@@ -1678,7 +1845,7 @@ def check_tests(r, call):
             pair = (f'"2026-01-30{end}"', f'"2026-01-3{0 if strict else 1}{end}"')
         lines += ["{", f"    let bad = {sample_call(r)}"]
         lines += [f"    bad.{f['name']} = {v if f['required'] else f'.Some({v})'}" for f, v in zip((big, small), pair)]
-        lines += [f"    assert {call('post', '/' + r['table'], '.json(bad)')}.status == 422", f"    assert {call('put', '/' + r['table'] + '/${row.id}', '.json(bad)')}.status == 422", "}"]
+        lines += [f"    assert {call('post', r['path'], '.json(bad)')}.status == 422", f"    assert {call('put', r['path'] + '/${row.id}', '.json(bad)')}.status == 422", "}"]
     return lines
 
 
@@ -1686,7 +1853,7 @@ def limit_tests(r, roles, call):
     """Fills the table past the limit, then tries every way in."""
     names, lines = ", ".join(f["name"] for f in columns(r)), []
     for limit in r["limits"]:
-        per, where, row = limit["per"], limit["where"], f"/{r['table']}/${{row.id}}"
+        per, where, row = limit["per"], limit["where"], f"{r['path']}/${{row.id}}"
         if not per["required"] or any(f["unique"] for f in r["fields"]):
             continue
         f, values = where or (None, [])
@@ -1695,7 +1862,7 @@ def limit_tests(r, roles, call):
         sent = f in from_client(r)
         if not f or sent or f.get("start") in values:
             lines += [f"let more = {sample_call(r)}"] + ([f"more.{f['name']} = {literal(r, f, values[0]) if f['required'] else f'.Some({literal(r, f, values[0])})'}"] if sent else [])
-            lines += [f"assert {call('post', '/' + r['table'], '.json(more)')}.status == 409"]
+            lines += [f"assert {call('post', r['path'], '.json(more)')}.status == 409"]
             out = next((v for v in (f["args"] or ["true", "false"]) if v not in values), None) if sent else None
             if out and not r["freeze"]:
                 # A counted row may still change; one that is not counted may not come in.
@@ -1734,7 +1901,7 @@ def older_answer(r, resource, key, but=None):
 
 def access_tests(r, roles, strict, call):
     """A wrong role answers 403, another user's row 404. The assertions after these prove nothing was written."""
-    path, row = f"/{r['table']}", f"/{r['table']}/${{row.id}}"
+    path, row = r["path"], f"{r['path']}/${{row.id}}"
     lines = []
     for method, target, body in (("get", path, ""), ("get", row, ""), ("post", path, ".json(input)"), ("put", row, ".json(input)"), ("delete", row, "")):
         allowed = r["access"][OPS[method]]
@@ -1743,7 +1910,7 @@ def access_tests(r, roles, strict, call):
     if r["owner"] or owned:
         lines.append(new_user("you", roles[0]))
     for target in {f["target"]["name"]: f["target"] for f in owned if not parents(f["target"])}.values():
-        lines.append(f'let your_{target["name"]} = http.call_req(http.TestReq.post("/{target["table"]}"){sign_in(target, "post", roles, "you")}{keyed("same-key")}'
+        lines.append(f'let your_{target["name"]} = http.call_req(http.TestReq.post("{target["path"]}"){sign_in(target, "post", roles, "you")}{keyed("same-key")}'
                      f'.json({sample_call(target)})).json<{target["P"]}>()?')
     for f in owned:
         if parents(f["target"]):
@@ -1769,7 +1936,7 @@ def access_tests(r, roles, strict, call):
 def users_section(r, roles, layers):
     """Uses the list of resource r to see which tokens open the door."""
     def door(token):
-        return f'http.call_req(http.TestReq.get("/{r["table"]}").bearer({token})).status'
+        return f'http.call_req(http.TestReq.get("{r["path"]}").bearer({token})).status'
 
     reader = (r["access"]["read"] or roles)[0]
     lines = [new_user("me", reader),
@@ -1809,9 +1976,9 @@ def section(name, layers, lines):
 
 
 def test_section(r, roles, layers, strict):
-    path = f"/{r['table']}"
+    path = r["path"]
     lines = [new_user("me", roles[0])] if roles else []
-    lines += [f'let made_{p["name"]} = http.call_req(http.TestReq.post("/{p["table"]}"){sign_in(p, "post", roles)}{keyed("same-key")}.json({sample_call(p)})).json<{p["P"]}>()?'
+    lines += [f'let made_{p["name"]} = http.call_req(http.TestReq.post("{p["path"]}"){sign_in(p, "post", roles)}{keyed("same-key")}.json({sample_call(p)})).json<{p["P"]}>()?'
               for p in parents(r)]
 
     # Room for the rules: a stock that a new row takes from, a capacity above what is taken.
@@ -1896,7 +2063,7 @@ def test_section(r, roles, layers, strict):
         strict, refusable, refused = False, [200, 409, 422], [409, 422]
     lines += limit_tests(r, roles, call) if strict else []
     for p in {f["target"]["name"]: f["target"] for f in r["fields"] if f["type"] == "ref" and f["required"]}.values():
-        expect(f'http.call_req(http.TestReq.delete("/{p["table"]}/${{made_{p["name"]}.id}}"){sign_in(p, "delete", roles)})', *refused)
+        expect(f'http.call_req(http.TestReq.delete("{p["path"]}/${{made_{p["name"]}.id}}"){sign_in(p, "delete", roles)})', *refused)
     expect(call("delete", path + "/${row.id}"), *refusable)
     if strict:
         expect(call("get", path + "/${row.id}"), 404)
@@ -1909,28 +2076,52 @@ def plan(spec, lock, files):
     if spec is None:
         lines, where = spec_of({path: text for path, text in files.items() if not path.startswith("gen/") and re.search(rf"^\s*namespace\s+{NAMESPACE}\.model\b", text, re.M)})
         spec = "\n".join(lines)
-    resources, roles = parse(spec, where)
+    sources = {path: text for path, text in sorted(files.items()) if path.endswith(".blood") and not path.startswith("gen/")}
+    production = {path: text for path, text in sources.items() if not path.endswith("_tests.blood")}
+    scripts = {path: text for path, text in files.items() if path.startswith("migrations/")}
+    hook, own = app_functions(production).get(("", "authenticate")), own_routes(production)
+    resources, roles = parse(spec, where, tables_needed=not (own or scripts), hook=bool(hook))
+    for route in own:
+        need(route["public"] or hook or roles, f"{route['at']}: {route['layer']} needs a caller, and nothing says who that is: write authenticate (llms/api.md), or rename it to {route['S']}Public to answer anyone")
+        need(not (route["public"] and "Caller" in route["needs"]), f"{route['at']}: {route['layer']} answers anyone, so it has no Caller")
     users = [users_table(roles)] if roles else []
     # vein.lock is in git and gen/ is not: gen/ may come from another branch, so only the lock says whether it was edited.
-    need(lock.get("tables") or "gen/migrations.blood" not in files, "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
+    need(lock.get("tables") or "sql.Migration {" not in files.get("gen/migrations.blood", ""), "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
     need(lock == NO_LOCK or lock == seal(lock), "vein.lock was edited by hand: restore it from git, then change model.blood instead")
-    new = seal(migrate(users + resources, lock))
-    attach_rules(resources, {path: text for path, text in sorted(files.items()) if path.endswith(".blood") and not path.startswith("gen/")})
+    # The app's own SQL may already have a table of that name.
+    made = [m["name"] for m in lock["migrations"]]
+    taken = "create_vein_idempotency_keys" in made or "create_idempotency_keys" not in made and any(re.search(r"\bidempotency_keys\b", text) for text in scripts.values())
+    keys = "vein_idempotency_keys" if taken else "idempotency_keys"
+    new = seal(migrate(users + resources, lock, keys))
+    attach_rules(resources, sources)
     auth = any(r["auth"] for r in users + resources)
-    # With roles, each request provides its own Caller and resource layer.
-    shared = users or resources
+    # With users or authenticate, each request provides its own Caller and resource layer.
+    shared = users or ([] if hook else resources)
     layers = "".join(f"{r['S']}Sql, " for r in shared) + "ApiLive"
     guard = "        if !has_key(r.bearer(), key) { return unauthorized() }\n"
 
     def handler(r):
-        return fill(USER_MOUNT, S=r["S"]) if roles and r not in users else guard * r["auth"] + f"        {r['S']}.handle(mut r)\n"
+        if hook or roles and r not in users:
+            return fill(HOOK_MOUNT if hook else USER_MOUNT, S=r["S"], layer=r["S"] + "Sql")
+        return guard * r["auth"] + f"        {r['S']}.handle(mut r)\n"
+
+    def own_handler(route):
+        if route["public"]:
+            return fill("        provide { %layer% } { %S%.handle(mut r) }\n", **route)
+        return fill(HOOK_MOUNT if hook else USER_MOUNT, S=route["S"], layer=route["layer"])
+
+    mounts = [(r["table"], r["path"], r["S"], handler(r)) for r in users + resources] + [("own_" + snake(o["S"]), "/", o["S"], own_handler(o)) for o in own]
+    asked = [n for needs in [o["needs"] for o in own] + [needs_of(hook["head"]) if hook else []] for n in needs]
+    wrong = [n for n in asked if n not in ("sql.Db", "Caller", *HOST)]
+    need(not wrong, f"authenticate needs {', '.join(wrong)}: only sql.Db and std.sys.{HOST_NAMES} come from vein, provide the others inside")
+    system = sorted({n for n in asked if n in HOST})
 
     out = {"vein.lock": json.dumps(new, indent=1) + "\n", "gen/migrations.blood": migrations_file(new["migrations"])}
     out["gen/app.blood"] = HEAD + fill(
-        APP, param="(key: str)" * auth, services=", ".join(["sql.Db"] * bool(roles) + [r["S"] for r in shared]),
-        mounts="".join(f'    @http.mount(path: "/{r["table"]}")\n    fn {r["table"]}(mut r: http.At<{r["S"]}.Routes>) -> http.Response\n' for r in users + resources),
-        handlers="".join(f'    fn {r["table"]}(mut r: http.At<{r["S"]}.Routes>) -> http.Response {{\n{handler(r)}    }}\n' for r in users + resources),
-    ) + HAS_KEY * auth + DATES * any(f["type"] in ("date", "timestamp") for r in resources for f in r["fields"])
+        APP, param="(key: str)" * auth, services=", ".join(["sql.Db"] * bool(roles or hook or "sql.Db" in asked) + [r["S"] for r in shared] + system),
+        mounts="".join(f'    @http.mount(path: "{path}")\n    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response\n' for name, path, S, _ in mounts),
+        handlers="".join(f'    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response {{\n{body}    }}\n' for name, _, S, body in mounts),
+    ) + HAS_KEY * auth + HOOK * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources for f in r["fields"])
     layers_in_tests = layers + '("test-key")' * auth
     sections = samples = ""
     if roles:
@@ -1939,13 +2130,20 @@ def plan(spec, lock, files):
     for r in resources:
         samples += fill(SAMPLE, P=f"New{r['P']}", **sample(r, from_client(r), r["checks"])) * (not r["sampled"])
         samples += "".join(fill(SAMPLE, P=a["P"], **sample(a, a["fields"])) for a in r["actions"] if a["fields"] and not a["sampled"])
-        out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles else "sql.Db")
+        out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles or hook else "sql.Db")
         untouched = not any(p["sampled"] or [n for n in p["rules"] if n.startswith("compute_") or n in ("before_create", "before_update", "before_delete")] for p in parents(r) + [r])
         sections += test_section(r, roles, layers_in_tests, untouched)
-    out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
-    out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests)
+    # vein has no credentials that the app's authenticate accepts: there the scenarios of the app are the test.
+    if resources and not hook:
+        out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
+    out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, system, bool(hook), bool(scripts), bool(new["migrations"]))
     out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file()
-    out["gen/main.blood"] = HEAD + fill(MAIN, layers=layers + "(key)" * auth, key=MAIN_KEY * auth)
+    out["gen/main.blood"] = HEAD + fill(MAIN, layers=layers + "(key)" * auth, key=MAIN_KEY * auth,
+                                       migrate=MAIN_FILES * bool(scripts) + "            let _ = sql.migrate(migrations())?\n" * bool(new["migrations"]))
+    if scripts:
+        out["gen/migrations.blood"] += sql_files_file(scripts)
+    if taken:
+        out.update({path: re.sub(r"\bidempotency_keys\b", keys, text) for path, text in out.items() if path not in ("vein.lock", "gen/migrations.blood")})
     return out
 
 
@@ -1953,7 +2151,7 @@ def plan(spec, lock, files):
 
 WORLD = '''
 /// One request. Sent again it is a new request, unless you give it a key.
-pub struct TestCall { method: str, path: str, body: str = "", key: str = "", user: i64 = 0 }
+pub struct TestCall { method: str, path: str, body: str = "", key: str = "", headers: Vec<(str, str)> = []%user% }
 
 @derive(Eq, Show)
 pub struct TestAnswer { status: u16, body: str, why: str = "" }
@@ -1961,12 +2159,12 @@ pub struct TestAnswer { status: u16, body: str, why: str = "" }
 pub service Scene { fn url() -> str }
 
 /// What a test function of your own needs.
-pub bundle TestWorld = { Scene, sql.Db, std.test.Asserts, std.tasks.Tasks, std.sys.Stdio, %net% }
+pub bundle TestWorld = { Scene, sql.Db, std.test.Asserts, std.tasks.Tasks, %world% }
 
 /// The app with an empty database%signed_in%. Tests that provide it take turns.
 pub layer Fresh = { std.sys.Host, std.tasks.PoolTasks, FreshLive }
 
-pub layer FreshLive: Scene, sql.Db needs { std.sys.Env, %net% } fails { std.NotFound, sql.Error } {
+pub layer FreshLive: Scene, sql.Db needs { %live% } fails { std.NotFound, sql.Error } {
     let to: str = scene_url()?
     let pool: sql.pg.Pool = scene_open(to)?
     defer sql.pg.Pool.close(move pool)
@@ -1980,26 +2178,23 @@ fn scene_url() -> str needs { std.sys.Env } fails { std.NotFound } {
 }
 
 /// Waits for its turn, which lasts until the pool closes, then empties the database, and only one that "vein check" made.
-fn scene_open(url: str) -> sql.pg.Pool needs { %net% } fails { std.NotFound, sql.Error } {
+fn scene_open(url: str) -> sql.pg.Pool needs { %open% } fails { std.NotFound, sql.Error } {
     let pool = sql.pg.Pool.open_url(url)?
     errdefer pool.close()
     provide { sql.pg.Pooled(pool) } {
-        let _ = sql"SELECT count(pg_advisory_lock(7)::text)".scalar<i64>()?
-        if !(sql"SELECT current_database()::text".scalar<str>()?).starts_with("vein_check_") { fail std.NotFound {} }
-        let _ = sql.migrate(migrations())?
-        let _ = sql"CREATE SEQUENCE IF NOT EXISTS scene".exec()?
-        let _ = sql"TRUNCATE %tables% RESTART IDENTITY CASCADE".exec()?
-%users%    }
+%turn%        if !(sql"SELECT current_database()::text".scalar<str>()?).starts_with("vein_check_") { fail std.NotFound {} }
+%migrate%        let _ = sql"CREATE SEQUENCE IF NOT EXISTS scene".exec()?
+%empty%%users%    }
     pool
 }
 
 // Each request is its own server with its own connection, as two processes behind a load balancer would be.
-fn scene_send(url: str, call: TestCall) -> TestAnswer needs { %net% } {
+fn scene_send(url: str, call: TestCall) -> TestAnswer needs { %send% } {
     let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return TestAnswer { status: 0, body: "no database connection" } }
     defer pool.close()
     provide { sql.pg.Pooled(pool), %layers%, Api.App } {
-        let req = if call.method == "POST" { http.TestReq.post(call.path) } else if call.method == "PUT" { http.TestReq.put(call.path) } else if call.method == "DELETE" { http.TestReq.delete(call.path) } else { http.TestReq.get(call.path) }
-        req = req.bearer(%token%)
+        let req = if call.method == "POST" { http.TestReq.post(call.path) } else if call.method == "PUT" { http.TestReq.put(call.path) } else if call.method == "PATCH" { http.TestReq.patch(call.path) } else if call.method == "DELETE" { http.TestReq.delete(call.path) } else { http.TestReq.get(call.path) }
+%bearer%        for (name, value) in call.headers { req = req.header(name, value) }
         if !call.key.is_empty() { req = req.header("Idempotency-Key", call.key) }
         if !call.body.is_empty() { req = req.body_json(call.body) }
         let res = http.call_req(req)
@@ -2013,7 +2208,7 @@ fn scene_all(calls: Vec<TestCall>) -> Vec<TestAnswer> needs { TestWorld } {
     let url = Scene.url()
     let keyed: Vec<TestCall> = []
     for c in calls { keyed.push(if c.key.is_empty() && c.method == "POST" { TestCall { key: "scene-${scene_next()}", ..c.clone() } } else { c.clone() }) }
-    let answers = std.tasks.par_map(keyed, |c| scene_send(url, c))
+%env_copy%    let answers = std.tasks.par_map(keyed, |c| %sender%)
     for i in 0..answers.len() { std.sys.Stdio.eprintln("VEIN-SAW ${keyed[i].method} ${keyed[i].path} ${keyed[i].body} answered ${answers[i].status} ${answers[i].body}${answers[i].why}") }
     answers
 }
@@ -2050,6 +2245,31 @@ pub fn TestCall.together(calls: Vec<TestCall>) -> str needs { TestWorld } {
 }
 '''
 
+SCENE_TURN = '''        let _ = sql"SELECT count(pg_advisory_lock(7)::text)".scalar<i64>()?
+'''
+# CREATE INDEX CONCURRENTLY waits for every running statement, so with migrations/ nobody may wait inside one.
+SCENE_TRY = '''        while !sql"SELECT pg_try_advisory_lock(7)".scalar<bool>()? { let _ = sql"SELECT pg_sleep(0.02)::text".scalar<str>()? }
+'''
+
+SCENE_FILES = '''        if apply_sql_files() is .Some(problem) {
+            std.sys.Stdio.eprintln(problem)
+            fail std.NotFound {}
+        }
+'''
+
+# A task cannot share Env: each request gets a copy of the variables.
+WORLD_ENV = '''
+fn scene_send_in(vars: Vec<(str, str)>, url: str, call: TestCall) -> TestAnswer needs { %net% } {
+    let env = (try std.sys.EnvMap.from(vars)).ok() ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env) } { scene_send(url, call) }
+}
+'''
+
+WORLD_HOOK = '''
+/// The request with these headers, which authenticate reads.
+pub fn TestCall.by(c: TestCall, headers: Vec<(str, str)>) -> TestCall { TestCall { headers: headers.clone(), ..c.clone() } }
+'''
+
 WORLD_USERS = '''
 /// The request of this user.
 pub fn TestCall.by(c: TestCall, user: i64) -> TestCall { TestCall { user, ..c.clone() } }
@@ -2079,7 +2299,7 @@ pub struct Test%P% {
 %fields%}
 
 pub fn Test%P%.call(x: Test%P%) -> TestCall needs { TestWorld } {
-%actor%    TestCall { method: "POST", path: "/%table%", body: std.json.encode(New%P% { %input% })%user% }
+%actor%    TestCall { method: "POST", path: "%path%", body: std.json.encode(New%P% { %input% })%user% }
 }
 
 pub fn Test%P%.made(x: Test%P%) -> %P% needs { TestWorld } {
@@ -2106,21 +2326,21 @@ pub fn %P%.all() -> Vec<%P%> needs { TestWorld } {
 }
 
 pub fn %P%.http_get(row: %P%) -> TestCall needs { TestWorld } {
-    TestCall { method: "GET", path: "/%table%/${row.id}"%reader% }
+    TestCall { method: "GET", path: "%path%/${row.id}"%reader% }
 }
 
 pub fn %P%.http_put(row: %P%) -> TestCall needs { TestWorld } {
-    TestCall { method: "PUT", path: "/%table%/${row.id}", body: std.json.encode(New%P% { %same% })%updater% }
+    TestCall { method: "PUT", path: "%path%/${row.id}", body: std.json.encode(New%P% { %same% })%updater% }
 }
 
 pub fn %P%.http_delete(row: %P%) -> TestCall needs { TestWorld } {
-    TestCall { method: "DELETE", path: "/%table%/${row.id}"%deleter% }
+    TestCall { method: "DELETE", path: "%path%/${row.id}"%deleter% }
 }
 '''
 
 WORLD_ACTION = '''%empty%
 pub fn %P%.http_%action%(row: %P%%input%) -> TestCall needs { TestWorld } {
-    TestCall { method: "POST", path: "/%table%/${row.id}/%action%"%body%%user% }
+    TestCall { method: "POST", path: "%path%/${row.id}/%action%"%body%%user% }
 }
 '''
 
@@ -2160,7 +2380,7 @@ def world_row(r, roles):
             empty, new = ('""', f'"{name}${{scene_next()}}"') if f["type"] == "str" else ("0", "scene_next()" + f" + {low}" * (low > 0))
             return f"{name}: if x.{name} != {empty} {{ x.{name}{'.clone()' * (f['type'] == 'str')} }} else {{ {new} }}"
         if f in parent:
-            by = f"by: scene_actor(by, \"{','.join(target['access']['create'] or roles)}\")" if roles and target["owner"] else ""
+            by = f"by: scene_actor(by, \"{','.join(target['access']['create'] or roles)}\")" if roles and target["owner"] else "by: x.by.clone()" * r["hook"]
             return f"{name}: if x.{name} != 0 {{ x.{name} }} else {{ Test{target['P']} {{ {by} }}.made().id }}"
         return copy(f, "x")
 
@@ -2169,25 +2389,29 @@ def world_row(r, roles):
         actor = "    let by = x.by\n" + "".join(
             f'    if by == 0 && x.{f["name"]} != 0 {{ by = (try sql"SELECT owner_id FROM {f["target"]["table"]} WHERE id = ${{x.{f["name"]}}}".scalar<i64>()).ok() ?? 0 }}\n' for f in parent if f["target"]["owner"])
         actor += f"    if x.by == 0 {{ by = scene_actor(by, \"{','.join(r['access']['create'] or roles)}\") }}\n"
-    out = fill(WORLD_ROW, name=r["name"], P=r["P"], table=r["table"], fields="".join(f"    {x},\n" for x in [field(f) for f in sent + hidden] + ["by: i64 = 0"] * bool(roles)),
-               actor=actor, user=", user: by" * bool(roles), parents=" A parent left at 0 is made too." * bool(parent), input=", ".join(map(value, sent)), same=", ".join(copy(f, "row") for f in sent),
+    out = fill(WORLD_ROW, name=r["name"], P=r["P"], table=r["table"], fields="".join(f"    {x},\n" for x in [field(f) for f in sent + hidden] + ["by: i64 = 0"] * bool(roles) + ["by: Vec<(str, str)> = []"] * r["hook"]),
+               path=r["path"], actor=actor, user=", user: by" * bool(roles) + ", headers: x.by.clone()" * r["hook"], parents=" A parent left at 0 is made too." * bool(parent), input=", ".join(map(value, sent)), same=", ".join(copy(f, "row") for f in sent),
                hidden="".join(f'    if x.{f["name"]} != {literal(r, f, f["start"])} {{ assert (try sql"UPDATE {r["table"]} SET {f["name"]} = ${{sql.bind(x.{f["name"]})}} WHERE id = $id".exec()).is_ok() }}\n' for f in hidden),
                reader=who("read", owner), updater=who("update", owner), deleter=who("delete", owner))
     for a in r["actions"]:
-        out += fill(WORLD_ACTION, P=r["P"], table=r["table"], action=a["action"], input=f", input: {a['P']}" if a["fields"] else f", _input: {a['P']} = {a['P']} {{}}",
+        out += fill(WORLD_ACTION, P=r["P"], path=r["path"], action=a["action"], input=f", input: {a['P']}" if a["fields"] else f", _input: {a['P']} = {a['P']} {{}}",
                     empty="" if a["fields"] else f"\npub struct {a['P']} {{}}\n", body=", body: std.json.encode(input)" * bool(a["fields"]),
                     user=f", user: scene_actor({owner}, \"{','.join(a['roles'] or roles)}\")" if roles else "")
     return out
 
 
-def world_file(resources, roles, layers):
+def world_file(resources, roles, layers, system=(), hook=False, files=False, generated=True):
     """What the tests of the app use: gen/world_tests.blood, which no build includes."""
     calls = [(line, re.match(r"\s+fn (\w+)\((.*)\)", line)) for line in DB_CALLS.split("\n")]
     names = {line: ", ".join(re.findall(r"(\w+):", m[2])) for line, m in calls}
     db = "".join(f"{line} fails {{ sql.Error }} {{ provide {{ sql.pg.Pooled(pool) }} {{ sql.Db.{m[1]}({names[line]})? }} }}\n" for line, m in calls)
-    return HEAD + fill(WORLD, net=NET, layers=layers, db=db, signed_in=" and one user per role" * bool(roles), token='"scene-${call.user}"' if roles else '"test-key"',
-                       tables=", ".join([r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"]),
-                       users="".join(f"        let _ = scene_user(UserRole.{pascal(role)})?\n" for role in roles)) + WORLD_USERS * bool(roles) + "".join(world_row(r, roles) for r in resources)
+    env = "std.sys.Env" in system
+    services = lambda *more: ", ".join(dict.fromkeys([*more, *NET.split(", "), *(n for n in system if n != "std.sys.Env")]))
+    tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources)
+    return HEAD + fill(WORLD, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * files), world=services("std.sys.Stdio", *["std.sys.Env"] * env), live=services("std.sys.Env", *["std.sys.Stdio"] * files), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
+                       user=", user: i64 = 0" * (not hook), turn=SCENE_TRY if files else SCENE_TURN, migrate=SCENE_FILES * files + "        let _ = sql.migrate(migrations())?\n" * generated,
+                       empty=f'        let _ = sql"TRUNCATE {", ".join(tables)} RESTART IDENTITY CASCADE".exec()?\n' * bool(tables),
+                       users="".join(f"        let _ = scene_user(UserRole.{pascal(role)})?\n" for role in roles)) + WORLD_USERS * bool(roles) + WORLD_HOOK * hook + fill(WORLD_ENV, net=services()) * env + "".join(world_row(r, roles) for r in resources)
 
 
 # ---- self-check ----
@@ -2347,6 +2571,24 @@ pub struct Company { name: str }
     # add_<field> for every required number, so a rule never needs start= to move one safely.
     numbers = run("resource item items\n  qty int required\n  spare int\n  name str required\n")["gen/items.blood"]
     assert ".add_qty(" in numbers and ".add_spare(" not in numbers and ".add_name(" not in numbers
+    # The SQL and the routes that the app wrote.
+    assert sql_statements("BEGIN; -- it's; a comment\nSELECT 'a;''b', E'\\';', \"c;\" /* d; /* e; */ ; */;\nCREATE FUNCTION f() AS $x$ BEGIN; $$ END; $x$;\nSTART TRANSACTION ISOLATION LEVEL SERIALIZABLE; COMMIT") == [
+        "SELECT 'a;''b', E'\\';', \"c;\"", "CREATE FUNCTION f() AS $x$ BEGIN; $$ END; $x$"]
+    scripts = lambda text: sql_files_file({"migrations/1.sql": text}).count("            \"")
+    assert scripts("CREATE TABLE a(b INT); DROP TABLE a") == 1 and scripts("-- CONCURRENTLY\nCREATE TABLE a(b INT)") == 1 and scripts("CREATE UNIQUE INDEX CONCURRENTLY c ON a(b); SELECT 1") == 4
+    far = run(base.replace("products\n", "products path=/v1/price-lists\n"))
+    assert '@http.mount(path: "/v1/price-lists")' in far["gen/app.blood"] and '"/products' not in far["gen/app_tests.blood"] + far["gen/world_tests.blood"]
+    for path in ("v1", "/", "/v1/", "/V1", "/{id}", '/a"b', "/a//b"):
+        assert refused(base.replace("products\n", f"products path={path}\n")), f"accepted: {path}"
+    assert refused(base + "resource thing things path=/products\n  a int\n"), "two tables on one path"
+    hooked = {"auth.blood": "pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db, std.sys.Clock } {"}
+    mine = run(base.replace("products\n", "products owner\n"), hooked)
+    assert mine["gen/app.blood"].count("match authenticate(r.req)") == 1 and "Api needs { sql.Db, std.sys.Clock } {" in mine["gen/app.blood"] and "gen/app_tests.blood" not in mine
+    assert "REFERENCES users" not in mine["gen/migrations.blood"] and "replay(Caller.id()" in mine["gen/products.blood"]
+    assert refused(base.replace("products\n", "products auth\n"), hooked) and refused(shop, hooked) and refused(base, {"a.blood": hooked["auth.blood"].replace("Clock", "Tty")})
+    assert not refused(base, {"a_tests.blood": hooked["auth.blood"]}) and "match authenticate" not in run(base, {"a_tests.blood": hooked["auth.blood"]})["gen/app.blood"], "a test decides who the caller is"
+    kept = run(base, {"migrations/1.sql": "CREATE TABLE idempotency_keys(id INT)"})
+    assert "INTO vein_idempotency_keys(" in kept["gen/app.blood"] and run(base, {"vein.lock": kept["vein.lock"]})["gen/app.blood"] == kept["gen/app.blood"]
     print("vein selftest: ok")
 
 
@@ -2378,7 +2620,8 @@ def generate():
     """Writes what changed and returns the names."""
     need((ROOT / "package.blood").exists(), "no package.blood here: run vein in the directory of an app, or make one with: vein new <dir>")
     lock = ROOT / "vein.lock"
-    names = ["gen/migrations.blood"] + app_sources()
+    # Only this directory: "migrations/down" and the like are not run.
+    names = ["gen/migrations.blood"] + app_sources() + sorted(f"migrations/{p.name}" for p in (ROOT / "migrations").glob("*.sql"))
     files = {n: (ROOT / n).read_text("utf-8-sig") for n in names if (ROOT / n).exists()}
     old = read_lock(lock.read_text()) if lock.exists() else NO_LOCK
     written = []
@@ -2536,7 +2779,11 @@ def wait_ready(server, port):
 
 def answers(env):
     """Starts the server as production does and asks for the first list -> what it answered."""
-    port, path = free_port(), "/" + re.search(r'@http.mount\(path: "/(\w+)"\)', (ROOT / "gen/app.blood").read_text())[1]
+    text = (ROOT / "gen/app.blood").read_text()
+    lists = re.search(r'@http.mount\(path: "(/[^"]+)"\)', text)
+    port, path = free_port(), lists[1] if lists else "/"
+    # Without a list, or behind the app's authenticate, any answer but a failure says that it serves.
+    free = not lists or "match authenticate(" in text
     server = start([BLOOD, "run"], {**env, "PORT": str(port), "API_KEY": os.urandom(32).hex()})
     try:
         listening, tail, _ = wait_ready(server, port)
@@ -2544,7 +2791,7 @@ def answers(env):
         client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         client.request("GET", path)
         status = client.getresponse().status
-        need(status in (200, 401), f"the tests pass, but the server answers {status} to GET {path}")
+        need(status in (200, 401) or free and status < 500, f"the tests pass, but the server answers {status} to GET {path}")
         return f"GET {path} {status}"
     finally:
         kill_group(server.pid, server.poll)

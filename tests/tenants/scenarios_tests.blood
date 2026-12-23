@@ -1,0 +1,83 @@
+namespace app
+
+// Fresh empties the tables of model.blood only: these are of the app's own SQL.
+fn accounts() -> (Vec<(str, str)>, Vec<(str, str)>) needs { TestWorld } {
+    assert (try sql"TRUNCATE accounts, api_keys, sessions, verifications RESTART IDENTITY CASCADE".exec()).is_ok()
+    assert (try sql"INSERT INTO accounts DEFAULT VALUES".exec()).is_ok() && (try sql"INSERT INTO accounts DEFAULT VALUES".exec()).is_ok()
+    assert (try sql"INSERT INTO api_keys VALUES(${digest("ana")}, 1, 'read write'), (${digest("bia")}, 2, 'read write'), (${digest("reader")}, 1, 'read')".exec()).is_ok()
+    assert (try sql"INSERT INTO sessions VALUES(${digest("cookie-ana")}, 1, 'csrf-ana')".exec()).is_ok()
+    ([("authorization", "Bearer ana")], [("x-api-key", "bia")])
+}
+
+fn get(path: str) -> TestCall { TestCall { method: "GET", path: path.clone() } }
+
+fn verify(subject: str) -> TestCall { TestCall { method: "POST", path: "/v1/verifications", body: std.json.encode(NewVerification { subject: subject.clone() }) } }
+
+test "a caller without a valid credential is refused everywhere" {
+    provide { Fresh } {
+        let _ = accounts()
+        for path in ["/v1/verifications", "/v1/verifications/sources", "/v1/watch-lists", "/v1/watch-lists/terms"] {
+            assert get(path).status() == 401
+            assert get(path).by([("x-api-key", "nobody")]).status() == 401
+            assert get(path).by([("cookie", "session=nobody")]).status() == 401
+        }
+        assert get("/v1/verifications").answer().body.contains("sign in")
+        assert TestWatchList {}.call().status() == 401 && WatchList.all().is_empty()
+    }
+}
+
+test "a read key and a session without its csrf token do not write" {
+    provide { Fresh } {
+        let _ = accounts()
+        let reader: Vec<(str, str)> = [("x-api-key", "reader")]
+        assert get("/v1/verifications").by(reader).status() == 200
+        assert verify("x").by(reader).status() == 403 && TestWatchList {}.call().by(reader).status() == 403
+        assert get("/v1/watch-lists").by([("cookie", "session=cookie-ana")]).status() == 200
+        assert verify("x").by([("cookie", "session=cookie-ana")]).answer().body.contains("csrf_failed")
+        assert verify("x").by([("cookie", "session=cookie-ana"), ("x-csrf", "wrong")]).status() == 403
+        assert verify("x").by([("cookie", "session=cookie-ana"), ("x-csrf", "csrf-ana")]).status() == 201
+    }
+}
+
+test "row level security keeps the rows of the app's own tables apart" {
+    provide { Fresh } {
+        let (ana, bia) = accounts()
+        assert verify("of ana").by(ana).status() == 201 && verify("of bia").by(bia).status() == 201
+        assert get("/v1/verifications").by(ana).answer().body == "[{\"id\":1,\"subject\":\"of ana\"}]"
+        assert get("/v1/verifications").by(bia).answer().body == "[{\"id\":2,\"subject\":\"of bia\"}]"
+        assert get("/v1/verifications/shared/2").answer().body == "[{\"id\":2,\"subject\":\"of bia\"}]"
+        assert get("/v1/verifications/shared/3").answer().body == "[]"
+        assert get("/v1/verifications/sources").by(ana).answer().body.contains("scopes=read write reached=false later=true")
+    }
+}
+
+test "the settings end with the statement or the transaction" {
+    provide { Fresh } {
+        let _ = accounts()
+        provide { DbAs(tenant(1)) } {
+            assert (try sql"SELECT current_user::text".scalar<str>()).ok() == .Some("pg_monitor")
+            assert (try sql"SELECT nope".scalar<str>()).is_err()
+            let tx = (try sql.Db.begin(.Immediate)).ok() ?? 0
+            assert (try sql.Db.rollback(tx)).is_ok()
+        }
+        assert (try sql"SELECT current_user::text = session_user::text AND app_tenant() IS NULL".scalar<bool>()).ok() == .Some(true)
+        provide { DbAs([("role", "vein_no_such_role")]) } { assert (try sql"SELECT 1::bigint".scalar<i64>()).is_err() }
+    }
+}
+
+test "a generated table belongs to the account" {
+    provide { Fresh } {
+        let (ana, bia) = accounts()
+        let list = TestWatchList { name: "sanctions", by: ana.clone() }.made()
+        assert list.owner_id == 1
+        assert list.http_get().by(ana).status() == 200 && list.http_get().by(bia).status() == 404
+        assert list.http_put().by(bia).status() == 404 && list.http_delete().by(bia).status() == 404
+        assert TestWatchList { name: "sanctions", by: bia.clone() }.call().status() == 201
+        assert TestWatchTerm { watch_list_id: list.id, by: bia.clone() }.call().status() == 409
+        let term = TestWatchTerm { by: ana.clone() }.made()
+        assert term.http_use().by(bia).status() == 404 && term.http_use().by(ana).status() == 200
+        // The same key from another account is another request.
+        assert TestWatchList { name: "a" }.call().by(ana).key("k").status() == 201
+        assert TestWatchList { name: "a" }.call().by(bia).key("k").answer().body.contains("\"owner_id\":2")
+    }
+}

@@ -1,0 +1,64 @@
+namespace app
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Verification { id: i64, subject: str }
+
+@derive(std.Json)
+pub struct NewVerification { subject: str }
+
+@derive(http.Api)
+@http.api(prefix: "/v1/verifications")
+pub service Verifications {
+    @http.get(path: "/")
+    fn list() -> Vec<Verification> fails { Refused }
+
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn create(input: NewVerification) -> Verification fails { Refused }
+
+    /// The host: network, clock and environment.
+    @http.get(path: "/sources")
+    fn sources() -> str
+}
+
+pub layer VerificationsLive: Verifications needs { sql.Db, Caller, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    // No WHERE: row level security is what keeps the accounts apart.
+    fn list() -> Vec<Verification> fails { Refused } {
+        db(try sql"SELECT id, subject FROM verifications ORDER BY id".query_as<Verification>())?
+    }
+
+    // The settings last for the transaction, whatever it does in between.
+    fn create(input: NewVerification) -> Verification fails { Refused } {
+        let tx = db(try sql.Db.begin(.Immediate))?
+        errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+        let row = provide { sql.InTx(tx) } {
+            let made = db(try sql"INSERT INTO verifications(subject) VALUES(${input.subject}) RETURNING id, subject".returning_one<Verification>())?
+            let mine = db(try sql"SELECT count(*) FROM verifications WHERE account_id <> ${Caller.id()}".scalar<i64>())?
+            if mine != 0 { fail Refused.Forbidden }
+            made
+        }
+        db(try sql.Db.commit(tx))?
+        row
+    }
+
+    fn sources() -> str {
+        let url = std.sys.Env.var("SOURCE_URL") ?? "http://127.0.0.1:1/"
+        let started = std.sys.Clock.now()
+        let reached = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { (try http.Client.get(url)).is_ok() }
+        "scopes=${Caller.principal().scopes} reached=$reached later=${std.sys.Clock.now() >= started}"
+    }
+}
+
+/// For whoever has the link: no authentication, so the route itself picks the account whose rows it may read.
+@derive(http.Api)
+@http.api(prefix: "/v1/verifications/shared")
+pub service SharedLinks {
+    @http.get(path: "/{account}")
+    fn list(account: i64) -> Vec<Verification> fails { Refused }
+}
+
+pub layer SharedLinksPublic: SharedLinks needs { sql.Db } {
+    fn list(account: i64) -> Vec<Verification> fails { Refused } {
+        provide { DbAs(tenant(account)) } { db(try sql"SELECT id, subject FROM verifications ORDER BY id".query_as<Verification>())? }
+    }
+}

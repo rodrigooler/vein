@@ -1,0 +1,17 @@
+// Tables under a path of their own, next to the routes and the SQL that the app wrote by hand.
+namespace app.model
+
+@derive(Table) @Table(path: "/v1/watch-lists", owner: true)
+pub struct WatchList {
+    @Table(unique: true) name: str,
+}
+
+@derive(Table) @Table(path: "/v1/watch-lists/terms", owner: true, key: true)
+pub struct WatchTerm {
+    watch_list: WatchList,
+    term: str,
+    uses: i64 = 0,
+}
+
+@derive(Action)
+pub struct UseWatchTerm {}

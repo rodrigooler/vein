@@ -21,6 +21,49 @@ Automatic and append-only. Allowed on an existing table: a new optional field or
 Two branches changed the model: keep both sides in `model.blood`, leave `vein.lock` as git left it (`git checkout --theirs vein.lock` if the other branch is the deployed one), run `vein check`, commit.
 Start over, only if the app never ran outside `vein check` and `vein dev`: `rm -rf gen vein.lock`, delete the rules and scenarios of each removed or renamed table, run `vein check`.
 
+## By hand
+
+For what tables and rules cannot say. All of it is optional, and so is `model.blood` once there are routes or SQL of your own.
+
+**Routes**: an `http.Api` service in any file, with one layer. `XLive` answers only an authenticated caller (`UserRole` or `authenticate`), `XPublic` answers anyone. A layer may need `sql.Db`, `Caller` (not in `Public`) and `std.sys.` `Clock Dns Env Fs Net Poll Process Random Stdio TlsRoots`; provide anything else inside the function.
+
+```blood
+@derive(http.Api) @http.api(prefix: "/v1/api-keys")
+pub service ApiKeys {
+    @http.get(path: "/{id}")
+    fn owner_of(id: i64) -> str fails { std.NotFound, Refused }
+}
+
+pub layer ApiKeysLive: ApiKeys needs { sql.Db, Caller } {
+    fn owner_of(id: i64) -> str fails { std.NotFound, Refused } {
+        db(try sql"SELECT name FROM api_keys WHERE id = $id".scalar_opt<str>())? ?? fail std.NotFound {}
+    }
+}
+```
+
+A HTTP call: need `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`, then `provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { (try http.Client.get(url)).ok() }`. Never inside a transaction: it would hold a connection.
+In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-api-key", "k")] }.answer()`.
+
+**SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of `model.blood`. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `Fresh` empties only the tables of `model.blood`: a scenario empties yours with its own `TRUNCATE`.
+
+**Who calls**: write `authenticate` and it guards every generated table and every `Live` layer, instead of `UserRole`, `/users` and `API_KEY`.
+
+```blood
+pub struct Principal { id: i64, db: Vec<(str, str)>, scopes: str }   // id and db are required, the rest is yours
+
+pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {
+    let hash = std.enc.hex_32(std.crypto.sha256(req.bearer() ?? ""))
+    let found = (try sql"SELECT account_id FROM api_keys WHERE key_hash = $hash".scalar_opt<i64>()).ok() ?? return .Err(http.Response.status(503))
+    let id = found ?? return .Err(http.Response.error_json(401, "unauthorized", "unknown key"))
+    .Ok(Principal { id, db: [("role", "app_user"), ("app.tenant_id", "$id")], scopes: "read" })
+}
+```
+
+- The `Err` is the answer: 401, 403 for a missing scope (`req.method()`, `req.path()`) or CSRF header, 503. A cookie: `http.Cookie.get(req.header("cookie") ?? "", "session")`.
+- `db` holds PostgreSQL settings, applied with `set_config(name, value, true)` in every statement and transaction of the request and gone after it: `role` and what your row level security policies read. `[]` for none. A single statement then costs a transaction. `authenticate` itself and `Public` layers use the plain connection; a `Public` one scopes itself with `provide { DbAs([("role", "app_user")]) } { ... }`.
+- `Caller.id()` and `Caller.principal()` in rules and routes. `owner: true` compares `owner_id` with `Principal.id`. The database role needs rights on the generated tables: `ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;` in your first file.
+- vein has no credentials here, so it generates no API test: write the 401, the 403 and the other account in scenarios. `TestOrder { by: headers.clone() }.made()`, `o.http_get().by(headers)` with `headers: Vec<(str, str)>`.
+
 ## Run
 
 `vein dev` serves on a free port with a throwaway database and prints the address; with `auth` or roles also the path of a file with a new `API_KEY` (sent as `Authorization: Bearer <key>`). Stop with Ctrl-C, or in the background `vein dev stop` (also after `kill -9`).

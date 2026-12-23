@@ -10,6 +10,7 @@ cleanup() {
     ( cd "$tmp/app" && "$vein" dev stop ) >/dev/null 2>&1
     [ -n "$holder" ] && kill "$holder" 2>/dev/null && wait "$holder" 2>/dev/null
     pgboxdb drop "$db" >/dev/null 2>&1
+    pgboxdb drop "${db}_sql" >/dev/null 2>&1
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -119,13 +120,69 @@ refused() { ( export DATABASE_URL=postgres://nobody@127.0.0.1:1/vein_nowhere; se
 want 1 "cannot reach the database" refused
 one_line "database down"
 echo "$out" | grep -qF "127.0.0.1:1" && bad "database down: printed the URL"
-python3 -c 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); print(s.getsockname()[1],flush=True); time.sleep(120)' >port &
+python3 -c 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); print(s.getsockname()[1],flush=True); time.sleep(600)' >port &
 holder=$!
 while [ ! -s port ]; do sleep 0.1; done
 pgboxdb create "$db" --ttl 15m >/dev/null
 taken() { ( DATABASE_URL="$(pgboxdb url "$db")"; export DATABASE_URL; serve "$(cat port)" ); }
 want 1 "cannot listen on port $(cat port)" taken
 echo "$out" | grep -q "blood failure: { kind" && bad "port in use: raw failure"
+
+# migrations/*.sql: "cannot listen" means that the server got past them.
+port="$PWD/port"
+cp -R "$root/tests/tenants" "$tmp/tenants" && cd "$tmp/tenants" && rm -rf gen .blood && cp "$root/template/package.blood" "$root/template/package.lock" .
+pgboxdb create "${db}_sql" --ttl 1h >/dev/null
+start() { "$vein" >/dev/null && ( DATABASE_URL="$(pgboxdb url "${db}_sql")"; export DATABASE_URL; serve "$(cat "$port")" ); }
+want 1 "cannot listen on port" start
+want 1 "cannot listen on port" start
+printf 'CREATE TABLE half (id BIGINT);\nSELECT nope;\n' >migrations/004_half.sql
+want 1 'migrations/004_half.sql failed: column "nope" does not exist' start
+printf 'CREATE TABLE half (id BIGINT);\n' >migrations/004_half.sql
+want 1 "cannot listen on port" start
+echo "-- a word" >>migrations/002_verifications.sql
+want 1 "migrations/002_verifications.sql changed after it was applied" start
+cp "$root/tests/tenants/migrations/002_verifications.sql" migrations/
+
+# The scenarios of tests/tenants see a tenant that reads the rows of another, and a door left open.
+breaks() {
+    sed "$2" "$1" >"$tmp/broken" && ! cmp -s "$1" "$tmp/broken" || bad "nothing to break: $2"
+    cp "$1" "$tmp/whole" && cp "$tmp/broken" "$1"
+    want 1 "$3" "$vein" check
+    cp "$tmp/whole" "$1"
+}
+breaks migrations/002_verifications.sql 's/USING (account_id = app_tenant())/USING (true)/' "row level security keeps the rows"
+breaks rules/auth.blood 's/("role", "pg_monitor"), //' "row level security keeps the rows"
+breaks rules/auth.blood 's/"csrf_failed"/"other"/' "session without its csrf token"
+breaks rules/verifications.blood 's/VerificationsLive/VerificationsPublic/' "VerificationsPublic answers anyone, so it has no Caller"
+breaks rules/verifications.blood 's/SharedLinksPublic/SharedLinksOpen/' "write one layer for SharedLinks: SharedLinksLive asks who the caller is, SharedLinksPublic answers anyone"
+breaks model.blood 's/key: true/auth: true/' "authenticate already guards every table: drop auth"
+
+# Routes and SQL of the app's own, and no model.blood.
+"$vein" new "$tmp/bare" >/dev/null && cd "$tmp/bare" && rm model.blood && mkdir migrations
+echo "CREATE TABLE idempotency_keys (id BIGINT); INSERT INTO idempotency_keys VALUES (7);" >migrations/1.sql
+cat >hello.blood <<'EOF'
+namespace app
+
+@derive(http.Api)
+@http.api(prefix: "/v1/hello-world")
+pub service Hello {
+    @http.patch(path: "/{name}")
+    fn greet(name: str) -> str fails { Refused }
+}
+
+pub layer HelloLive: Hello needs { sql.Db } {
+    fn greet(name: str) -> str fails { Refused } {
+        "$name ${db(try sql"SELECT id FROM idempotency_keys".scalar<i64>())?}"
+    }
+}
+EOF
+printf 'namespace app\n\ntest "hello" {\n    provide { Fresh } { assert TestCall { method: "PATCH", path: "/v1/hello-world/ana" }.answer().body == "ana 7" }\n}\n' >scenarios_tests.blood
+want 1 "HelloLive needs a caller, and nothing says who that is" "$vein" check
+one_line "no authenticate"
+sed 's/HelloLive/HelloPublic/' hello.blood >hello.tmp && mv hello.tmp hello.blood
+want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+cd "$tmp/app"
 
 # kill -9 cannot be trapped: the next "dev stop" or "dev" removes what stayed.
 start_dev() {

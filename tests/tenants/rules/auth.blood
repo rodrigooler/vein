@@ -1,0 +1,43 @@
+namespace app
+
+pub struct Principal {
+    id: i64,
+    db: Vec<(str, str)>,
+    scopes: str,
+}
+
+pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {
+    if req.header("x-api-key") is .Some(key) { return by_key(req, key) }
+    if req.bearer() is .Some(key) { return by_key(req, key) }
+    by_session(req)
+}
+
+fn by_key(req: http.Request, key: str) -> Result<Principal, http.Response> needs { sql.Db } {
+    let found = try sql"SELECT account_id AS id, scopes AS detail FROM api_keys WHERE key_hash = ${digest(key)}".query_opt<Credential>()
+    let row = found.ok() ?? return .Err(http.Response.error_json(503, "auth_unavailable", "try again"))
+    let known = row ?? return .Err(http.Response.error_json(401, "unauthorized", "unknown key"))
+    if !is_read(req) && !known.detail.contains("write") { return .Err(http.Response.error_json(403, "forbidden", "the key only reads")) }
+    .Ok(account(known.id, known.detail))
+}
+
+fn by_session(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {
+    let token = http.Cookie.get(req.header("cookie") ?? "", "session") ?? ""
+    let found = try sql"SELECT account_id AS id, csrf AS detail FROM sessions WHERE token_hash = ${digest(token)}".query_opt<Credential>()
+    let row = found.ok() ?? return .Err(http.Response.error_json(503, "auth_unavailable", "try again"))
+    let known = row ?? return .Err(http.Response.error_json(401, "unauthorized", "sign in"))
+    if !is_read(req) && !std.crypto.ct_eq(digest(req.header("x-csrf") ?? ""), digest(known.detail)) { return .Err(http.Response.error_json(403, "csrf_failed", "send x-csrf")) }
+    .Ok(account(known.id, "read write"))
+}
+
+@derive(sql.Row)
+struct Credential { id: i64, detail: str }
+
+fn account(id: i64, scopes: str) -> Principal {
+    Principal { id, db: tenant(id), scopes: scopes.clone() }
+}
+
+fn tenant(id: i64) -> Vec<(str, str)> { [("role", "pg_monitor"), ("app.tenant_id", "$id")] }
+
+fn is_read(req: http.Request) -> bool { req.method() == http.Method.Get }
+
+fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }

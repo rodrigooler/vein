@@ -1,0 +1,5 @@
+namespace app
+
+pub fn WatchTerm.before_use(old: WatchTerm) needs { sql.Db, Caller } fails { Refused } {
+    let _ = WatchTerm.add_uses(old.id, 1)?
+}
