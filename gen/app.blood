@@ -32,6 +32,15 @@ pub struct Page<T> {
     next: Option<i64>,
 }
 
+/// A misspelled filter must not answer with every row.
+pub fn known_params(req: http.Request, names: Vec<str>) fails { Refused } {
+    let query = (try std.bytes.to_str(req.query())).ok() ?? fail Refused.Invalid
+    let pairs = (try http.parse_query_pairs(query)).ok() ?? fail Refused.Invalid
+    for (name, _) in pairs {
+        if !names.contains(name) { fail Refused.Invalid }
+    }
+}
+
 @derive(http.Api)
 pub service Api {
     @http.mount(path: "/products")

@@ -35,7 +35,8 @@ pub struct ProductsQuery {
 pub service Products {
     @http.get(path: "/")
     @http.query_struct(q)
-    fn list(q: ProductsQuery) -> Page<Product> fails { Refused }
+    @http.request(req)
+    fn list(q: ProductsQuery, req: http.Request) -> Page<Product> fails { Refused }
 
     @http.get(path: "/{id}")
     fn get(id: i64) -> Product fails { std.NotFound, Refused }
@@ -53,7 +54,8 @@ pub service Products {
 }
 
 pub layer ProductsSql: Products needs { sql.Db } {
-    fn list(q: ProductsQuery) -> Page<Product> fails { Refused } {
+    fn list(q: ProductsQuery, req: http.Request) -> Page<Product> fails { Refused } {
+        known_params(req, ["after", "limit"])?
         if q.limit < 1 || q.limit > 100 { fail Refused.Invalid }
         let matches = sql.and_all([
             sql"id > ${q.after}",

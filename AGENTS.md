@@ -40,8 +40,8 @@ Every type takes `required`, `unique` and `filter`. Without `required` the field
 
 Each resource answers `GET` and `POST /orders`, `GET`, `PUT` and `DELETE /orders/{id}`. `PUT` replaces the whole row.
 A list answers `{"items": [...], "next": 123}` in id order: `?limit=` is 1 to 100 (default 50). Pass `next` as `?after=` for the next page; `next` is null on the last one.
-`filter` adds `?status=open`; on a `date` or `timestamp` it adds `?due_on_from=` (inclusive) and `?due_on_before=` (exclusive). Filters combine with AND; an unknown parameter is ignored.
-Status codes: 400 malformed query, 401 bad or missing key or token, 403 role not allowed, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body.
+`filter` adds `?status=open`; on a `date` or `timestamp` it adds `?due_on_from=` (inclusive) and `?due_on_before=` (exclusive). Filters combine with AND.
+Status codes: 400 malformed JSON or a query value of the wrong type (`?limit=x`), 401 bad or missing key or token, 403 role not allowed, 404 unknown id, 409 duplicate, missing reference or row still referenced, 422 invalid body, `limit` out of range, invalid date, or unknown list parameter.
 
 ## Users and roles
 

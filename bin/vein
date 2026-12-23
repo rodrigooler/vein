@@ -260,6 +260,15 @@ pub struct Page<T> {
     next: Option<i64>,
 }
 
+/// A misspelled filter must not answer with every row.
+pub fn known_params(req: http.Request, names: Vec<str>) fails { Refused } {
+    let query = (try std.bytes.to_str(req.query())).ok() ?? fail Refused.Invalid
+    let pairs = (try http.parse_query_pairs(query)).ok() ?? fail Refused.Invalid
+    for (name, _) in pairs {
+        if !names.contains(name) { fail Refused.Invalid }
+    }
+}
+
 @derive(http.Api)
 pub service Api {
 %mounts%}
@@ -312,8 +321,9 @@ impl sql.FromVal for %E% {
 }
 '''
 
-LIST = '''    fn list(q: %S%Query) -> Page<%P%> fails { Refused } {
-%may_read%        if q.limit < 1 || q.limit > 100 { fail Refused.Invalid }
+LIST = '''    fn list(q: %S%Query, req: http.Request) -> Page<%P%> fails { Refused } {
+%may_read%        known_params(req, [%known%])?
+        if q.limit < 1 || q.limit > 100 { fail Refused.Invalid }
 %param_checks%        let matches = sql.and_all([
             sql"id > ${q.after}",
 %predicates%        ])
@@ -357,7 +367,8 @@ pub struct %S%Query {
 pub service %S% {
     @http.get(path: "/")
     @http.query_struct(q)
-    fn list(q: %S%Query) -> Page<%P%> fails { Refused }
+    @http.request(req)
+    fn list(q: %S%Query, req: http.Request) -> Page<%P%> fails { Refused }
 
     @http.get(path: "/{id}")
     fn get(id: i64) -> %P% fails { std.NotFound, Refused }
@@ -485,7 +496,8 @@ pub struct UsersQuery {
 pub service Users {
     @http.get(path: "/")
     @http.query_struct(q)
-    fn list(q: UsersQuery) -> Page<User> fails { Refused }
+    @http.request(req)
+    fn list(q: UsersQuery, req: http.Request) -> Page<User> fails { Refused }
 
     @http.post(path: "/", status: 201)
     @http.body(input)
@@ -654,7 +666,7 @@ def users_file(users):
     cols = ["id", "name", "role", "token_hash IS NOT NULL AS active"] + [select(f) for f in TIMES]
     return HEAD + enum_file(users, role) + fill(
         USERS, cols=", ".join(cols), checks=check(name),
-        list=fill(LIST, P="User", S="Users", name="user", table="users", may_read="", param_checks="", predicates=""))
+        list=fill(LIST, P="User", S="Users", name="user", table="users", known='"after", "limit"', may_read="", param_checks="", predicates=""))
 
 
 def may(r, op):
@@ -690,7 +702,8 @@ def resource_file(r, needs):
         fields="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in fields),
         params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params),
         # shortcut: only ref and unique columns have an index, add one to a filter that gets slow on a big table.
-        list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], predicates=predicates, may_read=allowed["may_read"],
+        list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], predicates=predicates,
+                  known=", ".join(f'"{p}"' for p in ["after", "limit"] + [p for _, p, _ in params]), may_read=allowed["may_read"],
                   param_checks="".join(param_check(f, p) for f, p, _ in params)),
         owner_field="    owner_id: i64,\n" * r["owner"], scope=" AND owner_id = ${Caller.id()}" * r["owner"],
         needs=needs, own_refs="".join(map(own_ref, fields)),
@@ -819,7 +832,8 @@ def users_section(r, roles, layers):
     page = admin("get", "/users?limit=1&after=${me.id - 1}") + ".json<Page<User>>()?.items[0]"
     lines += [f"assert {admin('post', '/users', body)}.status == 422" for body in (
         f'.json(NewUser {{ name: " ", role: UserRole.{pascal(reader)} }})', """.body_json("{\\"name\\":\\"x\\",\\"role\\":\\"nobody\\"}")""")]
-    lines += [f"assert {admin('post', '/users', f'.json(NewUser {{ name: {q}x{q}, role: UserRole.{pascal(reader)} }})')}{no_store}",
+    lines += [f"assert {admin('get', '/users?nope=1')}.status == 422",
+              f"assert {admin('post', '/users', f'.json(NewUser {{ name: {q}x{q}, role: UserRole.{pascal(reader)} }})')}{no_store}",
               f"assert {page}.active", f"let renewal = {admin('post', '/users/${me.id}/token')}",
               f"assert renewal{no_store}", "let renewed = renewal.json<UserToken>()?",
               f"assert {door('me.token')} == 401 && {door('renewed.token')} == 200",
@@ -862,7 +876,7 @@ def test_section(r, roles, layers, strict):
               f"let page = {call('get', path + '?limit=1&after=${row.id - 1}')}.json<Page<{r['P']}>>()?",
               "assert page.items.len() == 1 && page.items[0] == row && page.next == .None",
               f"assert {call('get', path + '?after=${row.id}')}.json<Page<{r['P']}>>()?.items.is_empty()"]
-    for limit, code in ((0, 422), (1, 200), (100, 200), (101, 422), ("x", 400)):
+    for limit, code in ((0, 422), (1, 200), (100, 200), (101, 422), ("x", 400), ("1&nope=1", 422)):
         expect(call("get", f"{path}?limit={limit}"), code)
     for f in r["fields"]:
         if f["filter"]:

@@ -31,6 +31,7 @@ test "generated API" {
                     assert http.call_req(http.TestReq.get("/products?limit=100")).status == 200
                     assert http.call_req(http.TestReq.get("/products?limit=101")).status == 422
                     assert http.call_req(http.TestReq.get("/products?limit=x")).status == 400
+                    assert http.call_req(http.TestReq.get("/products?limit=1&nope=1")).status == 422
                     let second = http.call_req(http.TestReq.post("/products").json(input)).json<Product>()?
                     let first_page = http.call_req(http.TestReq.get("/products?limit=1&after=${row.id - 1}")).json<Page<Product>>()?
                     assert first_page.items.len() == 1 && first_page.items[0] == row && first_page.next == .Some(row.id)
