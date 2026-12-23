@@ -1339,7 +1339,7 @@ def limit_tests(r, roles, call):
         lines += ["{"] + ([put_state(r, f, sql_value(f, values[0]))] if f else [])
         lines += [f'let _ = sql"INSERT INTO {r["table"]}({names}) SELECT {names} FROM {r["table"]}, generate_series(1, {limit["max"]}) AS filler WHERE id = ${{row.id}}".exec()?']
         sent = f in from_client(r)
-        if not f or sent or f["start"] in values:
+        if not f or sent or f.get("start") in values:
             lines += [f"let more = {sample_call(r)}"] + ([f"more.{f['name']} = {literal(r, f, values[0]) if f['required'] else f'.Some({literal(r, f, values[0])})'}"] if sent else [])
             lines += [f"assert {call('post', '/' + r['table'], '.json(more)')}.status == 409"]
             out = next((v for v in (f["args"] or ["true", "false"]) if v not in values), None) if sent else None
