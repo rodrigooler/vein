@@ -58,7 +58,8 @@ test "generated API" {
                     assert http.call_req(http.TestReq.put("/products/${row.id}").json(input)).status == 200
                     let changed = http.call_req(http.TestReq.get("/products/${row.id}")).json<Product>()?
                     assert changed.created_at == row.created_at && changed.updated_at > row.updated_at
-                    assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "same-key").json(input)).json<Product>()? == row
+                    let replayed = http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "same-key").json(input))
+                    assert replayed.status == 201 && replayed.json<Product>()? == row
                     assert http.call_req(http.TestReq.put("/products/9223372036854775807").json(input)).status == 404
                     assert http.call_req(http.TestReq.get("/products/abc")).status == 404
                     assert http.call_req(http.TestReq.post("/products").header("Idempotency-Key", "key-2").body_json("{}")).status == 422

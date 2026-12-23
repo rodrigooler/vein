@@ -150,9 +150,10 @@ pub fn Product.find(id: i64) -> Product needs { sql.Db } fails { Refused } {
     found ?? fail Refused.Conflict
 }
 
-/// Like find, and nobody else can change the row until this request ends.
+/// Like find, and nobody else can change or delete the row until this request ends.
+/// NO KEY: a foreign key's lock on the row does not conflict, so two requests that insert a child and then lock the parent do not deadlock.
 pub fn Product.lock(id: i64) -> Product needs { sql.Db } fails { Refused } {
-    let found = db(try sql"SELECT ${cols_product()} FROM products WHERE id = $id FOR UPDATE".query_opt<Product>())?
+    let found = db(try sql"SELECT ${cols_product()} FROM products WHERE id = $id FOR NO KEY UPDATE".query_opt<Product>())?
     found ?? fail Refused.Conflict
 }
 
