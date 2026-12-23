@@ -3,6 +3,7 @@
 import collections
 import contextlib
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -544,6 +545,26 @@ def column(r, f, add=""):
 
 def columns(r):
     return [OWNER] * r["owner"] + r["fields"] + TIMES
+
+
+NO_LOCK = {"tables": {}, "migrations": []}
+
+
+def seal(lock):
+    """The sum refuses an edited lock, and makes git see a conflict when two branches changed it."""
+    body = {k: lock.get(k) for k in NO_LOCK}
+    return {"sum": hashlib.sha256(json.dumps(body).encode()).hexdigest(), **body}
+
+
+def read_lock(text):
+    need("\n<<<<<<< " not in "\n" + text, "vein.lock has a merge conflict: keep both sides in model.blood, run 'git checkout --ours vein.lock' "
+         "(--theirs if the other branch is the deployed one), then run vein check, which adds what is missing")
+    try:
+        lock = json.loads(text)
+    except ValueError:
+        lock = None
+    need(isinstance(lock, dict), "vein.lock is not valid JSON: restore it from git")
+    return lock
 
 
 def migrate(resources, lock):
@@ -1148,9 +1169,10 @@ fn call_bad_key(req: http.TestReq) -> http.TestRes needs { http.App } fails { ht
 }
 
 /// The section is one transaction, which a refused statement would end: undo only the refused request.
-fn send(req: http.TestReq) -> http.TestRes needs { http.App, sql.Db } {
+fn send(req: http.TestReq) -> http.TestRes needs { http.App, sql.Db, sql.pg.Pg, std.sys.Stdio } {
     let step = (try sql.Db.begin(.Immediate)).ok()
     let res = http.call_req(req)
+    if res.status == 500 && sql.pg.Pg.last_server_error() is .Some(e) { std.sys.Stdio.eprintln("500 because of SQL: ${e.message}") }
     if step is .Some(tx) {
         let _ = if res.status < 400 { (try sql.Db.commit(tx)).is_ok() } else { (try sql.Db.rollback(tx)).is_ok() }
     }
@@ -1889,12 +1911,10 @@ def plan(spec, lock, files):
         spec = "\n".join(lines)
     resources, roles = parse(spec, where)
     users = [users_table(roles)] if roles else []
-    # vein.lock is in git and gen/ is not: another branch may bring other migrations, but one that ran here must stay as it was.
-    generated = {m[1]: m[2] for m in re.finditer(r'name: "(.*)",\n\s*up: "(.*)",', files.get("gen/migrations.blood", ""))}
-    need(lock["migrations"] or not generated, "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
-    for m in lock["migrations"]:
-        need(generated.get(m["name"], m["up"]) == m["up"], f"vein.lock changed {m['name']}, which already ran here: restore it from git. If another branch brought it, rm -rf gen")
-    new = migrate(users + resources, lock)
+    # vein.lock is in git and gen/ is not: gen/ may come from another branch, so only the lock says whether it was edited.
+    need(lock.get("tables") or "gen/migrations.blood" not in files, "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
+    need(lock == NO_LOCK or lock == seal(lock), "vein.lock was edited by hand: restore it from git, then change model.blood instead")
+    new = seal(migrate(users + resources, lock))
     attach_rules(resources, {path: text for path, text in sorted(files.items()) if path.endswith(".blood") and not path.startswith("gen/")})
     auth = any(r["auth"] for r in users + resources)
     # With roles, each request provides its own Caller and resource layer.
@@ -2173,7 +2193,7 @@ def world_file(resources, roles, layers):
 # ---- self-check ----
 
 def selftest():
-    empty = {"tables": {}, "migrations": []}
+    empty = NO_LOCK
     base = "resource product products\n  name str required max=200\n  price_cents money required\n"
 
     def run(spec, files=None):
@@ -2193,7 +2213,7 @@ def selftest():
     field = {"required": True, "unique": False, "args": []}
     first_release = {"tables": {"products": {"name": {"type": "str", **field}, "price_cents": {"type": "money", **field}}},
                      "migrations": [{"name": "create_products", "up": create}]}
-    one = run(base, {"vein.lock": json.dumps(first_release)})
+    one = run(base, {"vein.lock": json.dumps(seal(first_release))})
     assert json.loads(one["vein.lock"])["migrations"][:-1] == first_release["migrations"] + [
         {"name": f"add_products_{c}", "up": f"ALTER TABLE products ADD COLUMN {c} TIMESTAMPTZ NOT NULL DEFAULT now()"}
         for c in ("created_at", "updated_at")], "applied migration changed or old rows not covered"
@@ -2228,7 +2248,9 @@ def selftest():
                  more.replace("max=200", "max=200 unique"), more.replace("sku str unique", "sku str unique\n  extra int required")):
         assert refused(spec, two), f"unsafe change accepted: {spec}"
     assert refused(more, {**two, "vein.lock": two["vein.lock"].replace("COLUMN sku", "COLUMN skv")}), "edited migration accepted"
-    assert refused(more, {**two, "vein.lock": json.dumps(empty)}), "lost vein.lock accepted"
+    last = json.loads(two["vein.lock"])
+    for wrong in (empty, first_release, {**last, "migrations": last["migrations"][:-1]}, {**last, "migrations": []}, {**last, "migrations": last["migrations"][:-1] + [{"name": "create_salez", "up": "x"}]}):
+        assert refused(more, {**two, "vein.lock": json.dumps(wrong)}), "edited or lost vein.lock accepted"
     assert run(base, {**two, "vein.lock": one["vein.lock"]})["gen/migrations.blood"] == one["gen/migrations.blood"], "stuck after going back to an older branch"
     assert refused(more, {k: v for k, v in two.items() if k != "vein.lock"}), "lost lock accepted"
 
@@ -2358,7 +2380,7 @@ def generate():
     lock = ROOT / "vein.lock"
     names = ["gen/migrations.blood"] + app_sources()
     files = {n: (ROOT / n).read_text("utf-8-sig") for n in names if (ROOT / n).exists()}
-    old = json.loads(lock.read_text()) if lock.exists() else {"tables": {}, "migrations": []}
+    old = read_lock(lock.read_text()) if lock.exists() else NO_LOCK
     written = []
     # vein.lock comes first in the plan, so an interrupted run is finished by the next one.
     for name, text in plan(None, old, files).items():
