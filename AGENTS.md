@@ -61,7 +61,7 @@ resource order orders
   total_cents  money          required computed    # your compute_total_cents_order, on every POST and PUT
   status       enum(open,paid,cancelled)  start=open filter
   action pay status from=open to=paid
-  action cancel status from=open,paid to=cancelled
+  action cancel status from=open to=cancelled      # not from=paid: that needs a refund
     reason     str            required max=200
   freeze status=paid,cancelled
   limit 10 per customer_id where status=open
@@ -73,7 +73,7 @@ resource event events
 
 - A field that an action changes needs `start=`: a new row gets that value, `PUT` keeps the stored one. Clients that send a `start=` or `computed` field are ignored, not refused.
 - Every action requires `Idempotency-Key` (400 without it). Same key: the first answer again, and the hook does not run twice. 200 with the row; 409 when the state is not in `from`.
-- With a `roles` line each action says who: `action pay status from=open to=paid roles=clerk,manager` (or `roles=any`). On an `owner` resource other users get 404.
+- With a `roles` line each action says who: `action pay status from=open to=paid roles=clerk,manager` (or `roles=any`). On an `owner` resource `roles=` only narrows what users may do to their own rows: others get 404, so a manager cannot approve a clerk's order there. For that, leave `owner` off.
 - `bin/vein` adds the missing functions to `rules/order.blood`: `before_pay_order(old)`, `before_cancel_order(old, input)` with `sample_cancel_order`, and `compute_total_cents_order(input)`, which answers 500 until you write it.
 - Input takes any type, with `required`, `min` and `max`.
 
@@ -103,8 +103,11 @@ roles clerk manager                        # above every resource
 resource product products read=any write=manager
   name         str  required
 
-resource order orders owner read=any write=clerk,manager delete=manager
+resource order orders read=any write=clerk,manager delete=manager   # shared: a manager may act on a clerk's order
   product_id   ref(product)  required
+
+resource draft drafts owner read=any write=any                      # private to the user who created it
+  text         str  required
 ```
 
 - `read=`, `create=`, `update=`, `delete=` take roles, or `any` for every signed-in user. `write=` covers the last three. All four must be covered.
@@ -117,6 +120,7 @@ resource order orders owner read=any write=clerk,manager delete=manager
 
 Automatic and append-only. Allowed on an existing table: new optional fields, new `start=` fields (old rows get the value), new enum values, other `min` or `max`, new actions and rules.
 Refused, with a message: removing or renaming, changing type, `required`, `unique`, `owner` or a ref target, removing a role, and a new `required` field. Tables from before `created_at` and `updated_at` existed get both, filled with the time of the migration. Do what the message says; never edit `vein.lock` or `gen/migrations.blood` to get around it.
+Making an existing field `computed` or `start=` takes it out of `NewOrder`: remove it by hand from `sample_order` and your rules in `rules/order.blood`. A retry of a create from before the change then answers 409, and creates no second row.
 
 ## Business rules
 
@@ -149,14 +153,14 @@ Every resource has these. They run in the request's transaction and fail with `R
 | Helper | |
 |---|---|
 | `Order.find(id)?` | the row, 409 when missing |
-| `Order.lock(id)?` | same, and nobody else changes it until the request ends: use it before you decide on a value |
-| `Order.save(Order { note: .Some("x"), ..row })?` | writes every field, returns the new row; 409 when `row` is stale. From `old`: `..old.clone()` |
+| `Order.lock(id)?` | same, and nobody else changes it until the request ends: use it before you decide on a value. New rows may still point to it |
+| `Order.save(Order { note: .Some("x"), ..row })?` | writes every field, returns the new row; 409 when `row` is stale or newly points to another user's row. From `old`: `..old.clone()` |
 | `Order.create(NewOrder { ... })?` | like `POST`, rules included |
 | `Product.add_stock(id, -2)?` | for each number with `start=`: locked, 409 outside `min` and `max` |
 | `Order.count(OrderFilter { customer_id: .Some(id), status: .Some(OrderStatus.Open) })?` | with the `filter` fields |
 | `Order.list(OrderFilter { ... })?` | every match, no page limit |
 
-On an `owner` resource they see only the caller's rows and need `Caller`, and so does every `create` in an app with `roles`: `needs { sql.Db, Caller }`.
+On an `owner` resource they see only the caller's rows and need `Caller`. So do every `create` in an app with `roles`, and `save` and `add_` on a resource with a `ref` to an `owner` one: `needs { sql.Db, Caller }`.
 
 - Enum values are PascalCase in Blood: `in_transit` is `OrderStatus.InTransit`.
 - An optional field is an `Option`: `if input.note is .Some(note) { ... }`.
