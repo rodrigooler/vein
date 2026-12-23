@@ -32,7 +32,7 @@ resource order orders auth
 | `money` | integer cents, never negative, name ends in `_cents` | `min` `max` |
 | `bool` | `true` or `false` | |
 | `date` | `"2026-01-31"` | |
-| `timestamp` | UTC instant, `"2026-01-31T12:00:00Z"`, years 1678 to 2261 | |
+| `timestamp` | UTC instant, `"2026-01-31T12:00:00Z"`, up to 6 decimals, years 1678 to 2261 | |
 | `enum(a,b)` | one of the values | |
 | `ref(x)` | id of another resource, name ends in `_id` | |
 

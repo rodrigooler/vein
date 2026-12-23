@@ -314,9 +314,9 @@ pub fn valid_date(s: str) -> bool {
     (try std.time.parse_date(s)).is_ok() && !s.starts_with("0000")
 }
 
-/// "2026-01-31T12:00:00Z": always UTC, at most nanoseconds, years 1678 to 2261.
+/// "2026-01-31T12:00:00Z": always UTC, at most microseconds (Postgres rounds the rest), years 1678 to 2261.
 pub fn valid_timestamp(s: str) -> bool {
-    s.len() <= 30 && s.ends_with("Z") && s >= "1678" && s < "2262" && (try std.time.parse_rfc3339(s)).is_ok()
+    s.len() <= 27 && s.ends_with("Z") && s >= "1678" && s < "2262" && (try std.time.parse_rfc3339(s)).is_ok()
 }
 '''
 
@@ -987,7 +987,7 @@ def test_section(r, roles, layers, strict):
         elif f["type"] == "date":
             bad = ['"2026-02-30"', '"2026-1-31"', '"0000-01-31"', '"2026-01-31T12:00:00Z"', '""']
         elif f["type"] == "timestamp":
-            bad = ['"2026-02-30T12:00:00Z"', '"2026-01-31T12:00:00"', '"2026-01-31T12:00:00+20:00"', '"2026-01-31"', '"2026-01-31T12:00:00.0000000000Z"', '"1677-12-31T23:59:59Z"', '"2262-01-01T00:00:00Z"', '""']
+            bad = ['"2026-02-30T12:00:00Z"', '"2026-01-31T12:00:00"', '"2026-01-31T12:00:00+20:00"', '"2026-01-31"', '"2026-01-31T12:00:00.0000000Z"', '"2261-12-31T23:59:59.9999999Z"', '"1677-12-31T23:59:59Z"', '"2262-01-01T00:00:00Z"', '""']
         elif f["type"] == "ref":
             bad = ["9223372036854775807"]
         for value in bad:
@@ -995,7 +995,7 @@ def test_section(r, roles, layers, strict):
             expect(call("post", path, ".json(bad)"), *(refused if f["type"] == "ref" else [422]))
             lines[-1] = "    " + lines[-1].replace("\n", "\n    ")
             lines.append("}")
-        for value in ('"1678-01-01T00:00:00Z"', '"2261-12-31T23:59:59Z"') if f["type"] == "timestamp" and strict and not f["unique"] else ():
+        for value in ('"1678-01-01T00:00:00Z"', '"2261-12-31T23:59:59.999999Z"') if f["type"] == "timestamp" and strict and not f["unique"] else ():
             lines += ["{", f"    let edge = {sample_call(r)}", f"    edge.{f['name']} = {value if f['required'] else f'.Some({value})'}"]
             lines += [f"    assert {call('post', path, '.json(edge)')}.status == 201", "}"]
     for p in {f["target"]["name"]: f["target"] for f in r["fields"] if f["type"] == "ref" and f["required"]}.values():
