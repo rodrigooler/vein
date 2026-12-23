@@ -1,37 +1,37 @@
 namespace vein
 
 // The generated tests order from a new product, which has no stock yet.
-pub fn sample_order(customer_id: i64, product_id: i64) -> NewOrder needs { sql.Db } {
+pub fn NewOrder.sample(customer_id: i64, product_id: i64) -> NewOrder needs { sql.Db } {
     let _ = (try Product.add_stock(product_id, 100)).ok()
     NewOrder { customer_id, product_id, quantity: 2 }
 }
 
-pub fn compute_total_cents_order(input: NewOrder) -> i64 needs { sql.Db } fails { Refused } {
+pub fn Order.compute_total_cents(input: NewOrder) -> i64 needs { sql.Db } fails { Refused } {
     Product.find(input.product_id)?.price_cents.checked_mul(input.quantity) ?? fail Refused.Invalid
 }
 
-pub fn before_create_order(input: NewOrder) needs { sql.Db } fails { Refused } {
+pub fn Order.before_create(input: NewOrder) needs { sql.Db } fails { Refused } {
     let _ = Product.add_stock(input.product_id, -input.quantity)?
 }
 
-pub fn before_update_order(old: Order, input: NewOrder) needs { sql.Db } fails { Refused } {
+pub fn Order.before_update(old: Order, input: NewOrder) needs { sql.Db } fails { Refused } {
     let _ = Product.add_stock(old.product_id, old.quantity)?
     let _ = Product.add_stock(input.product_id, -input.quantity)?
 }
 
-pub fn before_delete_order(old: Order) needs { sql.Db } fails { Refused } {
+pub fn Order.before_delete(old: Order) needs { sql.Db } fails { Refused } {
     let _ = Product.add_stock(old.product_id, old.quantity)?
 }
 
-pub fn before_pay_order(old: Order) needs { sql.Db, Caller } fails { Refused } {
+pub fn Order.before_pay(old: Order) needs { sql.Db, Caller } fails { Refused } {
     let _ = Event.create(NewEvent { order_id: old.id, text: "paid" })?
 }
 
-pub fn sample_cancel_order() -> CancelOrder {
+pub fn CancelOrder.sample() -> CancelOrder {
     CancelOrder { reason: "changed my mind" }
 }
 
-pub fn before_cancel_order(old: Order, input: CancelOrder) needs { sql.Db, Caller } fails { Refused } {
+pub fn Order.before_cancel(old: Order, input: CancelOrder) needs { sql.Db, Caller } fails { Refused } {
     let _ = Product.add_stock(old.product_id, old.quantity)?
     let _ = Event.create(NewEvent { order_id: old.id, text: input.reason.clone() })?
     if input.reason == "refuse me" { fail Refused.Conflict }

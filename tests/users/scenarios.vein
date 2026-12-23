@@ -20,6 +20,7 @@ scenario only a clerk pays, and set prepares a paid order
   reopen o reason=oops -> 200 status=open
   set o status=shipped
   expect o status=shipped
+  as manager ping o -> 404
   pay o -> 409
 
 scenario a duplicate is refused

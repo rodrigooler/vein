@@ -1,0 +1,10 @@
+namespace vein
+
+pub fn Order.before_call(old: Order) needs { sql.Db } fails { Refused } {
+    let _ = Order.add_calls(old.id, 1)?
+}
+
+// No "needs": a create of a booking runs this without a second query.
+pub fn Booking.before_create(input: NewBooking) fails { Refused } {
+    if input.beds > 1000 { fail Refused.Invalid }
+}

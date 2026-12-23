@@ -34,9 +34,14 @@ resource item items
   stock   int  required min=0
   action take
 EOF
+want 1 "pub fn Item.before_take(old: Item) needs { sql.Db } fails { Refused } {" bin/vein check
+mkdir rules
+rule() { printf 'namespace vein\n\npub fn %s(old: Item) needs { sql.Db } fails { Refused } {\n    let _ = Item.add_stock(old.id, -1)?\n}\n' "$1" >rules/item.blood; }
+rule Item.before_tale
+want 1 "rules/item.blood:3: nothing calls Item.before_tale. Item has: before_create, before_update, before_delete, before_take" bin/vein check
+one_line "misspelled rule"
+rule Item.before_take
 want 0 "no scenario ran, so the rules are untested" bin/vein check
-sed 's/^pub fn before_take_item(_old: Item).*/pub fn before_take_item(old: Item) needs { sql.Db } fails { Refused } {\
-    let _ = Item.add_stock(old.id, -1)?/' rules/item.blood >rules.tmp && mv rules.tmp rules/item.blood
 
 : >scenarios.vein
 want 1 "scenarios.vein: no scenario" bin/vein check
@@ -97,15 +102,14 @@ out="$(pgboxdb ls | grep "vein_dev_${dev}_")"; echo "$out" | grep -qw 2h || bad 
 want 0 "vein dev: stopped" bin/vein dev stop
 
 # Start over, as AGENTS.md says it: for an app that never ran outside check and dev.
-printf 'namespace vein\n\ntest "sample" {\n    assert sample_item().stock == 1\n}\n' >rules/item_tests.blood
+printf 'namespace vein\n\ntest "sample" {\n    assert NewItem.sample().stock == 1\n}\n' >rules/item_tests.blood
 sed 's/item items/thing things/' vein.spec >spec.tmp && mv spec.tmp vein.spec
 rm -rf gen vein.lock
-want 1 "rules/item.blood has no resource 'item' in vein.spec: delete it, or put the resource back" bin/vein check
+want 1 "rules/item.blood:3: no resource makes a type Item: delete Item.before_take, or put the resource back" bin/vein check
 one_line "leftover rules"
 [ -e rules/item.blood ] || bad "leftover rules were deleted"
-rm rules/item.blood
-want 1 "rules/item_tests.blood has no resource 'item'" bin/vein check
-rm rules/item_tests.blood
+rm rules/item.blood rules/item_tests.blood
+printf 'namespace vein\n\npub fn Thing.before_take(_old: Thing) {\n}\n' >rules/thing.blood
 want 0 "vein check: ok" bin/vein check
 
 [ $failed = 0 ] && echo "cli: ok"

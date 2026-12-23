@@ -1,0 +1,5 @@
+namespace vein
+
+pub fn Order.before_ping(old: Order) fails { Refused } {
+    if old.status == OrderStatus.Shipped { fail Refused.Conflict }
+}

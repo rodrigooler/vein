@@ -5,7 +5,6 @@ __pycache__/
 /tests/*/*
 !/tests/*/vein.spec
 !/tests/*/scenarios.vein
-!/tests/demo/rules
-!/tests/shop/rules
+!/tests/*/rules
 !/tests/shop/shop_tests.blood
 !/tests/full/race_tests.blood

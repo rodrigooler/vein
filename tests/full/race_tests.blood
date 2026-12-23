@@ -17,13 +17,13 @@ fn call(url: str, path: str, key: str, body: str) -> Answer
 test "concurrent retries create one row" {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
-        let made = call(url, "/customers", "race", std.json.encode(sample_customer()))
+        let made = call(url, "/customers", "race", std.json.encode(NewCustomer.sample()))
         assert made.status == 201
         let customer = std.json.decode<Customer>(made.body)?
-        let order = std.json.encode(sample_order(customer.id))
+        let order = std.json.encode(NewOrder.sample(customer.id))
 
         // A refused create gives its key back.
-        assert call(url, "/orders", "race", std.json.encode(sample_order(9223372036854775807))).status == 409
+        assert call(url, "/orders", "race", std.json.encode(NewOrder.sample(9223372036854775807))).status == 409
 
         let clients: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8]
         let answers = provide { std.tasks.PoolTasks } { std.tasks.par_map(clients, |_n| call(url, "/orders", "race", order)) }
@@ -42,7 +42,7 @@ test "concurrent retries create one row" {
         }
 
         // limit 10 per customer_id: with nine bookings, one of eight simultaneous ones fits.
-        let booking = std.json.encode(sample_booking(customer.id))
+        let booking = std.json.encode(NewBooking.sample(customer.id))
         for n in 1..10 { assert call(url, "/bookings", "fill$n", booking).status == 201 }
         let booked = provide { std.tasks.PoolTasks } { std.tasks.par_map(clients, |n| call(url, "/bookings", "last$n", booking)) }
         assert booked.filter { a => a.status == 201 }.len() == 1 && booked.filter { a => a.status == 409 }.len() == 7

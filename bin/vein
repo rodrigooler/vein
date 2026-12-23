@@ -330,7 +330,7 @@ def migrate(resources, lock):
         for f in columns(r) if old is not None else []:
             if f["name"] not in old:
                 need(f is not OWNER, f"{table}: owner cannot be added to an existing table (old rows have no owner). Drop owner")
-                need(not f["required"] or "default" in f, f"{table}.{f['name']}: a new field on an existing table cannot be required (old rows have no value). Drop 'required' and enforce it in rules/{r['name']}.blood, or use start=VALUE if clients never send it")
+                need(not f["required"] or "default" in f, f"{table}.{f['name']}: a new field on an existing table cannot be required (old rows have no value). Drop 'required' and enforce it in {r['P']}.before_create, or use start=VALUE if clients never send it")
                 up = f"ALTER TABLE {table} ADD COLUMN {column(r, f, 'ADD ')}{index.get(f['name'], '')}"
                 migrations.append({"name": f"add_{table}_{f['name']}", "up": up})
         tables[table] = shape
@@ -567,30 +567,52 @@ fn once_%name%(input: New%P%, %once_param%) -> %P% needs { %needs% } fails { Ref
     row
 }
 
-// Each write runs with its rule in one transaction; update and delete hold the row lock.
+%pure%// A write with a rule that uses the database runs with it in one transaction; update and delete then hold the row lock.
 fn create_%name%(input: New%P%) -> %P% needs { %needs% } fails { Refused } {
-%own_refs%    before_create_%name%(input)?
-%computed%    %settle_new%db(try sql"INSERT INTO %table%(%names%) VALUES(%values%) RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
+%own_refs%%before_create%%computed%    %settle_new%db(try sql"INSERT INTO %table%(%names%) VALUES(%values%) RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
 }
 
-fn update_%name%(id: i64, input: New%P%) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
-    let old = lock_%name%(id)?
-%frozen%%own_refs%    before_update_%name%(old, input)?
-%computed%    %settle_old%db(try sql"UPDATE %table% SET %sets%, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
-}
-
-fn delete_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
-%delete_rule%    db(try sql"DELETE FROM %table% WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?
-}
-
+%update%
+%delete%
 fn lock_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
     let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope% FOR UPDATE".query_opt<%P%>())?
     found ?? fail std.NotFound {}
 }
 '''
 
+UPDATE = '''fn update_%name%(id: i64, input: New%P%) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
+    let %old% = lock_%name%(id)?
+%frozen%%own_refs%%before%%computed%    %settle_old%db(try sql"UPDATE %table% SET %sets%, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
+}
+'''
+
+UPDATE_ONLY = '''fn update_%name%(id: i64, input: New%P%) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
+%computed%    let found = db(try sql"UPDATE %table% SET %sets%, updated_at = clock_timestamp() WHERE id = $id%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
+    found ?? fail std.NotFound {}
+}
+'''
+
+DELETE = '''fn delete_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
+    let old = lock_%name%(id)?
+%frozen%%before%    db(try sql"DELETE FROM %table% WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?
+}
+'''
+
+DELETE_ONLY = '''fn delete_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
+    let found = db(try sql"DELETE FROM %table% WHERE id = $id%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
+    found ?? fail std.NotFound {}
+}
+'''
+
+# No "needs": when such a rule starts to use the database, the app does not compile until vein runs again and gives it a transaction.
+PURE = '''fn pure_%fn%_%name%(input: New%P%)%returns% fails { Refused } {
+    %P%.%fn%(input)%ask%
+}
+
+'''
+
 HELPERS = '''
-// For the rules in rules/. A row that does not exist, or belongs to another user, is a Conflict.
+// For the rules. A row that does not exist, or belongs to another user, is a Conflict.
 pub fn %P%.find(id: i64) -> %P% needs { %needs% } fails { Refused } {
     let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope%".query_opt<%P%>())?
     found ?? fail Refused.Conflict
@@ -690,9 +712,8 @@ fn once_%name%(id: i64, %input%key: str) -> %R% needs { %needs% } fails { std.No
 }
 
 fn act_%name%(id: i64%last%) -> %R% needs { %needs% } fails { std.NotFound, Refused } {
-    let old = lock_%resource%(id)?
-%guards%%own_refs%    before_%name%(old%pass%)?
-    %settle_old%db(try sql"UPDATE %table% SET %set%updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%resource%()}".returning_one<%R%>())?%settled%
+    let %old% = lock_%resource%(id)?
+%guards%%own_refs%%before%    %settle_old%db(try sql"UPDATE %table% SET %set%updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%resource%()}".returning_one<%R%>())?%settled%
 }
 '''
 
@@ -821,50 +842,18 @@ USER_MOUNT = '''        let .Some(found) = (try caller(r.bearer())).ok() else { 
         provide { SignedIn(user), %S%Sql } { %S%.handle(mut r) }
 '''
 
+SAMPLE = '''
+/// A valid input for the generated tests. When your rules refuse it, write your own %P%.sample.
+fn %P%.sample(%params%) -> %P% {
+    %P% { %sample% }
+}
+'''
+
 TX = '''        let tx = db(try sql.Db.begin(.Immediate))?
         errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
         let row = provide { sql.InTx(tx) } { %call%? }
         db(try sql.Db.commit(tx))?
         row
-'''
-
-RULES = '''// Business rules for %table%. Hand-written: bin/vein creates this file, then only adds functions that a new action or computed field needs.
-// Refuse with "fail Refused.Conflict" (409) or "fail Refused.Invalid" (422).
-namespace vein
-
-/// A valid input that the rules accept; the generated tests create it.
-pub fn sample_%name%(%params%) -> New%P% {
-    New%P% { %sample% }
-}
-
-pub fn before_create_%name%(_input: New%P%) needs { sql.Db } fails { Refused } {
-}
-
-pub fn before_update_%name%(_old: %P%, _input: New%P%) needs { sql.Db } fails { Refused } {
-}
-
-pub fn before_delete_%name%(_old: %P%) needs { sql.Db } fails { Refused } {
-}
-'''
-
-COMPUTE_RULE = '''
-/// The value of %field% on every POST and PUT. Write it: until then each of them answers 500.
-pub fn %fn%(_input: New%P%) -> %type% needs { sql.Db } fails { Refused } {
-    fail Refused.Unavailable
-}
-'''
-
-SAMPLE_RULE = '''
-/// A valid input for the action; the generated tests send it.
-pub fn sample_%name%(%params%) -> %P% {
-    %P% { %sample% }
-}
-'''
-
-ACTION_RULE = '''
-/// Side effects of POST /%table%/{id}/%action%. To refuse undoes everything.
-pub fn before_%name%(_old: %R%%input%) needs { sql.Db } fails { Refused } {
-}
 '''
 
 MAIN = '''
@@ -918,6 +907,16 @@ fn call_bad_key(req: http.TestReq) -> http.TestRes needs { http.App } fails { ht
     let at = std.bytes.find_byte_opt(raw, '~') ?? 0
     raw[at] = 255
     http.call_raw(raw, http.Config {})
+}
+
+/// The section is one transaction, which a refused statement would end: undo only the refused request.
+fn send(req: http.TestReq) -> http.TestRes needs { http.App, sql.Db } {
+    let step = (try sql.Db.begin(.Immediate)).ok()
+    let res = http.call_req(req)
+    if step is .Some(tx) {
+        let _ = if res.status < 400 { (try sql.Db.commit(tx)).is_ok() } else { (try sql.Db.rollback(tx)).is_ok() }
+    }
+    res
 }
 
 fn text_of(n: u64) -> str {
@@ -1050,8 +1049,67 @@ def own_ref(f, stored=True, at="input", linked=""):
     return f"    {body}\n" if f["required"] else f"    if {at}.{f['name']} is .Some(v) {{ {body} }}\n"
 
 
-def compute_fn(r, f):
-    return f"compute_{f['name']}_{r['name']}"
+def signature(text, start):
+    """From the parameters to the brace that opens the body."""
+    at = start
+    while m := re.compile(r"[^{}]*\{").match(text, at):
+        if not re.search(r"\b(needs|fails)\s*\{$", m[0]):
+            return text[start:m.end()]
+        at = text.find("}", m.end()) + 1
+    return ""
+
+
+def app_functions(files):
+    """(type or "", name) -> where it is and what its signature declares, for every function the app wrote."""
+    out = {}
+    for path, text in files.items():
+        text = re.sub(r"//.*", "", text)
+        for m in re.finditer(r"\bfn\s+(?:([A-Z]\w*)\.)?(\w+)\s*\(", text):
+            head = signature(text, m.end())
+            out[m[1] or "", m[2]] = {"at": f"{path}:{text.count(chr(10), 0, m.start()) + 1}", **{k: bool(re.search(rf"\b{k}\b", head)) for k in ("needs", "fails")}}
+    return out
+
+
+def attach_rules(resources, files):
+    """r["rules"]: the rules that exist, by name. Only those are called, so a name that nothing calls is refused."""
+    found = app_functions(files)
+    for (owner, name), rule in found.items():
+        need(not owner or owner in [r["P"] for r in resources] or not re.match("(before|compute)_", name), f"{rule['at']}: no resource makes a type {owner}: delete {owner}.{name}, or put the resource back")
+    for r in resources:
+        computed = {f"compute_{f['name']}": f for f in r["fields"] if f["computed"]}
+        names = ["before_create", "before_update", "before_delete"] + [f"before_{a['action']}" for a in r["actions"]] + list(computed)
+        r["rules"] = {n: found[r["P"], n] for n in names if (r["P"], n) in found}
+        r["sampled"] = (f"New{r['P']}", "sample") in found
+        for (owner, name), rule in found.items():
+            if owner == r["P"] and re.match("(before|compute)_", name):
+                need(name in names, f"{rule['at']}: nothing calls {owner}.{name}. {owner} has: {', '.join(names)}")
+            need(owner or not re.fullmatch(rf"(before|compute)_\w+_{r['name']}", name), f"{rule['at']}: nothing calls {name}: a rule is a method, {r['P']}.{name[:-len(r['name']) - 1]}")
+        for name, f in computed.items():
+            need(name in r["rules"], f"{f['name']} is computed: write its rule in a .blood file of the app:\n"
+                 f"pub fn {r['P']}.{name}(input: New{r['P']}) -> {blood_type(r, f).split(' =')[0]} needs {{ sql.Db }} fails {{ Refused }} {{\n}}")
+        for a in r["actions"]:
+            a["sampled"] = (a["P"], "sample") in found
+            need(a["field"] or f"before_{a['action']}" in r["rules"], f"action {a['action']} changes no state and has no rule. Write it in a .blood file of the app:\n"
+                 f"pub fn {r['P']}.before_{a['action']}(old: {r['P']}{', input: ' + a['P'] if a['fields'] else ''}) needs {{ sql.Db }} fails {{ Refused }} {{\n}}")
+
+
+def is_pure(name, rule):
+    """The rules that a write without a transaction may call."""
+    return not rule["needs"] and (name == "before_create" or name.startswith("compute_"))
+
+
+def ask(r, name, args):
+    """The call of a rule."""
+    rule = r["rules"][name]
+    return f"pure_{name}_{r['name']}({args})?" if is_pure(name, rule) else f"{r['P']}.{name}({args}){'?' * rule['fails']}"
+
+
+def when(r, name, args):
+    return f"    {ask(r, name, args)}\n" if name in r["rules"] else ""
+
+
+def lock_name(*uses):
+    return "old" if any(re.search(r"\bold\b", text) for text in uses) else "_"
 
 
 def bound(f, value):
@@ -1100,11 +1158,13 @@ def action_file(r, a, needs, settle):
     common = {"P": a["P"], "R": r["P"], "name": a["name"], "action": a["action"], "table": r["table"], "resource": r["name"], "needs": needs,
               "input": f"input: {a['P']}, " * has, "last": f", input: {a['P']}" * has, "pass": ", input" * has, "caller": "Caller.id()" if "Caller" in needs else "0", **settle}
     checks = "".join(map(check, a["fields"]))
+    before = when(r, f"before_{a['action']}", "old" + common["pass"])
     out = "".join(enum_file(a, x) for x in a["fields"] if x["type"] == "enum")
     if has:
         out += fill(ACTION_INPUT, fields="".join(f"    {x['name']}: {blood_type(a, x)},\n" for x in a["fields"]), arg="input" if checks else "_input", checks=checks,
                     body_parts="".join(map(body_part, sorted(a["fields"], key=lambda x: x["name"]))), **common)
     out += fill(ACTION, push=f"    body.push(body_of_{a['name']}(input))\n" * has, guards=guards, own_refs="".join(own_ref(x, stored=False) for x in a["fields"]),
+                before=before, old=lock_name(guards, before, settle["settle_old"]),
                 set=f"{f['name']} = {sql_value(f, a['to'])}, " if f else "", **common)
     return (fill(ACTION_ROUTE, body="    @http.body(input)\n" * has, **common),
             fill(ACTION_HANDLER, may=may(a["roles"]), validate=f"        validate_{a['name']}(input)?\n" * has, tx=fill(TX, call=f"once_{a['name']}(id{common['pass']}, key)"), **common), out)
@@ -1120,16 +1180,33 @@ def resource_file(r, needs):
     settle = {"settle_new": f"settle_{r['name']}(.None, " * ruled, "settle_old": f"settle_{r['name']}(.Some(old), " * ruled, "settled": ")?" * ruled}
     frozen = "".join(f"    if {holds(r, z, 'old')} {{ fail Refused.Conflict }}\n" for z in r["freeze"])
     acts = [action_file(r, a, needs, settle) for a in r["actions"]]
-    tx = {f"tx_{op}": fill(TX, call=f"{op}_{r['name']}({args})") for op, args in (("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?"), ("update", "id, input"), ("delete", "id"))}
+    rules, own_refs = r["rules"], "".join(map(own_ref, inputs))
+    scope = " AND owner_id = ${Caller.id()}" * r["owner"]
+    # One statement is its own transaction. Opening one for it costs two more round trips, half the speed of a create.
+    alone = not ruled and not own_refs and all(is_pure(n, rule) for n, rule in rules.items() if n.startswith("compute_"))
+    alone_create = alone and not needs_key(r) and all(is_pure(n, rules[n]) for n in ["before_create"] if n in rules)
+    alone_update = alone and not frozen and "before_update" not in rules
+    alone_delete = not frozen and "before_delete" not in rules
+    tx = {f"tx_{op}": f"        {op}_{r['name']}({args})?\n" if single else fill(TX, call=f"{op}_{r['name']}({args})") for op, args, single in (
+        ("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?", False), ("update", "id, input", alone_update), ("delete", "id", alone_delete))}
+    if alone_create:
+        tx["tx_once"] = f"        if idempotency_key(req)? is .None {{ return create_{r['name']}(input)? }}\n" + tx["tx_once"]
+    pure = "".join(fill(PURE, fn=n, name=r["name"], P=r["P"], ask="?" * rule["fails"], returns=f" -> {blood_type(r, field_of(r, n[8:])).split(' =')[0]}" if n.startswith("compute_") else "")
+                   for n, rule in rules.items() if is_pure(n, rule))
+    computes = "".join(f"    let {f['name']} = {ask(r, 'compute_' + f['name'], 'input')}\n{check(f, f['name'])}" for f in computed)
+    write = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": needs, "scope": scope, "frozen": frozen, "own_refs": own_refs, "computed": computes, **settle,
+             "sets": ", ".join(f"{n} = {v}" for n, v in values.items() if n not in [f["name"] for f in fields if "start" in f])}
+    before_update = when(r, "before_update", "old, input")
     params = [(f, param, op) for f in fields for param, op in filters(f)]
     allowed = {f"may_{op}": may(who) for op, who in r["access"].items()}
     predicates = '            sql"owner_id = ${Caller.id()}",\n' * r["owner"] + "".join(
         f"            sql.opt(q.{p}, |v| sql\"{f['name']} {op} ${{sql.bind(v)}}\"),\n" for f, p, op in params)
     return HEAD + "".join(enum_file(r, f) for f in fields if f["type"] == "enum") + fill(
         RESOURCE, P=r["P"], S=r["S"], name=r["name"], table=r["table"], arg="input" if checks else "_input", checks=checks,
-        action_routes="".join(a[0] for a in acts), action_handlers="".join(a[1] for a in acts), frozen=frozen,
-        delete_rule=f"    let old = lock_{r['name']}(id)?\n{frozen}    before_delete_{r['name']}(old)?\n",
-        computed="".join(f"    let {f['name']} = {compute_fn(r, f)}(input)?\n{check(f, f['name'])}" for f in computed),
+        action_routes="".join(a[0] for a in acts), action_handlers="".join(a[1] for a in acts),
+        pure=pure, before_create=when(r, "before_create", "input"), computed=computes,
+        update=fill(UPDATE_ONLY if alone_update else UPDATE, before=before_update, old=lock_name(frozen, before_update, settle["settle_old"]), **write),
+        delete=fill(DELETE_ONLY if alone_delete else DELETE, before=when(r, "before_delete", "old"), **write),
         inputs="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in inputs), **settle,
         # A saved answer from before a start= field existed decodes with the value that its row got.
         fields="".join(f"    {f['name']}: {blood_type(r, f)}{' = ' + literal(r, f, f['start']) if 'start' in f else ''},\n" for f in fields),
@@ -1138,16 +1215,15 @@ def resource_file(r, needs):
         list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], predicates=predicates,
                   known=", ".join(f'"{p}"' for p in ["after", "limit"] + [p for _, p, _ in params]), may_read=allowed["may_read"],
                   param_checks="".join(param_check(f, p) for f, p, _ in params)),
-        owner_field="    owner_id: i64,\n" * r["owner"], scope=" AND owner_id = ${Caller.id()}" * r["owner"],
+        owner_field="    owner_id: i64,\n" * r["owner"], scope=scope,
         # By name, so a field added or moved in the spec does not reorder an older body.
         body_parts="".join(map(body_part, sorted(inputs, key=lambda f: f["name"]))),
         key_source='@http.headers(key: "Idempotency-Key")' if needs_key(r) else "@http.request(req)",
         key_param="key: str" if needs_key(r) else "req: http.Request", once_param="key: str" if needs_key(r) else "given: Option<str>",
         no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input)? }}\n",
         caller="Caller.id()" if "Caller" in needs else "0",
-        needs=needs, own_refs="".join(map(own_ref, inputs)),
-        cols=", ".join(["id"] + [select(f) for f in columns(r)]), names=", ".join(["owner_id"] * r["owner"] + names), values=", ".join(["${Caller.id()}"] * r["owner"] + list(values.values())),
-        sets=", ".join(f"{n} = {v}" for n, v in values.items() if n not in [f["name"] for f in fields if "start" in f]), **allowed, **tx
+        needs=needs, own_refs=own_refs,
+        cols=", ".join(["id"] + [select(f) for f in columns(r)]), names=", ".join(["owner_id"] * r["owner"] + names), values=", ".join(["${Caller.id()}"] * r["owner"] + list(values.values())), **allowed, **tx
     ) + helpers(r, needs, params, predicates, settle) + settle_file(r) + "".join(a[2] for a in acts)
 
 
@@ -1170,22 +1246,8 @@ def sample(r, fields, checks=()):
     return {"params": ", ".join(f"{f['name']}: i64" for f in must if f["type"] == "ref"), "sample": ", ".join(f"{f['name']}: {value(f)}" for f in must)}
 
 
-def later_rules(r):
-    """Functions that a rules file needs for actions and computed fields: name -> text."""
-    out = {compute_fn(r, f): fill(COMPUTE_RULE, field=f["name"], fn=compute_fn(r, f), P=r["P"], type=blood_type(r, f).split(" =")[0]) for f in r["fields"] if f["computed"]}
-    for a in r["actions"]:
-        if a["fields"]:
-            out[f"sample_{a['name']}"] = fill(SAMPLE_RULE, name=a["name"], P=a["P"], **sample(a, a["fields"]))
-        out[f"before_{a['name']}"] = fill(ACTION_RULE, name=a["name"], table=r["table"], action=a["action"], R=r["P"], input=f", _input: {a['P']}" * bool(a["fields"]))
-    return out
-
-
-def rules_file(r):
-    return fill(RULES, P=r["P"], name=r["name"], table=r["table"], **sample(r, from_client(r), r["checks"])) + "".join(later_rules(r).values())
-
-
 def sample_call(r):
-    return f"sample_{r['name']}({', '.join('made_%s.id' % f['target']['name'] for f in r['fields'] if f['type'] == 'ref' and f['required'])})"
+    return f"New{r['P']}.sample({', '.join('made_%s.id' % f['target']['name'] for f in r['fields'] if f['type'] == 'ref' and f['required'])})"
 
 
 def parents(r):
@@ -1299,7 +1361,7 @@ def restore(r, f):
 
 def action_tests(r, a, roles, strict, call):
     path, f, codes = f"/{r['table']}/${{row.id}}/{a['action']}", a["field"], [200] if strict else [200, 409, 422]
-    sample_of = f"sample_{a['name']}({', '.join('made_%s.id' % x['target']['name'] for x in a['fields'] if x['type'] == 'ref' and x['required'])})"
+    sample_of = f"{a['P']}.sample({', '.join('made_%s.id' % x['target']['name'] for x in a['fields'] if x['type'] == 'ref' and x['required'])})"
     body = f".json({sample_of})" if a["fields"] else ""
     role, start = (a["roles"] or roles or [None])[0], [put_state(r, f, sql_value(f, a["from"][0]))] if f else []
 
@@ -1559,7 +1621,10 @@ def test_section(r, roles, layers, strict):
             lines += [f"    assert {call('post', path, '.json(edge)')}.status == 201", "}"]
     lines += check_tests(r, call) + freeze_tests(r, roles, call)
     for a in r["actions"]:
-        lines += action_tests(r, a, roles, strict, call)
+        lines += action_tests(r, a, roles, strict and f"before_{a['action']}" not in r["rules"] and not a["sampled"], call)
+    if any(f"before_{a['action']}" in r["rules"] for a in r["actions"]):
+        # Its side effects may keep the row from being deleted.
+        strict, refusable, refused = False, [200, 409, 422], [409, 422]
     lines += limit_tests(r, roles, call) if strict else []
     for p in {f["target"]["name"]: f["target"] for f in r["fields"] if f["type"] == "ref" and f["required"]}.values():
         expect(f'http.call_req(http.TestReq.delete("/{p["table"]}/${{made_{p["name"]}.id}}"){sign_in(p, "delete", roles)})', *refused)
@@ -1578,11 +1643,7 @@ def plan(spec, lock, files, scenarios=None):
     need(current is None or current in [migrations_file(lock["migrations"][:n]) for n in range(len(lock["migrations"]) + 1)],
          "gen/migrations.blood and vein.lock disagree: one was edited or lost. Restore both")
     new = migrate(users + resources, lock)
-    # A rules file left by a removed resource would only show up as a wall of compiler errors.
-    for path, text in sorted(files.items()):
-        left = re.fullmatch(r"rules/(\w+?)(_tests)?\.blood", path)
-        if left and left[1] not in [r["name"] for r in resources]:
-            need(not re.search(rf"\b(sample|before_\w+)_{left[1]}\b", text), f"{path} has no resource {left[1]!r} in vein.spec: delete it, or put the resource back")
+    attach_rules(resources, {path: text for path, text in sorted(files.items()) if path.endswith(".blood") and path != "main.blood" and not path.startswith("gen/")})
     auth = any(r["auth"] for r in users + resources)
     # With roles, each request provides its own Caller and resource layer.
     shared = users or resources
@@ -1599,19 +1660,17 @@ def plan(spec, lock, files, scenarios=None):
         handlers="".join(f'    fn {r["table"]}(mut r: http.At<{r["S"]}.Routes>) -> http.Response {{\n{handler(r)}    }}\n' for r in users + resources),
     ) + HAS_KEY * auth + DATES * any(f["type"] in ("date", "timestamp") for r in resources for f in r["fields"])
     layers_in_tests = layers + '("test-key")' * auth
-    sections = ""
+    sections = samples = ""
     if roles:
         out["gen/users.blood"] = users_file(users[0])
         sections = users_section(resources[0], roles, layers_in_tests)
     for r in resources:
-        rules = f"rules/{r['name']}.blood"
-        missing = [] if rules not in files else [text for name, text in later_rules(r).items() if not re.search(rf"^\s*(pub\s+)?fn\s+{name}\(", files[rules], re.M)]
-        if rules not in files or missing:
-            out[rules] = files[rules].rstrip("\n") + "\n" + "".join(missing) if missing else rules_file(r)
+        samples += fill(SAMPLE, P=f"New{r['P']}", **sample(r, from_client(r), r["checks"])) * (not r["sampled"])
+        samples += "".join(fill(SAMPLE, P=a["P"], **sample(a, a["fields"])) for a in r["actions"] if a["fields"] and not a["sampled"])
         out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles else "sql.Db")
-        untouched = all(files.get(f"rules/{p['name']}.blood", rules_file(p)).partition("namespace")[2] == rules_file(p).partition("namespace")[2] for p in parents(r) + [r])
+        untouched = not any(p["sampled"] or [n for n in p["rules"] if n.startswith("compute_") or n in ("before_create", "before_update", "before_delete")] for p in parents(r) + [r])
         sections += test_section(r, roles, layers_in_tests, untouched)
-    out["gen/app_tests.blood"] = HEAD + fill(TESTS, sections=sections, acting=ACTING * bool(roles))
+    out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
     out["gen/scenarios.blood"] = scenarios_file([] if scenarios is None else parse_scenarios(scenarios, resources, roles), resources, roles, layers_in_tests)
     out["main.blood"] = HEAD + fill(MAIN, layers=layers + "(key)" * auth, key=MAIN_KEY * auth)
     return out
@@ -2126,9 +2185,18 @@ def selftest():
     two = run(more, one)
     old, new = (json.loads(f["vein.lock"])["migrations"] for f in (one, two))
     assert new[:len(old)] == old and [m["name"] for m in new[len(old):]] == ["add_products_sku", "create_sales"]
-    assert two["rules/product.blood"] == one["rules/product.blood"]
-    edited = {**two, "rules/sale.blood": "mine"}
-    assert run(more, edited)["rules/sale.blood"] == "mine", "rules overwritten"
+    # Only rules that exist are called; a write that no rule or limit can undo is one statement.
+    body = lambda text, name: re.search(rf"^ *fn {name}\([^\n]*{{\n.*?\n *}}\n", text, re.S | re.M)[0]
+    plain = "resource item items\n  size int required\n  total int required computed\n"
+    total = "pub fn Item.compute_total(input: NewItem) -> i64 { input.size }\n"
+    free = run(plain, {"item.blood": total})["gen/items.blood"]
+    assert "is .None { return create_item(input)? }" in free and free.count("sql.Db.begin") == 1 and "before_" not in free and "lock_item(" not in body(free, "update_item") + body(free, "delete_item")
+    for rule, begins in (("before_create(i: NewItem) fails { Refused } {}", 1), ("before_create(i: NewItem) needs { sql.Db } fails { Refused } {}", 1), ("before_update(o: Item, i: NewItem) {}", 2), ("before_delete(o: Item) {}", 2)):
+        made = run(plain, {"item.blood": total + f"pub fn Item.{rule}\n"})["gen/items.blood"]
+        assert made.count("sql.Db.begin") == begins and ("return create_item(input)?" in body(made, "create").split("begin")[0]) == ("needs" not in rule), f"wrong transaction for {rule}"
+    for wrong in ("", total + "fn Item.before_creat(i: NewItem) {}", total + "fn before_create_item(i: NewItem) {}", total + "fn Thing.before_create(i: NewItem) {}", "// " + total):
+        assert refused(plain, {"item.blood": wrong}), f"accepted: {wrong}"
+    edited = {**two, "rules/sale.blood": "fn Sale.compute_total_cents(input: NewSale) -> Option<i64> { .None }"}
     assert not refused(more.replace("open,paid", "open,paid,void"), two)
     hashed = lambda files: re.search(r"fn body_of_sale.*?\n}", files["gen/sales.blood"], re.S)[0].split("\n")
     grown = hashed(run(more.replace("  product_id", "  note str\n  product_id"), two))
@@ -2166,19 +2234,19 @@ def selftest():
     acts = more + "  total_cents money computed\n  stage enum(new,sent) start=new\n  action send stage from=new to=sent\n    note str required\n  freeze stage=sent\n  limit 5 per product_id where state=open\n"
     four = run(acts, edited)
     assert "ADD COLUMN stage TEXT NOT NULL DEFAULT 'new'" in four["gen/migrations.blood"] and run(acts, four) == four
-    assert four["rules/sale.blood"].startswith("mine\n") and re.findall(r"^pub fn (\w+)", four["rules/sale.blood"], re.M) == ["compute_total_cents_sale", "sample_send_sale", "before_send_sale"]
+    assert four["rules/sale.blood"] == edited["rules/sale.blood"], "a file of the app was changed"
     sent = re.search(r"pub struct NewSale {.*?\n}", four["gen/sales.blood"], re.S)[0]
     assert "stage" not in sent and "total_cents" not in sent, "a client can set a field of the rules"
     assert "stage = " not in re.search(r"fn update_sale.*?\n}", four["gen/sales.blood"], re.S)[0], "PUT bypasses the action"
     ends = "  a_on date required\n  b_on date required\n  check b_on > a_on\n  check price_cents <= 50\n"
-    assert 'b_on: "2026-02-01"' in run(base + ends)["rules/product.blood"] and "price_cents > 50" in run(base + ends)["gen/products.blood"]
+    assert 'b_on: "2026-02-01"' in run(base + ends)["gen/app_tests.blood"] and "price_cents > 50" in run(base + ends)["gen/products.blood"]
     assert not refused(base + "  action str required\n"), "a field named action"
     for before, after in ((" start=new", ""), ("start=new", "start=old"), ("start=new", "start=new unique"), ("from=new to=sent", "from=new"), ("from=new", "from=new,sent"), ("to=sent", "to=gone"),
                           ("action send stage", "action send nope"), ("action send", "action list"), ("action send", "action create_x"), ("to=sent", "to=sent roles=boss"), ("    note str", "    note str unique"),
                           ("    note str", "  note str"), ("freeze stage=sent", "freeze stage=x"), ("freeze stage=sent", "freeze product_id=1"), ("limit 5", "limit 0"), ("per product_id", "per state"),
                           ("where state=open", "when state=open"), ("computed", "computed start=1"), ("freeze stage=sent", "check state > stage"), ("freeze stage=sent", "check total_cents > stage"),
                           ("freeze stage=sent", "check total_cents < 0"), ("freeze stage=sent", "action send stage from=new to=sent")):
-        assert before in acts and refused(acts.replace(before, after, 1), two), f"accepted: {after or 'without ' + before}"
+        assert before in acts and refused(acts.replace(before, after, 1), edited), f"accepted: {after or 'without ' + before}"
     assert refused(shop + "  stage enum(a,b) start=a\n  action go stage from=a to=b\n", three), "an action open to every role by default"
     assert not refused(shop + "  stage enum(a,b) start=a\n  action go stage from=a to=b roles=boss\n", three)
     assert refused(base + "  action pay\nresource pay_product pays\n  a int\n"), "two functions with one name"
@@ -2186,7 +2254,7 @@ def selftest():
     assert "has_key(r.bearer(), key)" not in one["gen/app.blood"] and run("app auth\n" + base)["gen/app.blood"].count("if !has_key") == 1
     # Scenarios: a typo is refused with its line, and the database is only emptied when it is a throwaway.
     def scenario(steps, spec=acts):
-        return plan(spec, json.loads(empty_lock), {}, "scenario s\n" + steps)["gen/scenarios.blood"]
+        return plan(spec, json.loads(empty_lock), {"sale.blood": edited["rules/sale.blood"]}, "scenario s\n" + steps)["gen/scenarios.blood"]
 
     empty_lock = json.dumps(empty)
     assert 'starts_with("vein_check_")' in scenario("  product p\n")
@@ -2225,10 +2293,16 @@ def stop(*_):
     raise Stopped
 
 
+def app_sources():
+    """The .blood files that the app wrote."""
+    paths = sorted(p.relative_to(ROOT) for p in ROOT.rglob("*.blood"))
+    return [str(p) for p in paths if p.parts[0] != "gen" and not any(x.startswith(".") for x in p.parts) and str(p) not in ("main.blood", "package.blood")]
+
+
 def generate():
     """Writes what changed and returns the names."""
     lock = ROOT / "vein.lock"
-    names = ["gen/migrations.blood"] + [str(p.relative_to(ROOT)) for p in ROOT.glob("rules/*.blood")]
+    names = ["gen/migrations.blood"] + app_sources()
     files = {n: (ROOT / n).read_text() for n in names if (ROOT / n).exists()}
     old = json.loads(lock.read_text()) if lock.exists() else {"tables": {}, "migrations": []}
     scenarios = ROOT / "scenarios.vein"
@@ -2354,7 +2428,7 @@ def typecheck():
 
 def test_runs():
     """Arguments of each "blood test". Tests run side by side, so tests that use the database go one at a time."""
-    texts = [p.read_text() for p in list(ROOT.glob("*_tests.blood")) + list(ROOT.glob("rules/*_tests.blood"))]
+    texts = [(ROOT / name).read_text() for name in app_sources() if name.endswith("_tests.blood")]
     if not any("DATABASE_URL" in text for text in texts):
         return [[]]
     return [["-k", name] for name in ["generated API"] + [n for text in texts for n in re.findall(r'^test "([^"]+)"', text, re.M)]]

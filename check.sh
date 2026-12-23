@@ -9,7 +9,6 @@ bin/vein selftest
 for app in demo full users shop; do
     cd "$root/tests/$app"
     rm -rf gen main.blood vein.lock
-    case "$app" in full | users) rm -rf rules ;; esac
     cp -R "$root/bin" "$root/template/package.blood" "$root/template/package.lock" .
     echo "tests/$app"
     bin/vein check

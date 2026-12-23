@@ -1,22 +1,5 @@
 namespace vein
 
-pub fn sample_product() -> NewProduct {
-    NewProduct { name: "sample", price_cents: 250 }
-}
-
-pub fn before_create_product(_input: NewProduct) needs { sql.Db } fails { Refused } {
-}
-
-pub fn before_update_product(_old: Product, _input: NewProduct) needs { sql.Db } fails { Refused } {
-}
-
-pub fn before_delete_product(_old: Product) needs { sql.Db } fails { Refused } {
-}
-
-pub fn sample_restock_product() -> RestockProduct {
-    RestockProduct { amount: 10 }
-}
-
-pub fn before_restock_product(old: Product, input: RestockProduct) needs { sql.Db } fails { Refused } {
+pub fn Product.before_restock(old: Product, input: RestockProduct) needs { sql.Db } fails { Refused } {
     let _ = Product.add_stock(old.id, input.amount)?
 }
