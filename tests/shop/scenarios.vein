@@ -1,0 +1,68 @@
+# The shop rules of tests/shop/rules, through the real handlers and database.
+scenario only a manager restocks, and only the rules set the stock
+  product p !stock=99 -> 201 stock=0
+  as clerk restock p amount=100 -> 403
+  restock p amount=100 -> 200 stock=100
+  update p price_cents=300 !stock=7 -> 200 stock=100 price_cents=300
+
+scenario eight restocks with one key add the stock once
+  product p
+  parallel 8 restock p amount=100 key=r -> 8x200
+  expect p stock=100
+
+scenario three open orders per customer, also at the same time
+  product p price_cents=250
+  set p stock=99
+  customer c
+  parallel 8 order product=p quantity=2 -> 3x201 5x409
+  expect 3 order customer=c status=open
+  expect p stock=93
+
+scenario the total is computed and the client cannot choose it
+  product p price_cents=300
+  set p stock=10
+  order o product=p quantity=2 !total_cents=1 !status=paid -> 201 total_cents=600 status=open
+  update o quantity=3 !total_cents=1 !status=paid -> 200 total_cents=900 status=open
+  expect p stock=7
+  delete o
+  get o -> 404
+  expect p stock=10
+
+scenario eight payments pay once and a paid order is frozen
+  product p
+  set p stock=10
+  order o product=p quantity=2
+  parallel 8 pay o -> 1x200 7x409
+  expect 1 event order=o text=paid
+  update o quantity=1 -> 409
+  delete o -> 409
+  cancel o reason="too late" -> 409
+
+scenario the stock never goes below zero
+  product p price_cents=1
+  restock p amount=7
+  parallel 8 order customer=new product=p quantity=2 -> 3x201 5x409
+  expect p stock=1
+
+scenario a refused cancel undoes everything and frees its key
+  product p
+  set p stock=10
+  order o product=p quantity=2
+  cancel o reason="refuse me" key=x -> 409
+  expect o status=open
+  expect p stock=8
+  expect 0 event order=o
+  cancel o reason=late key=x -> 200 status=cancelled
+  retry -> 200
+  expect p stock=10
+  expect 1 event order=o text=late
+
+scenario another user sees none of it
+  product p
+  set p stock=10
+  order o product=p quantity=2
+  cancel o reason=late
+  as manager get o -> 404
+  as manager expect 0 order
+  as manager expect 0 event order=o
+  as manager cancel o reason="not mine" -> 404

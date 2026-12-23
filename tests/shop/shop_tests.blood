@@ -1,104 +1,43 @@
-// Commits its rows, so it runs alone and only against check.sh's throwaway database, after the generated test migrated it.
+// What scenarios.vein cannot express: the helpers that rules call, and a row lock beside an open transaction.
+// Commits its rows, so it runs alone and only against the throwaway database of "bin/vein check".
 namespace vein
 
-struct Answer { status: u16, body: str }
+struct Setup { status: u16, body: str }
 
-// Each call is its own server with its own connection, as two processes behind a load balancer would be.
-fn send(url: str, token: str, req: http.TestReq) -> Answer
+fn create(url: str, token: str, path: str, body: str) -> Setup
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return Answer { status: 0, body: "" } }
+    let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return Setup { status: 0, body: "" } }
     defer pool.close()
     provide { sql.pg.Pooled(pool), UsersSql, ApiLive("test-key"), Api.App } {
-        let res = http.call_req(req.clone().bearer(token))
-        Answer { status: res.status, body: (try res.body_text()).ok() ?? "" }
+        let res = http.call_req(http.TestReq.post(path).bearer(token).header("Idempotency-Key", body).body_json(body))
+        Setup { status: res.status, body: (try res.body_text()).ok() ?? "" }
     }
 }
 
-fn post(path: str, key: str, body: str) -> http.TestReq {
-    http.TestReq.post(path).header("Idempotency-Key", key).body_json(body)
-}
-
-fn order_of(customer: i64, product: i64, quantity: i64) -> str {
-    "{\"customer_id\":$customer,\"product_id\":$product,\"quantity\":$quantity,\"total_cents\":1,\"status\":\"paid\"}"
-}
-
-fn wins(answers: Vec<Answer>, status: u16) -> u64 {
-    answers.filter { a => a.status == status }.len()
-}
-
-test "shop rules hold under concurrency" {
+test "shop helpers" {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
-        let ana = std.json.decode<UserToken>(send(url, "test-key", http.TestReq.post("/users").json(NewUser { name: "Ana", role: UserRole.Manager })).body)?
-        let clerk = std.json.decode<UserToken>(send(url, "test-key", http.TestReq.post("/users").json(NewUser { name: "Bia", role: UserRole.Clerk })).body)?
-        let product = std.json.decode<Product>(send(url, ana.token, post("/products", "p", "{\"name\":\"pen\",\"price_cents\":250,\"stock\":99}")).body)?
-        assert product.stock == 0
-        let customer = std.json.decode<Customer>(send(url, clerk.token, post("/customers", "c", "{\"name\":\"Caio\"}")).body)?
-        let restock = "/products/${product.id}/restock"
-        assert send(url, clerk.token, post(restock, "r", "{\"amount\":100}")).status == 403
-        let eight: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8]
-
-        // One key, eight requests: the stock grows once.
-        let restocks = provide { std.tasks.PoolTasks } { std.tasks.par_map(eight, |_n| send(url, ana.token, post(restock, "r", "{\"amount\":100}"))) }
-        assert wins(restocks, 200) == 8
-        // A PUT sends no stock and keeps it.
-        let put = std.json.decode<Product>(send(url, ana.token, http.TestReq.put("/products/${product.id}").body_json("{\"name\":\"pen\",\"price_cents\":300,\"stock\":7}")).body)?
-        assert put.stock == 100 && put.price_cents == 300
-
-        // limit 3 per customer_id where status=open
-        let orders = provide { std.tasks.PoolTasks } { std.tasks.par_map(eight, |n| send(url, clerk.token, post("/orders", "o$n", order_of(customer.id, product.id, 2)))) }
-        assert wins(orders, 201) == 3 && wins(orders, 409) == 5
-        let won = orders.filter { a => a.status == 201 }
-        let first = std.json.decode<Order>(won[0].body)?
-        assert first.total_cents == 600 && first.status == OrderStatus.Open
-        let bigger = std.json.decode<Order>(send(url, clerk.token, http.TestReq.put("/orders/${first.id}").body_json(order_of(customer.id, product.id, 3))).body)?
-        assert bigger.total_cents == 900 && bigger.status == OrderStatus.Open
-
-        // Eight keys, one payment, one event.
-        let pays = provide { std.tasks.PoolTasks } { std.tasks.par_map(eight, |n| send(url, clerk.token, post("/orders/${first.id}/pay", "pay$n", ""))) }
-        assert wins(pays, 200) == 1 && wins(pays, 409) == 7
-        assert send(url, clerk.token, http.TestReq.put("/orders/${first.id}").body_json(order_of(customer.id, product.id, 1))).status == 409
-        assert send(url, clerk.token, http.TestReq.delete("/orders/${first.id}")).status == 409
-
-        // Cancel gives the stock back and no refund, so a paid order refuses it.
-        assert send(url, clerk.token, post("/orders/${first.id}/cancel", "paid", "{\"reason\":\"too late\"}")).status == 409
-
-        // Seven units left for eight buyers of two: three orders pass and the stock never goes below zero.
-        let scarce = std.json.decode<Product>(send(url, ana.token, post("/products", "p2", "{\"name\":\"ink\",\"price_cents\":1}")).body)?
-        assert send(url, ana.token, post("/products/${scarce.id}/restock", "r2", "{\"amount\":7}")).status == 200
-        let buys = provide { std.tasks.PoolTasks } {
-            std.tasks.par_map(eight, |n| {
-                let buyer = (try std.json.decode<Customer>(send(url, clerk.token, post("/customers", "b$n", "{\"name\":\"b\"}")).body)).ok()
-                let id = if buyer is .Some(b) { b.id } else { 0 }
-                send(url, clerk.token, post("/orders", "s$n", order_of(id, scarce.id, 2)))
-            })
-        }
-        assert wins(buys, 201) == 3 && wins(buys, 409) == 5
+        let ana = std.json.decode<UserToken>(create(url, "test-key", "/users", std.json.encode(NewUser { name: "Ana", role: UserRole.Manager })).body)?
+        let clerk = std.json.decode<UserToken>(create(url, "test-key", "/users", std.json.encode(NewUser { name: "Bia", role: UserRole.Clerk })).body)?
+        let product = std.json.decode<Product>(create(url, ana.token, "/products", "{\"name\":\"pen\",\"price_cents\":250}").body)?
+        assert create(url, ana.token, "/products/${product.id}/restock", "{\"amount\":100}").status == 200
+        let customer = std.json.decode<Customer>(create(url, clerk.token, "/customers", "{\"name\":\"Caio\"}").body)?
 
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
         provide { sql.pg.Pooled(pool), SignedIn(User { id: clerk.id, name: "Bia", role: UserRole.Clerk, active: true }) } {
-            assert Product.find(product.id)?.stock == 93 && Product.find(scarce.id)?.stock == 1
-            assert Event.count(EventFilter { order_id: .Some(first.id) })? == 1
-
-            // A refused action undoes its side effects and leaves its key free.
-            let second = std.json.decode<Order>(won[1].body)?
-            let cancel = "/orders/${second.id}/cancel"
-            assert send(url, clerk.token, post(cancel, "x", "{\"reason\":\"refuse me\"}")).status == 409
-            assert Order.find(second.id)?.status == OrderStatus.Open && Product.find(product.id)?.stock == 93
-            assert Event.count(EventFilter { order_id: .Some(second.id) })? == 0
-            assert send(url, clerk.token, post(cancel, "x", "{\"reason\":\"late\"}")).status == 200
-            assert send(url, clerk.token, post(cancel, "x", "{\"reason\":\"late\"}")).status == 200
-            assert Product.find(product.id)?.stock == 95
-            assert Event.list(EventFilter { order_id: .Some(second.id) })?[0].text == "late"
-
-            // The limit also stops a rule that saves a row back into the count.
-            for n in ["again", "more"] {
-                assert send(url, clerk.token, post("/orders", n, order_of(customer.id, product.id, 1))).status == 201
-            }
+            let first = Order.create(NewOrder { customer_id: customer.id, product_id: product.id, quantity: 2 })?
+            let second = Order.create(NewOrder { customer_id: customer.id, product_id: product.id, quantity: 1 })?
+            assert Product.find(product.id)?.stock == 97
+            assert Order.lock(first.id)? == first
+            // A rule may not save a row back past the limit.
+            let closed = Order.save(Order { status: OrderStatus.Cancelled, ..second.clone() })?
+            assert closed.status == OrderStatus.Cancelled
+            for _ in 0..2 { let _ = Order.create(NewOrder { customer_id: customer.id, product_id: product.id, quantity: 1 })? }
             let open = OrderFilter { customer_id: .Some(customer.id), status: .Some(OrderStatus.Open) }
             assert Order.count(open)? == 3 && Order.list(open)?.len() == 3
-            assert (try Order.save(Order { status: OrderStatus.Open, ..Order.find(second.id)? })).err() == .Some(Refused.Conflict)
+            // Last for orders: outside a transaction the refused write stays.
+            assert (try Order.save(Order { status: OrderStatus.Open, ..closed })).err() == .Some(Refused.Conflict)
 
             // A stale copy never overwrites, and add_ stays inside min.
             let stale = Product.find(product.id)?
@@ -106,6 +45,7 @@ test "shop rules hold under concurrency" {
             assert (try Product.save(stale)).err() == .Some(Refused.Conflict)
             assert fresh.name == "blue pen" && (try Product.add_stock(product.id, -1000)).err() == .Some(Refused.Conflict)
             assert (try Product.save(Product { stock: -1, ..fresh })).err() == .Some(Refused.Invalid)
+            let _ = Event.create(NewEvent { order_id: first.id, text: "kept" })?
         }
         // A rule may lock a row that a new order already references: otherwise two such orders deadlock.
         let other = sql.pg.Pool.open_url(url)?
@@ -125,11 +65,10 @@ test "shop rules hold under concurrency" {
         provide { sql.pg.Pooled(other) } { sql.Db.rollback(inserting)? }
         // Another user's rows do not exist for the helpers.
         provide { sql.pg.Pooled(pool), SignedIn(User { id: ana.id, name: "Ana", role: UserRole.Manager, active: true }) } {
-            assert (try Order.find(first.id)).err() == .Some(Refused.Conflict)
-            assert (try Order.lock(first.id)).err() == .Some(Refused.Conflict)
+            assert (try Order.find(1)).err() == .Some(Refused.Conflict)
+            assert (try Order.lock(1)).err() == .Some(Refused.Conflict)
             assert Order.count(OrderFilter { customer_id: .Some(customer.id) })? == 0
-            assert Event.list(EventFilter { order_id: .Some(first.id) })?.is_empty()
+            assert Event.list(EventFilter {})?.is_empty()
         }
-        assert send(url, ana.token, post("/orders/${first.id}/cancel", "z", "{\"reason\":\"not mine\"}")).status == 404
     }
 }
