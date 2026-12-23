@@ -585,9 +585,10 @@ pub fn %P%.find(id: i64) -> %P% needs { %needs% } fails { Refused } {
     found ?? fail Refused.Conflict
 }
 
-/// Like find, and nobody else can change the row until this request ends.
+/// Like find, and nobody else can change or delete the row until this request ends.
+/// NO KEY: a foreign key's lock on the row does not conflict, so two requests that insert a child and then lock the parent do not deadlock.
 pub fn %P%.lock(id: i64) -> %P% needs { %needs% } fails { Refused } {
-    let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope% FOR UPDATE".query_opt<%P%>())?
+    let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope% FOR NO KEY UPDATE".query_opt<%P%>())?
     found ?? fail Refused.Conflict
 }
 

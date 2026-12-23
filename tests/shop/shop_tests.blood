@@ -104,6 +104,22 @@ test "shop rules hold under concurrency" {
             assert fresh.name == "blue pen" && (try Product.add_stock(product.id, -1000)).err() == .Some(Refused.Conflict)
             assert (try Product.save(Product { stock: -1, ..fresh })).err() == .Some(Refused.Invalid)
         }
+        // A rule may lock a row that a new order already references: otherwise two such orders deadlock.
+        let other = sql.pg.Pool.open_url(url)?
+        defer other.close()
+        let inserting = provide { sql.pg.Pooled(other) } { sql.Db.begin(.Immediate)? }
+        provide { sql.pg.Pooled(other), sql.InTx(inserting) } {
+            let _ = sql"INSERT INTO orders(owner_id, customer_id, product_id, quantity, total_cents) VALUES(${clerk.id}, ${customer.id}, ${product.id}, 1, 1)".exec()?
+        }
+        provide { sql.pg.Pooled(pool) } {
+            let locking = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(locking) } {
+                let _ = sql"SET LOCAL lock_timeout = '2s'".exec()?
+                assert (try Product.lock(product.id)).is_ok()
+            }
+            sql.Db.rollback(locking)?
+        }
+        provide { sql.pg.Pooled(other) } { sql.Db.rollback(inserting)? }
         // Another user's rows do not exist for the helpers.
         provide { sql.pg.Pooled(pool), SignedIn(User { id: ana.id, name: "Ana", role: UserRole.Manager, active: true }) } {
             assert (try Order.find(first.id)).err() == .Some(Refused.Conflict)
