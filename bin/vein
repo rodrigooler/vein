@@ -456,6 +456,11 @@ fn caller(got: Option<str>) -> Option<User> needs { sql.Db } fails { Refused } {
     db(try sql"SELECT ${cols_user()} FROM users WHERE token_hash = ${token_hash(token)}".query_opt<User>())?
 }
 
+/// No proxy or browser may keep a copy of a token.
+fn shown_once(move user: UserToken) -> http.With<UserToken> {
+    http.With.created(user).with_header("Cache-Control", "no-store")
+}
+
 fn new_token() -> str needs { std.sys.Random } fails { Refused } {
     let random = (try std.sys.Random.bytes(32)).ok() ?? fail Refused.Unavailable
     std.enc.hex_str(random)
@@ -484,11 +489,11 @@ pub service Users {
 
     @http.post(path: "/", status: 201)
     @http.body(input)
-    fn create(input: NewUser) -> UserToken fails { Refused }
+    fn create(input: NewUser) -> http.With<UserToken> fails { Refused }
 
     /// Replaces the token: the old one stops working.
     @http.post(path: "/{id}/token", status: 201)
-    fn renew(id: i64) -> UserToken fails { std.NotFound, Refused }
+    fn renew(id: i64) -> http.With<UserToken> fails { std.NotFound, Refused }
 
     @http.delete(path: "/{id}/token")
     fn revoke(id: i64) -> User fails { std.NotFound, Refused }
@@ -496,17 +501,17 @@ pub service Users {
 
 pub layer UsersSql: Users needs { sql.Db, std.sys.Random } {
 %list%
-    fn create(input: NewUser) -> UserToken fails { Refused } {
+    fn create(input: NewUser) -> http.With<UserToken> fails { Refused } {
     %checks%        let token = new_token()?
         let user = db(try sql"INSERT INTO users(name, role, token_hash) VALUES(${input.name}, ${sql.bind(input.role)}, ${token_hash(token)}) RETURNING ${cols_user()}".returning_one<User>())?
-        UserToken { id: user.id, token }
+        shown_once(UserToken { id: user.id, token })
     }
 
-    fn renew(id: i64) -> UserToken fails { std.NotFound, Refused } {
+    fn renew(id: i64) -> http.With<UserToken> fails { std.NotFound, Refused } {
         let token = new_token()?
         let found = db(try sql"UPDATE users SET token_hash = ${token_hash(token)}, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_user()}".returning_opt<User>())?
         let user = found ?? fail std.NotFound {}
-        UserToken { id: user.id, token }
+        shown_once(UserToken { id: user.id, token })
     }
 
     fn revoke(id: i64) -> User fails { std.NotFound, Refused } {
@@ -810,10 +815,13 @@ def users_section(r, roles, layers):
     def admin(method, target, body=""):
         return f'http.call_req(http.TestReq.{method}("{target}").bearer("test-key"){body})'
 
+    no_store, q = '.header("Cache-Control") == .Some("no-store")', '"'
     page = admin("get", "/users?limit=1&after=${me.id - 1}") + ".json<Page<User>>()?.items[0]"
     lines += [f"assert {admin('post', '/users', body)}.status == 422" for body in (
         f'.json(NewUser {{ name: " ", role: UserRole.{pascal(reader)} }})', """.body_json("{\\"name\\":\\"x\\",\\"role\\":\\"nobody\\"}")""")]
-    lines += [f"assert {page}.active", f"let renewed = {admin('post', '/users/${me.id}/token')}.json<UserToken>()?",
+    lines += [f"assert {admin('post', '/users', f'.json(NewUser {{ name: {q}x{q}, role: UserRole.{pascal(reader)} }})')}{no_store}",
+              f"assert {page}.active", f"let renewal = {admin('post', '/users/${me.id}/token')}",
+              f"assert renewal{no_store}", "let renewed = renewal.json<UserToken>()?",
               f"assert {door('me.token')} == 401 && {door('renewed.token')} == 200",
               f"assert {admin('delete', '/users/${me.id}/token')}.status == 200",
               f"assert {door('renewed.token')} == 401 && !{page}.active",
