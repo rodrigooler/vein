@@ -2212,6 +2212,7 @@ def selftest():
 
 USAGE = "usage: bin/vein [check | dev | dev stop | new <dir> | selftest]"
 BLOOD = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
+DEV_TTL, DEV_RENEW_SECONDS = "2h", 600
 # What "new" copies. Only the framework repository has them.
 TEMPLATE = ("package.blood", "package.lock", ".gitignore", ".gitattributes", "vein.spec", "AGENTS.md")
 
@@ -2245,21 +2246,21 @@ def generate():
     return written
 
 
-def kill_group(process):
+def kill_group(group, reap=lambda: None):
     """"blood run" and "blood test" start children that outlive them when only the parent is killed."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for _ in range(50):
-            process.poll()
+            reap()
             try:
-                os.killpg(process.pid, sig)
+                os.killpg(group, sig)
             except (ProcessLookupError, PermissionError):
                 return
             sig = 0
             time.sleep(0.05)
 
 
-def start(command, env=None):
-    return subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+def start(command, env=None, keep=()):
+    return subprocess.Popen(command, cwd=ROOT, env=env, pass_fds=keep, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace", start_new_session=True)
 
 
@@ -2269,7 +2270,7 @@ def run(command, env=None):
     try:
         output = process.communicate()[0]
     finally:
-        kill_group(process)
+        kill_group(process.pid, process.poll)
     return process.returncode, output
 
 
@@ -2280,10 +2281,17 @@ def pgboxdb(*args):
     return done.stdout.strip()
 
 
+def database_name(kind):
+    return f"vein_{kind}_{os.getpid()}_{os.urandom(3).hex()}"
+
+
+def drop(name):
+    subprocess.run(["pgboxdb", "drop", name, "--force"], capture_output=True, start_new_session=True)
+
+
 @contextlib.contextmanager
-def database(kind, ttl):
+def database(name, ttl):
     """A throwaway database -> its URL. The URL holds a password: it goes to children by environment only."""
-    name = f"vein_{kind}_{os.getpid()}_{os.urandom(3).hex()}"
     pgboxdb("start")
     try:
         pgboxdb("create", name, "--ttl", ttl)
@@ -2291,7 +2299,7 @@ def database(kind, ttl):
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
-        subprocess.run(["pgboxdb", "drop", name], capture_output=True, start_new_session=True)
+        drop(name)
 
 
 def redact(text, url=None):
@@ -2355,7 +2363,7 @@ def test_runs():
 def check_app():
     generate()
     typecheck()
-    with database("check", "1h") as url:
+    with database(database_name("check"), "1h") as url:
         env = {**os.environ, "DATABASE_URL": url, "BLOOD_NO_VERDICT_CACHE": "1"}
         for args in test_runs():
             code, output = run([BLOOD, "test", "--show-output", *args], env)
@@ -2386,10 +2394,35 @@ def state_dir():
     return path
 
 
-def serve(url, env):
+def clean_leftovers():
+    """Removes what a "dev" killed with -9 left: its server, database and key. The caller holds dev.pid."""
+    record = state_dir() / "dev.json"
+    if not record.exists():
+        return
+    left = json.loads(record.read_text())
+    with (ROOT / ".vein/server.lock").open("a") as alive:
+        try:
+            fcntl.flock(alive, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Only this app's server inherits the lock: while it is held, the recorded group id cannot belong to anything else.
+            if "group" in left:
+                kill_group(left["group"])
+    drop(left["database"])
+    (ROOT / ".vein/api_key").unlink(missing_ok=True)
+    record.unlink()
+    print("vein dev: removed what a killed run left behind", flush=True)
+
+
+def serve(url, env, name):
     """Runs the server until it stops by itself or a signal arrives."""
     port = free_port()
-    server = start([BLOOD, "run"], {**env, "DATABASE_URL": url, "PORT": str(port)})
+    with (ROOT / ".vein/server.lock").open("a") as alive:
+        try:
+            fcntl.flock(alive, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("vein dev: a server of this app is still running and has no record: stop it by hand")
+        server = start([BLOOD, "run"], {**env, "DATABASE_URL": url, "PORT": str(port)}, keep=[alive.fileno()])
+    (ROOT / ".vein/dev.json").write_text(json.dumps({"database": name, "group": server.pid}))
     tail, ready = collections.deque(maxlen=40), threading.Event()
 
     def drain():
@@ -2410,12 +2443,17 @@ def serve(url, env):
             print(f"http://localhost:{port}", flush=True)
             if "API_KEY" in env:
                 print(f"API_KEY is in {ROOT / '.vein/api_key'}", flush=True)
-            server.wait()
+        while listening and server.poll() is None:
+            try:
+                server.wait(DEV_RENEW_SECONDS)
+            except subprocess.TimeoutExpired:
+                # The TTL only collects what a kill left; a running session pushes it forward.
+                subprocess.run(["pgboxdb", "ttl", name, DEV_TTL], capture_output=True, start_new_session=True)
         reader.join(1)
         print(f"vein dev: the server stopped\n{redact(''.join(tail), url).strip()}", file=sys.stderr)
         return 1
     finally:
-        kill_group(server)
+        kill_group(server.pid, server.poll)
 
 
 def dev():
@@ -2427,19 +2465,23 @@ def dev():
     lock.truncate(0)
     lock.write(str(os.getpid()))
     lock.flush()
+    clean_leftovers()
     generate()
     typecheck()
     key_file, env = ROOT / ".vein/api_key", dict(os.environ)
+    name, record = database_name("dev"), ROOT / ".vein/dev.json"
     try:
         if 'env.var("api_key")' in (ROOT / "main.blood").read_text().lower():
             env["API_KEY"] = os.urandom(32).hex()
             key_file.unlink(missing_ok=True)
             with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
                 f.write(env["API_KEY"])
-        with database("dev", "12h") as url:
-            return serve(url, env)
+        record.write_text(json.dumps({"database": name}))
+        with database(name, DEV_TTL) as url:
+            return serve(url, env, name)
     finally:
         key_file.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
 
 
 def dev_stop():
@@ -2453,6 +2495,7 @@ def dev_stop():
                     os.kill(int(lock.read()), signal.SIGTERM)
                 time.sleep(0.1)
             else:
+                clean_leftovers()
                 print("vein dev: stopped" if attempt else "vein dev: not running")
                 return 0
     sys.exit("vein dev: it did not stop in 30 seconds")
