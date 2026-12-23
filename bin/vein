@@ -1256,7 +1256,7 @@ fn give_up(message: str) needs { std.sys.Stdio, std.sys.Process } {
     std.sys.Process.exit(1)
 }
 
-pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConflict } {
+pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
 %key%        let port = (try std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080")).ok() ?? 0
@@ -1268,13 +1268,59 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
             fail std.NotFound {}
         }
         defer pool.close()
-        provide { sql.pg.Pooled(pool), %layers%, Api.App%wrap% } {
+        provide { sql.pg.Pooled(pool) } {
             // The pool connects on the first query.
             if (try sql"SELECT 1::bigint".scalar<i64>()).is_err() { give_up(unreachable) }
-%migrate%            std.sys.Stdio.eprintln("http://localhost:${port}")
-            try { %serve%? } catch { _ => give_up("cannot listen on port ${port}: is it in use? Set PORT to another number") }
+%migrate%        }
+        let Result.Ok(listener) = (try http.listen(port.to_u16())) else {
+            give_up("cannot listen on port ${port}: is it in use? Set PORT to another number")
+            fail std.NotFound {}
+        }
+        defer { std.sys.Net.close(move listener) ?? () }
+        std.sys.Stdio.eprintln("http://localhost:${port}")
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, sql.pg.Pooled(pool)%once% } {
+            // Shed nothing: the server already refuses connections past its own limit.
+            let limits = http.OffloadOptions { max_in_flight: http.ServeOptions {}.max_conns }
+            let workers = http.WorkerPool.new(http.WorkerConfig { offload: limits, workers: std.num.min<u64>(%workers%, http.WorkerPool.max_workers()) })?
+            defer workers.release()
+            let routes = provide { %layers%, Api.App%wrap% } { http.compile_app()? }
+            scope {
+                provide { VeinWorker(pool, routes%key_arg%%env_arg%), http.SseHub.None } {
+                    let running = fork { workers.run() }
+                    defer std.tasks.Task.join_ok<()>(move running)
+                    defer workers.close()
+                    provide { VeinDoor(pool, routes%key_arg%), http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(workers) } {
+                        http.serve_exchange_on(listener, http.ServeOptions {%config%})?
+                    }
+                }
+            }
         }
     }
+}
+
+/// Accepts, reads and writes for every connection on one thread, and hands each request to a worker: no query or password hash holds the others.
+layer VeinDoor(pool: sql.pg.Pool, routes: http.Router%key_param%): http.Exchange%fn_needs% {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for method in [http.Method.Get, .Post, .Put, .Delete, .Patch, .Options, .Head, .Trace, .Connect, .Query] {
+            b.add_with_plan(method, "/*path", id, http.BodyPlan.Worker {})?
+            id += 1
+        }
+    }
+    // Only a path that no pattern accepts, such as /a%00, is answered here: the app still sees it.
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(vein_answer(pool, routes, mut req%key_arg%))
+    }
+}
+
+layer VeinWorker(pool: sql.pg.Pool, routes: http.Router%key_param%%env_param%): http.WorkerHandler%needs% {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(%with_env%)
+    }
+}
+
+fn vein_answer(pool: sql.pg.Pool, routes: http.Router, mut req: http.Request%key_param%) -> http.Response%fn_needs% {
+    provide { sql.pg.Pooled(pool), %layers%, Api.App%wrap% } { http.dispatch(routes, mut req) }
 }
 '''
 
@@ -2126,7 +2172,9 @@ def plan(spec, lock, files):
     auth = any(r["auth"] for r in users + resources)
     # With users or authenticate, each request provides its own Caller and resource layer.
     shared = users or ([] if hook else resources)
-    layers = "".join(f"{r['S']}Sql, " for r in shared) + "".join(f"{S}Once, " for S in shared_state) + "ApiLive"
+    once_layers = "".join(f"{S}Once, " for S in shared_state)
+    per_request = "".join(f"{r['S']}Sql, " for r in shared) + "ApiLive"
+    layers = once_layers + per_request
     wrap = ", AppAround" * bool(around)
     guard = "        if !has_key(r.bearer(), key) { return unauthorized() }\n"
 
@@ -2171,9 +2219,16 @@ def plan(spec, lock, files):
     out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap)
     out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file()
     migrate_steps = MAIN_FILES * bool(scripts) + "                let _ = sql.migrate(migrations())?\n" * bool(new["migrations"])
-    sized = any(re.search(r"^\s*(?:pub\s+)?const\s+MAX_BODY\s*:\s*u64\b", text, re.M) for text in production.values())
-    serve = "http.serve_with(port.to_u16(), http.ServeOptions { config: http.Config { max_body: MAX_BODY } }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })" if sized else "http.serve(port.to_u16())"
-    out["gen/main.blood"] = HEAD + fill(MAIN, serve=serve, layers=layers + "(key)" * auth, wrap=wrap, key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
+    def says(name):
+        return any(re.search(rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*u64\b", text, re.M) for text in production.values())
+
+    held = shared_state + sorted({*NET.split(", "), *outside})
+    # A worker cannot share Env: each request gets a copy of the variables.
+    env, one = "std.sys.Env" in outside, f"vein_answer(pool, routes, mut req{', key' * auth})"
+    out["gen/main.blood"] = HEAD + fill(
+        MAIN, with_env=f"provide {{ std.sys.Env.Fixed(vars.clone()) }} {{ {one} }}" if env else one, env_param=", vars: std.sys.EnvMap" * env, env_arg=", std.sys.Env.snapshot()" * env, config=" config: http.Config { max_body: MAX_BODY } " * says("MAX_BODY"), workers="WORKERS" if says("WORKERS") else "sql.pg.DEFAULT_MAX_SIZE", layers=per_request + "(key)" * auth, wrap=wrap, key_arg=", key" * auth, key_param=", key: str" * auth,
+        once="".join(f", {S}Once" for S in shared_state), needs=f" needs {{ {', '.join(n for n in held if n != 'std.sys.Env')} }}", fn_needs=f" needs {{ {', '.join(held)} }}",
+        key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
     if scripts:
         out["gen/migrations.blood"] += sql_files_file(scripts)
     if taken:
@@ -2624,11 +2679,12 @@ pub struct Company { name: str }
     around = {**hooked, "around.blood": "pub layer HitsOnce: Hits { }\npub layer AppAround: http.App needs { http.App, Hits, std.sys.Random } { .. }"}
     wrapped = run(base, around)
     for path in ("gen/main.blood", "gen/world_tests.blood"):
-        assert "HitsOnce, ApiLive, Api.App, AppAround }" in wrapped[path]
+        assert "HitsOnce" in wrapped[path] and "ApiLive, Api.App, AppAround }" in wrapped[path]
     assert "Hits" not in wrapped["gen/app.blood"] and "sql.Db, Hits, std.sys.Clock }" in run(base, {**around, "auth.blood": hooked["auth.blood"].replace("sql.Db,", "sql.Db, Hits,")})["gen/app.blood"]
     assert '!= "off"' in mine["gen/main.blood"]
     sized = run(base, {"limits.blood": "const MAX_BODY: u64 = 2000000"})["gen/main.blood"]
     assert "max_body: MAX_BODY" in sized and "MAX_BODY" not in mine["gen/main.blood"] and "MAX_BODY" not in run(base, {"limits_tests.blood": "const MAX_BODY: u64 = 1"})["gen/main.blood"]
+    assert "min<u64>(WORKERS," in run(base, {"limits.blood": "const WORKERS: u64 = 32"})["gen/main.blood"] and "min<u64>(sql.pg.DEFAULT_MAX_SIZE," in mine["gen/main.blood"]
     for text in ("pub layer AppAround: http.App needs { sql.Db } { .. }", "pub layer AppAround: http.App needs { http.App, Lost } { .. }", "pub layer AOnce: A needs { Caller } { }", around["around.blood"] + "\npub layer AppAround: http.App needs { http.App } { .. }"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
     kept = run(base, {"migrations/1.sql": "CREATE TABLE idempotency_keys(id INT)"})

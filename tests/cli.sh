@@ -186,6 +186,23 @@ one_line "no authenticate"
 sed 's/HelloLive/HelloPublic/' hello.blood >hello.tmp && mv hello.tmp hello.blood
 want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
 want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+# A slow query holds only its own request: one at a time, 8 of 0.5 s take 4 s.
+sed 's/SELECT id FROM idempotency_keys/SELECT 7::bigint FROM (SELECT pg_sleep(0.5)) s/' hello.blood >hello.tmp && mv hello.tmp hello.blood
+want 0 "" "$vein" dev stop
+"$vein" dev >dev.log 2>&1 &
+dev=$!
+for _ in $(seq 600); do url="$(grep -m1 '^http://' dev.log)" && break; sleep 0.1; done
+out="$(python3 - "$url" <<'EOF'
+import concurrent.futures, sys, time, urllib.request
+ask = lambda _: urllib.request.urlopen(urllib.request.Request(sys.argv[1] + "/v1/hello-world/ana", method="PATCH")).status
+start = time.monotonic()
+with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    codes = list(pool.map(ask, range(8)))
+print("parallel" if codes == [200] * 8 and time.monotonic() - start < 2 else f"{codes} in {time.monotonic() - start:.1f} s")
+EOF
+)"
+[ "$out" = parallel ] || bad "8 slow requests at once"
+"$vein" dev stop >/dev/null 2>&1; wait $dev 2>/dev/null
 cd "$tmp/app"
 
 # kill -9 cannot be trapped: the next "dev stop" or "dev" removes what stayed.
