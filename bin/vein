@@ -1272,7 +1272,7 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
             // The pool connects on the first query.
             if (try sql"SELECT 1::bigint".scalar<i64>()).is_err() { give_up(unreachable) }
 %migrate%            std.sys.Stdio.eprintln("http://localhost:${port}")
-            try { http.serve(port.to_u16())? } catch { _ => give_up("cannot listen on port ${port}: is it in use? Set PORT to another number") }
+            try { %serve%? } catch { _ => give_up("cannot listen on port ${port}: is it in use? Set PORT to another number") }
         }
     }
 }
@@ -2171,7 +2171,9 @@ def plan(spec, lock, files):
     out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap)
     out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file()
     migrate_steps = MAIN_FILES * bool(scripts) + "                let _ = sql.migrate(migrations())?\n" * bool(new["migrations"])
-    out["gen/main.blood"] = HEAD + fill(MAIN, layers=layers + "(key)" * auth, wrap=wrap, key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
+    sized = any(re.search(r"^\s*(?:pub\s+)?const\s+MAX_BODY\s*:\s*u64\b", text, re.M) for text in production.values())
+    serve = "http.serve_with(port.to_u16(), http.ServeOptions { config: http.Config { max_body: MAX_BODY } }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })" if sized else "http.serve(port.to_u16())"
+    out["gen/main.blood"] = HEAD + fill(MAIN, serve=serve, layers=layers + "(key)" * auth, wrap=wrap, key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
     if scripts:
         out["gen/migrations.blood"] += sql_files_file(scripts)
     if taken:
@@ -2625,6 +2627,8 @@ pub struct Company { name: str }
         assert "HitsOnce, ApiLive, Api.App, AppAround }" in wrapped[path]
     assert "Hits" not in wrapped["gen/app.blood"] and "sql.Db, Hits, std.sys.Clock }" in run(base, {**around, "auth.blood": hooked["auth.blood"].replace("sql.Db,", "sql.Db, Hits,")})["gen/app.blood"]
     assert '!= "off"' in mine["gen/main.blood"]
+    sized = run(base, {"limits.blood": "const MAX_BODY: u64 = 2000000"})["gen/main.blood"]
+    assert "max_body: MAX_BODY" in sized and "MAX_BODY" not in mine["gen/main.blood"] and "MAX_BODY" not in run(base, {"limits_tests.blood": "const MAX_BODY: u64 = 1"})["gen/main.blood"]
     for text in ("pub layer AppAround: http.App needs { sql.Db } { .. }", "pub layer AppAround: http.App needs { http.App, Lost } { .. }", "pub layer AOnce: A needs { Caller } { }", around["around.blood"] + "\npub layer AppAround: http.App needs { http.App } { .. }"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
     kept = run(base, {"migrations/1.sql": "CREATE TABLE idempotency_keys(id INT)"})

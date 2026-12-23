@@ -73,6 +73,8 @@ pub layer AppAround: http.App needs { http.App } {
 }
 ```
 
+**Bodies over 1 MiB**: the server answers 413 past 1 MiB before `AppAround` sees the request. `const MAX_BODY: u64 = 20000000` in any of your files moves that; keep it as low as the largest route needs, since a body is held in memory.
+
 **State that requests share** (a rate limiter, a cache): `pub shareable service Hits { fn next() -> u64 }` with `pub layer HitsOnce: Hits { let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64) ... }`. The server makes it once; `Live`, `Public`, `authenticate` and `AppAround` may need `Hits`. Use `Atomic` or `Mutex`: requests run at the same time. Each process has its own, and in a scenario so has each request.
 
 ## Run
