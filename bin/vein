@@ -1889,10 +1889,11 @@ def plan(spec, lock, files):
         spec = "\n".join(lines)
     resources, roles = parse(spec, where)
     users = [users_table(roles)] if roles else []
-    current = files.get("gen/migrations.blood")
-    # A shorter emitted file is a run that stopped halfway; anything else was edited.
-    need(current is None or current in [migrations_file(lock["migrations"][:n]) for n in range(len(lock["migrations"]) + 1)],
-         "gen/migrations.blood and vein.lock disagree: one was edited or lost. Restore both")
+    # vein.lock is in git and gen/ is not: another branch may bring other migrations, but one that ran here must stay as it was.
+    generated = {m[1]: m[2] for m in re.finditer(r'name: "(.*)",\n\s*up: "(.*)",', files.get("gen/migrations.blood", ""))}
+    need(lock["migrations"] or not generated, "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
+    for m in lock["migrations"]:
+        need(generated.get(m["name"], m["up"]) == m["up"], f"vein.lock changed {m['name']}, which already ran here: restore it from git. If another branch brought it, rm -rf gen")
     new = migrate(users + resources, lock)
     attach_rules(resources, {path: text for path, text in sorted(files.items()) if path.endswith(".blood") and not path.startswith("gen/")})
     auth = any(r["auth"] for r in users + resources)
@@ -1935,7 +1936,7 @@ WORLD = '''
 pub struct TestCall { method: str, path: str, body: str = "", key: str = "", user: i64 = 0 }
 
 @derive(Eq, Show)
-pub struct TestAnswer { status: u16, body: str }
+pub struct TestAnswer { status: u16, body: str, why: str = "" }
 
 pub service Scene { fn url() -> str }
 
@@ -1982,7 +1983,9 @@ fn scene_send(url: str, call: TestCall) -> TestAnswer needs { %net% } {
         if !call.key.is_empty() { req = req.header("Idempotency-Key", call.key) }
         if !call.body.is_empty() { req = req.body_json(call.body) }
         let res = http.call_req(req)
-        TestAnswer { status: res.status, body: (try res.body_text()).ok() ?? "" }
+        let why = ""
+        if res.status == 500 && sql.pg.Pg.last_server_error() is .Some(e) { why = " because of SQL: ${e.message}" }
+        TestAnswer { status: res.status, body: (try res.body_text()).ok() ?? "", why: why }
     }
 }
 
@@ -1991,7 +1994,7 @@ fn scene_all(calls: Vec<TestCall>) -> Vec<TestAnswer> needs { TestWorld } {
     let keyed: Vec<TestCall> = []
     for c in calls { keyed.push(if c.key.is_empty() && c.method == "POST" { TestCall { key: "scene-${scene_next()}", ..c.clone() } } else { c.clone() }) }
     let answers = std.tasks.par_map(keyed, |c| scene_send(url, c))
-    for i in 0..answers.len() { std.sys.Stdio.eprintln("VEIN-SAW ${keyed[i].method} ${keyed[i].path} ${keyed[i].body} answered ${answers[i].status} ${answers[i].body}") }
+    for i in 0..answers.len() { std.sys.Stdio.eprintln("VEIN-SAW ${keyed[i].method} ${keyed[i].path} ${keyed[i].body} answered ${answers[i].status} ${answers[i].body}${answers[i].why}") }
     answers
 }
 
@@ -2224,7 +2227,9 @@ def selftest():
     for spec in (more.replace("  sku str unique\n", ""), base, more.replace("sku str", "sku int"), more.replace("open,paid", "open"),
                  more.replace("max=200", "max=200 unique"), more.replace("sku str unique", "sku str unique\n  extra int required")):
         assert refused(spec, two), f"unsafe change accepted: {spec}"
-    assert refused(more, {**two, "gen/migrations.blood": two["gen/migrations.blood"].replace("sku", "skv")}), "edited migration accepted"
+    assert refused(more, {**two, "vein.lock": two["vein.lock"].replace("COLUMN sku", "COLUMN skv")}), "edited migration accepted"
+    assert refused(more, {**two, "vein.lock": json.dumps(empty)}), "lost vein.lock accepted"
+    assert run(base, {**two, "vein.lock": one["vein.lock"]})["gen/migrations.blood"] == one["gen/migrations.blood"], "stuck after going back to an older branch"
     assert refused(more, {k: v for k, v in two.items() if k != "vein.lock"}), "lost lock accepted"
 
     for line in ('x" str', "x;drop str", "X str", "é str", "order str", "self str", "id int", "x str max=1;", "x str max=${y}", "x str max=1 max=2",

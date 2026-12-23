@@ -70,7 +70,23 @@ scenario 'assert TestItem { name: "pen" }.call().times(3) == "3x201"'
 want 1 '"1x201 2x409" != "3x201"' "$vein" check
 scenario 'assert i.now().stok == 0'
 want 1 "scenarios_tests.blood:7" "$vein" check
+scenario 'assert i.http_take().status() == 409'
+cp rules/item.blood "$tmp/item.blood"
+printf 'namespace app\n\npub fn Item.before_take(_old: Item) needs { sql.Db } fails { Refused } {\n    let _ = db(try sql"SELECT nope FROM items".scalar<i64>())?\n}\n' >rules/item.blood
+want 1 'because of SQL: column "nope" does not exist' "$vein" check
+mv "$tmp/item.blood" rules/item.blood
 rm scenarios_tests.blood
+
+# gen/ is not in git: it follows vein.lock from branch to branch.
+commit() { git add -A && git -c user.name=t -c user.email=t@example.com commit -qm "$1"; }
+commit base; main="$(git branch --show-current)"; git checkout -q -b more
+sed 's/^    @Table(min: 0) stock/    note: Option<str>,\n&/' model.blood >model.tmp && mv model.tmp model.blood
+want 0 "vein check: ok" "$vein" check
+grep -q note gen/migrations.blood || bad "the new field has no migration"
+commit more; git checkout -q "$main"
+want 0 "vein check: ok" "$vein" check
+grep -q note gen/migrations.blood && bad "gen/ kept the migration of another branch"
+[ -z "$(git status --short)" ] || { out="$(git status --short)"; bad "a check after a branch switch changed files in git"; }
 
 # The server of an app, without a database and on a taken port. The URL goes by environment only.
 want 0 "" "$vein"
