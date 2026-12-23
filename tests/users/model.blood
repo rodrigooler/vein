@@ -3,7 +3,7 @@ namespace app.model
 
 pub enum UserRole { Clerk, Manager }
 
-@derive(Table) @Table(read: "any", write: "manager")
+@derive(Table) @Table(read: "any", write: "manager", key: false)
 pub struct Product {
     @Table(unique: true) sku: str,
     price_cents: i64,

@@ -132,18 +132,18 @@ def parse_resource(words, roles):
     for word in words[3:]:
         key, eq, value = word.partition("=")
         need(key not in options, f"{key!r} repeats")
-        need(word in ("auth", "owner") or eq and key in ("read", "write", "create", "update", "delete"),
+        need(word in ("auth", "owner", "key", "key=false") or eq and key in ("read", "write", "create", "update", "delete"),
              f"bad option {word!r}: use auth, or with a roles line: owner, read=, write=, create=, update=, delete=")
         options[key] = value.split(",")
-        need(not eq or value == "any" or set(options[key]) <= set(roles), f"{word!r}: use any, or roles of enum UserRole")
+        need(not eq or key == "key" or value == "any" or set(options[key]) <= set(roles), f"{word!r}: use any, or roles of enum UserRole")
     if roles:
         need("auth" not in options, "with UserRole every table needs a user: drop auth")
     else:
-        need(not options.keys() - {"auth"}, "owner, read, write and the like need an enum UserRole in the model")
+        need(not options.keys() - {"auth", "key"}, "owner, read, write and the like need an enum UserRole in the model")
     access = {op: options.get(op, options.get("write") if op != "read" else None) for op in ("read", "create", "update", "delete")}
     missing = [op for op, who in access.items() if roles and not who]
     need(not missing, f'say who may {", ".join(missing)}: read: "any", write: "{roles[0] if roles else ""}"')
-    return {"name": name, "table": table, "P": pascal(name), "S": pascal(table), "auth": "auth" in options, "owner": "owner" in options,
+    return {"name": name, "table": table, "P": pascal(name), "S": pascal(table), "auth": "auth" in options, "owner": "owner" in options, "key": options["key"] == [""] if "key" in options else None,
             "access": {op: [] if who == ["any"] else who for op, who in access.items()}, "fields": [], "actions": [], "freeze": [], "limits": [], "checks": []}
 
 
@@ -299,7 +299,7 @@ def parse(text, where=None):
 
 # What app.model needs to compile. The compiler checks names and types, bin/vein reads the values.
 MODEL = '''
-/// On the struct: table, auth, owner, read, create, update, delete, write, freeze, limit, check. On a field: unique, filter, computed, min, max.
+/// On the struct: table, auth, owner, key, read, create, update, delete, write, freeze, limit, check. On a field: unique, filter, computed, min, max.
 pub struct TableAttrs {
 %table%}
 
@@ -334,7 +334,7 @@ pub trait Table { fn marker() -> bool }
 pub trait Action { fn marker() -> bool }
 '''
 ON_FIELD = {"unique": "bool", "filter": "bool", "computed": "bool", "min": "i64", "max": "i64"}
-ON_TABLE = {"table": "str", "auth": "bool", "owner": "bool", **dict.fromkeys(("read", "create", "update", "delete", "write", "freeze", "limit", "check"), "str")}
+ON_TABLE = {"table": "str", "auth": "bool", "owner": "bool", "key": "bool", **dict.fromkeys(("read", "create", "update", "delete", "write", "freeze", "limit", "check"), "str")}
 ON_ACTION = {"roles": "str", "change": "str"}
 SCALARS = {"str": "str", "i64": "int", "bool": "bool", "Date": "date", "Timestamp": "timestamp"}
 MODEL_TOKEN = re.compile(r'//[^\n]*|("(?:[^"\\\n]|\\.)*"|[A-Za-z_]\w*|-?[0-9][0-9_]*|[^\w\s])')
@@ -439,7 +439,7 @@ def settings(attributes, trait, known, at):
     for key, value in args.items():
         need(key in known, f"{at}: {key} does not go here. Here @{trait} takes: {', '.join(known)}")
         need(value is not None and (known[key] != "bool" or value in ("true", "false")), f"{at}: write {key}: {'true' if known[key] == 'bool' else '...'}")
-    return {k: v for k, v in args.items() if v != "false"}
+    return {k: v for k, v in args.items() if v != "false" or k == "key"}
 
 
 def spec_of(files):
@@ -1260,7 +1260,7 @@ def may(allowed):
 
 def needs_key(r):
     """A retried create that moves money must not count twice, so the header is not optional."""
-    return any(f["type"] == "money" for f in r["fields"])
+    return any(f["type"] == "money" for f in r["fields"]) if r["key"] is None else r["key"]
 
 
 def body_part(f):
@@ -2252,6 +2252,8 @@ def selftest():
     assert not refused(shop + "  stage enum(a,b) start=a\n  action go stage from=a to=b roles=boss\n", three)
     assert refused(base + "  action pay\nresource pay_product pays\n  a int\n"), "two functions with one name"
 
+    keyed_create = lambda options: '@http.headers(key: "Idempotency-Key")' in run(base.replace("products", "products" + options, 1))["gen/products.blood"].split("fn create(")[0]
+    assert keyed_create("") and keyed_create(" key") and not keyed_create(" key=false"), "money asks for a key unless the model says otherwise"
     assert "has_key(r.bearer(), key)" not in one["gen/app.blood"] and run("app auth\n" + base)["gen/app.blood"].count("if !has_key") == 1
     # Test helpers: a hidden field is prepared, a parent is made, and only a throwaway database is emptied.
     world = run(acts, edited)["gen/world_tests.blood"]
@@ -2272,12 +2274,12 @@ pub struct Entry {
 pub enum EntryStatus { Open, Paid }
 @derive(Action) @Action(change: "status=open -> paid", roles: "any")
 pub struct PayEntry { @Action(max: 9) why: Option<str> }
-@derive(Table) @Table(read: "any", write: "any")
+@derive(Table) @Table(read: "any", write: "any", key: false)
 pub struct Company { name: str }
 """
     lines, where = spec_of({"model.blood": model})
     assert [x.rstrip() for x in lines] == [
-        "roles clerk shop_boss", "resource company companies read=any write=any", "  name str required",
+        "roles clerk shop_boss", "resource company companies read=any write=any key=false", "  name str required",
         "resource entry entries owner read=any write=clerk,shop_boss", "  company_id ref(company) required", "  a int required min=-1 max=1000", "  b int filter",
         "  paid_cents money start=5", "  day date required", "  status enum(open,paid) start=open", "  action pay status from=open to=paid roles=any", "    why str max=9",
         "  freeze status=paid", "  limit 3 per company_id where status=open", "  limit 9 per owner_id", "  check b >= a"], lines

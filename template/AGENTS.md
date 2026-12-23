@@ -20,7 +20,7 @@ namespace app.model
 
 pub enum UserRole { Clerk, Manager }        // optional: without it there are no users
 
-@derive(Table) @Table(read: "any", write: "manager")
+@derive(Table) @Table(read: "any", write: "manager", key: false)
 pub struct Product {
     name: str,
     price_cents: i64,                       // "_cents" is money: never negative
@@ -56,6 +56,7 @@ pub struct CancelOrder {
 - Types: `str` (at most 200 bytes unless `max`), `i64`, `bool`, `Date`, `Timestamp`, an enum named table plus field (`OrderStatus`), another table. `id`, `created_at` and `updated_at` are automatic.
 - On a field: `unique`, `filter` (adds `?status=open` to the list), `computed`, `min`, `max`. A field with a starting value or `computed` is ignored when a client sends it.
 - On a table: `read`, `create`, `update`, `delete`, `write` (the last three) take roles or `any`. `owner: true`: only the user who created a row sees it. `auth: true`: one shared key instead of users. `table: "people"`: another plural.
+- A POST to a table with money needs an `Idempotency-Key`, so that a retry cannot count twice. `key: false` drops that (a catalog with prices), `key: true` asks for it anywhere.
 - `freeze: "status=paid"`: PUT, DELETE and actions that do not change `status` answer 409.
 - `limit: "10 per product where status=open"`: the 11th answers 409, also under simultaneous requests.
 - `check: "ends_on > starts_on; beds >= 1"`: 422. Two limits, checks or freezes go in one string, with `;`.
