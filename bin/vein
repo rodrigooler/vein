@@ -1060,7 +1060,7 @@ def helpers(r, needs, params, predicates, settle):
                row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
                row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
     for f in r["fields"]:
-        if f["type"] in ("int", "money") and "start" in f:
+        if f["type"] in ("int", "money") and f["required"]:
             bounds = " || ".join(f"sum {op} {f[k]}" for k, op in (("min", "<"), ("max", ">")) if k in f)
             out += fill(ADD, field=f["name"], bounds=f"    if {bounds} {{ fail Refused.Conflict }}\n" * bool(bounds), **common)
     if params:
@@ -2193,6 +2193,9 @@ def selftest():
             assert str(e).startswith("scenarios.vein:"), e
         else:
             raise AssertionError(f"accepted: {bad}")
+    # add_<field> for every required number, so a rule never needs start= to move one safely.
+    numbers = run("resource item items\n  qty int required\n  spare int\n  name str required\n")["gen/items.blood"]
+    assert ".add_qty(" in numbers and ".add_spare(" not in numbers and ".add_name(" not in numbers
     print("vein selftest: ok")
 
 
