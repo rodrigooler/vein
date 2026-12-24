@@ -31,8 +31,68 @@ fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.
 | Database | `stored(try sql"...".exec())?`: a failed statement is a 500 that says nothing about it |
 | Write JSON | `obj([("id", text(id)), ("n", int(1)), ("on", yes_no(true)), ("note", maybe(note))])`, `json_list(values)`, `text_list(strs)`, then `reply(200, value)` |
 | Read a body | `need_json_type(req)?`, `json_object(req, code)?`, then `read_str`, `bounded_text(body, key, max)`, `int_up_to(body, key, max)`, `list_of`, `value_of`, `keys_of`; `is_email(s)` |
-| Read a query | `query_value(req, "cursor")`, `page_limit(req, 50, 100)` |
+| Read a query | `query_value(req, "status")`, `page_limit(req, 50, 100)`, `id_cursor(req, "cursor")?`. Select `limit + 1` rows, then `let (rows, more) = page_of(rows, limit)` |
 | Limit | `at_most(key, times, window_ms)?`, or `Limits.hit` and `Limits.undo` to give an attempt back. Per process |
 | Other servers | needs `Web`: `Web.get(url, headers)` and `Web.post(url, headers, body)`, None when there was no answer. 15 s, https and public addresses only, unless `APP_ENV` is `development` or `test` |
 | Client | `client_ip(req)`: the `CLIENT_IP_HEADER` of a proxy listed in `TRUSTED_PROXY_CIDRS`, else the peer, which is 127.0.0.1 while the server listens on loopback. `ip_allowed("10.0.0.0/8 192.168.1.7", ip)` |
 | Ids, time, log | `short_id("ord_")`, `new_token("tok_")`, `sha_hex`, `same_secret(a, b)`, `wall_ms()`, `iso_at(ms)`, `iso_of(raw)`, `trimmed_env(name)`, `log_line("info", "paid", request_id, [("id", text(id))])` |
+
+## A product in one line
+
+```blood
+//@use totp team keys webhooks idempotency
+```
+
+That line gives accounts with isolated rows, password login, sessions with CSRF, two-factor, invites and roles, API keys, signed webhooks, an e-mail queue, an audit trail, sealed columns and safe retries. `tests/product` of vein is such an app.
+
+These parts name errors in the style of kit and declare routes with `//@route` and an `Access` instead of `//@public`. In production they answer 503 until their keys are set; under `vein dev` and `vein check` they use published ones.
+
+| Part | Brings | You set |
+|---|---|---|
+| `access` | who calls, and what each route asks | `const ROLES`, `const TOTP_REQUIRED` |
+| `login` (access, mail, audit) | `/v1/auth/login`, `logout`, `session`, `password/forgot`, `password/reset` | `const TOKENS` (start of tokens), cookie names |
+| `totp` (login) | `/v1/auth/2fa/enroll`, `2fa/disable`, `login/2fa`, `DELETE /v1/team/members/{id}/2fa`; ten recovery codes | `const TOTP_ISSUER` |
+| `team` (login) | `/v1/team/members`, `/v1/team/invites`, `invites/accept`; the last owner stays | `fn member_removed` |
+| `keys` (audit) | `/v1/api-keys`: scopes, networks, limits by minute and day, rotation, test keys | `const KEY_BRAND`, `ALL_SCOPES`, `ADMIN_SCOPES`, `QUOTA_ZONE` |
+| `webhooks` (audit, fields) | `/v1/webhooks`, `webhooks/deliveries`, `{id}/test`; job `webhooks-deliver` | `WEBHOOK_ALLOWED_HOSTS` (hosts, or `*`), `const SIGNATURE_HEADER` |
+| `idempotency` (audit, fields) | `first_time`, `once_done` | |
+| `mail` (fields) | `enqueue_email`; job `emails-send` through Resend | `RESEND_API_KEY`, `EMAIL_FROM`, `APP_URL`, `fn mail_text`, `const MAIL_LANG` |
+| `audit` (access) | `audit`, `reveal`, `/v1/audit`, `/v1/audit/export.csv`; jobs `audit-verify`, `audit-anchor` | `AUDIT_CHAIN_KEY`, `AUDIT_PSEUDONYM_KEY` (32 characters or more, different) |
+| `turnstile` (login) | a robot check on login and on the forgotten password: `turnstile_token` in the body | `TURNSTILE_SECRET_KEY`, `TURNSTILE_HOSTNAMES` |
+| `fields` (access) | `seal_field`, `open_field`, `blind_index` | `FIELD_ENCRYPTION_MASTER_KEYS` (`{"id": "32 bytes in base64url"}`), `FIELD_ENCRYPTION_ACTIVE_KEY_ID`, `FIELD_BLIND_INDEX_KEY` |
+
+Run the jobs every minute with `DATABASE_URL` of a login that sees every account. Accounts start in your own sign-up route or job: `new_account(name, email, person, password_hash(password))?` gives the id, or None when the e-mail is taken.
+
+A route of yours, with all of it:
+
+```blood
+//@route POST /v1/notes Access { kind: "AddNote", roles: "owner admin apiKey", scopes: "write" }
+fn add_note(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let id = match first_time(req, "/v1/notes")? { .Ok(id) => id, .Err(answered) => return answered }     // a retry gets the first answer
+    once_done(id, try write_note(req))?
+}
+
+fn write_note(req: http.Request) -> (u16, std.json.Value) needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let words = bounded_text(json_object(req, "invalid_request")?, "text", 200) ?? fail wrong("text_required")
+    let id = short_id("note_") ?? fail broken_db()
+    provide { Transaction(broken_db()) } {                                   // all three, or none
+        let _ = stored(try sql"INSERT INTO notes (id, owner, words) VALUES ($id, ${Caller.principal().owner}, $words)".exec())?
+        audit("note.add", "note:$id", member("text", text(words)))?          // keeps a keyed digest of the value, never the value
+        let _ = queue_event("evt_$id", "note.added", member("id", text(id)), "")?
+    }
+    (201u16, member("id", text(id)))
+}
+```
+
+- `roles`: who may call; `apiKey` lets keys in. `scopes`: what a key needs, `console_only` for people only, `none` for no scope. `public: true`: no sign-in, with `roles: ""`. `unenrolled: true`: open before the second factor is on. `sandbox: true`: test keys may call.
+- A browser sends the cookie and, on a write, `X-CSRF-Token` with the `csrf_token` of `/v1/auth/session`. A key goes in `X-API-Key`.
+- `Caller.principal()` has `owner` (`account:<id>`), `actor`, `role`, `environment` (`live` or `test`), `ip`, `request_id`.
+- Isolate your own tables, and no query needs a condition on the owner:
+
+```sql
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON notes TO vein_tenant USING (owner = app_tenant()) WITH CHECK (owner = app_tenant());
+```
+
+- Seal a column: `seal_field(field_key(owner)?, "table.column", row_id, value)?`, read it with `open_field(owner, "table.column", row_id, sealed)`. It opens only in its own row, column and account. Find rows by `blind_index(value)?`.
+- `reveal(action, resource, after)?` writes an audit row on its own, before private data leaves.
