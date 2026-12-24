@@ -159,7 +159,7 @@ printf 'namespace app\n//@use fields turnstile\n' >parts.blood
 "$vein" >/dev/null || bad "vein: ready parts"
 boot() { ( export DATABASE_URL=postgres://127.0.0.1:1/vein_nowhere "$@"; serve 8080 ); }
 own=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk
-prod() { boot APP_ENV=production TURNSTILE_SECRET_KEY=own-secret FIELD_ENCRYPTION_MASTER_KEYS="{\"k1\":\"$own\"}" FIELD_ENCRYPTION_ACTIVE_KEY_ID=k1 FIELD_BLIND_INDEX_KEY="$own" "$@"; }
+prod() { boot APP_ENV=production TURNSTILE_SECRET_KEY=own-secret FIELD_ENCRYPTION_MASTER_KEYS="{\"k1\":\"$own\"}" FIELD_ENCRYPTION_ACTIVE_KEY_ID=k1 FIELD_BLIND_INDEX_KEY="$own" AUDIT_PSEUDONYM_KEY="p$own" AUDIT_CHAIN_KEY="c$own" "$@"; }
 want 1 "APP_ENV must be exactly one of" boot APP_ENV=prod
 one_line "misspelled APP_ENV"
 want 1 "APP_ENV must be exactly one of" boot APP_ENV="test "
@@ -167,6 +167,18 @@ want 1 "TURNSTILE_SECRET_KEY is required" prod TURNSTILE_SECRET_KEY=
 want 1 "TURNSTILE_SECRET_KEY is required" prod TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
 want 1 "FIELD_ENCRYPTION_MASTER_KEYS" prod FIELD_ENCRYPTION_MASTER_KEYS=
 want 1 "FIELD_ENCRYPTION_MASTER_KEYS" prod FIELD_BLIND_INDEX_KEY=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI
+want 1 "AUDIT_PSEUDONYM_KEY" prod AUDIT_CHAIN_KEY=
+want 1 "AUDIT_PSEUDONYM_KEY" prod AUDIT_CHAIN_KEY="p$own"
+want 1 "AUDIT_PSEUDONYM_KEY" prod AUDIT_PSEUDONYM_KEY=local-dev-only-audit-pseudonym-key-0123456789
+want 1 "LISTEN_ADDR must be a loopback address" prod LISTEN_ADDR=0.0.0.0
+one_line "client address"
+want 1 "LISTEN_ADDR must be a loopback address" prod LISTEN_ADDR=0.0.0.0 CLIENT_IP_HEADER=x-ip TRUSTED_PROXY_CIDRS=0.0.0.0/0
+want 1 "TRUSTED_PROXY_CIDRS must hold 127.0.0.1" prod CLIENT_IP_HEADER=x-ip
+want 1 "TRUSTED_PROXY_CIDRS must hold 127.0.0.1" prod CLIENT_IP_HEADER=x-ip TRUSTED_PROXY_CIDRS=10.0.0.0/8
+want 1 "TRUSTED_PROXY_CIDRS contains a malformed entry" prod CLIENT_IP_HEADER=x-ip TRUSTED_PROXY_CIDRS=127.0.0.1,nope
+want 1 "cannot reach the database" prod CLIENT_IP_HEADER=x-ip TRUSTED_PROXY_CIDRS="127.0.0.1/32, 10.0.0.0/8"
+want 1 "cannot reach the database" prod LISTEN_ADDR=127.0.0.2
+want 1 "cannot reach the database" boot APP_ENV=development TURNSTILE_SECRET_KEY=any LISTEN_ADDR=0.0.0.0
 want 1 "cannot reach the database" prod
 cd "$tmp/tenants" || exit 1
 

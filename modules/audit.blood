@@ -43,6 +43,10 @@ fn audit_keys() -> Option<AuditKeys> needs { std.sys.Env } {
     .Some(AuditKeys { pseudonym, chain })
 }
 
+fn boot_audit_keys() -> Option<str> needs { std.sys.Env } {
+    if audit_keys().is_some() { .None } else { .Some("AUDIT_PSEUDONYM_KEY and AUDIT_CHAIN_KEY must be your own outside development and test: 32 characters or more, and different") }
+}
+
 fn usable_key(name: str, published: str) -> Option<str> needs { std.sys.Env } {
     let own = (std.sys.Env.var(name) ?? "").trim()
     if own.len() >= 32 && own != published { return .Some(own) }

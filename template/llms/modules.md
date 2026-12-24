@@ -34,10 +34,12 @@ fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.
 | Read a query | `query_value(req, "status")`, `page_limit(req, 50, 100)`, `id_cursor(req, "cursor")?`. Select `limit + 1` rows, then `let (rows, more) = page_of(rows, limit)` |
 | Limit | `at_most(key, times, window_ms)?`, or `Limits.hit` and `Limits.undo` to give an attempt back. Per process |
 | Other servers | needs `Web`: `Web.get(url, headers)` and `Web.post(url, headers, body)`, None when there was no answer. 15 s, https and public addresses only, unless `APP_ENV` is `development` or `test` |
-| Client | `client_ip(req)`: the `CLIENT_IP_HEADER` of a proxy listed in `TRUSTED_PROXY_CIDRS`, else the peer, which is 127.0.0.1 while the server listens on loopback. `ip_allowed("10.0.0.0/8 192.168.1.7", ip)` |
+| Client | `client_ip(req)`: the `CLIENT_IP_HEADER` of a proxy listed in `TRUSTED_PROXY_CIDRS`, else the peer, 127.0.0.1. Blood does not tell who connected, so it is empty when `LISTEN_ADDR` is not a loopback address. `ip_allowed("10.0.0.0/8 192.168.1.7", ip)` |
 | Ids, time, log | `short_id("ord_")`, `new_token("tok_")`, `sha_hex`, `same_secret(a, b)`, `wall_ms()`, `iso_at(ms)`, `iso_of(raw)`, `trimmed_env(name)`, `log_line("info", "paid", request_id, [("id", text(id))])` |
 
-The server does not start with: an `APP_ENV` that is not development, test, staging or production (`kit`, so every module), no `TURNSTILE_SECRET_KEY` outside test or a published one outside development (`turnstile`), or field keys that are missing or published outside development and test (`fields`).
+The server does not start with: an `APP_ENV` that is not development, test, staging or production (`kit`, so every module), no `TURNSTILE_SECRET_KEY` outside test or a published one outside development (`turnstile`), or, outside development and test: field keys (`fields`) or audit keys (`audit`) that are missing or published, a `LISTEN_ADDR` that is not loopback, or a `CLIENT_IP_HEADER` without `127.0.0.1` in `TRUSTED_PROXY_CIDRS` (`kit`).
+
+So in production the proxy runs on the same machine, or in the same network namespace of a container. An app that needs no client address can listen elsewhere with its own `fn boot_client_ip() -> Option<str> { .None }`: then `client_ip` is empty, all clients share one limit, a key with a network list is refused, and the audit trail has no address.
 
 ## A product in one line
 
@@ -47,7 +49,7 @@ The server does not start with: an `APP_ENV` that is not development, test, stag
 
 That line gives accounts with isolated rows, password login, sessions with CSRF, two-factor, invites and roles, API keys, signed webhooks, an e-mail queue, an audit trail, sealed columns and safe retries. `tests/product` of vein is such an app.
 
-These parts name errors in the style of kit and declare routes with `//@route` and an `Access` instead of `//@public`. In production they answer 503 until their keys are set; under `vein dev` and `vein check` they use published ones.
+These parts name errors in the style of kit and declare routes with `//@route` and an `Access` instead of `//@public`. In production the server does not start until their keys are set; under `vein dev` and `vein check` they use published ones.
 
 | Part | Brings | You set |
 |---|---|---|

@@ -2500,8 +2500,8 @@ def plan(spec, lock, files):
     boots = sorted(name for owner, name in functions if not owner and name.startswith("boot_"))
     for name in boots:
         f = functions["", name]
-        need(re.match(r"\s*\)\s*->\s*Option<str>", f["head"]) and not f["fails"] and set(needs_of(f["head"])) <= {"std.sys.Env"},
-             f"{f['at']}: write fn {name}() -> Option<str> needs {{ std.sys.Env }}: why the server must not start, or None")
+        need(re.match(r"\s*\)\s*->\s*Option<str>", f["head"]) and not f["fails"] and set(needs_of(f["head"])) <= set(HOST[1:]),
+             f"{f['at']}: write fn {name}() -> Option<str> needs {{ std.sys.Env }}: why the server must not start, or None. Of the rest only std.sys.{HOST_NAMES} come from vein")
     held = shared_state + sorted({*NET.split(", "), *outside})
     # A worker cannot share Env: each request gets a copy of the variables.
     env, one = "std.sys.Env" in outside, f"vein_answer(pool, routes, mut req{', key' * auth})"
@@ -3009,6 +3009,7 @@ fn refusal(why: Stop) -> http.Response {
     assert "fn failure" not in ready["gen/use_kit.blood"] and "fn at_most" in ready["gen/use_kit.blood"] and "//@default" not in ready["gen/use_kit.blood"] and not [n for n in mine if n.startswith("gen/use_")]
     for text in ("//@use nothing", "//@use", "//@use kit (tables: yours)", "//@use kit\nfn at_most() {\n}"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
+    assert "boot_x() is .Some(why)" in run(base, {"a.blood": "fn boot_x() -> Option<str> needs { std.sys.Env, std.sys.Net } {\n}"})["gen/main.blood"]
     assert "boot_app_env() is .Some(why)" in run(base, {"a.blood": "namespace app\n//@use kit"})["gen/main.blood"] and "boot_" not in mine["gen/main.blood"]
     for text in ("fn boot_x(a: str) -> Option<str> {\n}", "fn boot_x() -> bool {\n}", "fn boot_x() -> Option<str> needs { sql.Db } {\n}"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"

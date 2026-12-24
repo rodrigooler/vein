@@ -526,10 +526,33 @@ fn fold_mapped(bytes: Vec<u8>) -> Vec<u8> {
     [bytes[12], bytes[13], bytes[14], bytes[15]]
 }
 
-/// CLIENT_IP_HEADER decides only when the peer is a proxy of TRUSTED_PROXY_CIDRS.
-/// shortcut: the server listens on loopback, so the peer is always 127.0.0.1; read the socket when it binds elsewhere.
+/// Who connected. The server of Blood 0.0.19 does not say, so only a loopback address tells: empty on any other.
+/// shortcut: read the address of the connection here once pkg/http gives it to a handler, and drop the first refusal of boot_client_ip.
+fn peer_ip() -> str needs { std.sys.Env } {
+    let block = block_of("127.0.0.0/8") ?? return ""
+    if block_holds(block, std.sys.Env.var("LISTEN_ADDR") ?? "127.0.0.1") { "127.0.0.1" } else { "" }
+}
+
+//@default
+/// Limits and network lists by client address must not run on a guess: outside development and test the server does not start.
+/// An app that needs neither may answer None here: client_ip is then empty, one limit serves everyone and a network list lets nobody in.
+fn boot_client_ip() -> Option<str> needs { std.sys.Env } {
+    if is_dev() { return .None }
+    let peer = peer_ip()
+    if peer.is_empty() { return .Some("LISTEN_ADDR must be a loopback address outside development and test: the address of a client is only known from a proxy on this machine") }
+    if !is_set("CLIENT_IP_HEADER") { return .None }
+    let trusted = false
+    for entry in (std.sys.Env.var("TRUSTED_PROXY_CIDRS") ?? "").split(",") {
+        if entry.trim().is_empty() { continue }
+        let block = block_of(entry) ?? return .Some("TRUSTED_PROXY_CIDRS contains a malformed entry")
+        if block_holds(block, peer) { trusted = true }
+    }
+    if trusted { .None } else { .Some("TRUSTED_PROXY_CIDRS must hold 127.0.0.1, where the proxy that sets CLIENT_IP_HEADER connects from") }
+}
+
+/// CLIENT_IP_HEADER decides only when the peer is a proxy of TRUSTED_PROXY_CIDRS. Empty: nobody knows.
 fn client_ip(req: http.Request) -> str needs { std.sys.Env } {
-    let peer = "127.0.0.1"
+    let peer = peer_ip()
     let name = std.text.lower((std.sys.Env.var("CLIENT_IP_HEADER") ?? "").trim())
     if name.is_empty() { return peer }
     let sent = (req.header(name) ?? "").trim()
@@ -539,6 +562,11 @@ fn client_ip(req: http.Request) -> str needs { std.sys.Env } {
         if block_of(entry) is .Some(block) { if block_holds(block, peer) { return sent } }
     }
     peer
+}
+
+test "off loopback nobody knows the client, and a network list lets nobody in" {
+    let env = (try std.sys.EnvMap.from([("LISTEN_ADDR", "0.0.0.0")])).ok() ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env) } { assert peer_ip() == "" && !ip_allowed("127.0.0.1", peer_ip()) && !ip_allowed("0.0.0.0/0", peer_ip()) }
 }
 
 test "network lists" {

@@ -108,4 +108,4 @@ pub layer AppAround: http.App needs { http.App } {
 `vein dev` serves on a free port with a throwaway database and prints the address; with `auth` or roles also the path of a file with a new `API_KEY` (sent as `Authorization: Bearer <key>`). Stop with Ctrl-C, or in the background `vein dev stop` (also after `kill -9`).
 On your own database: `vein`, then `DATABASE_URL=... ~/.blood/bin/blood run` serves port 8080 or `PORT`; `API_KEY` needs 32 bytes. It listens on 127.0.0.1, this machine only; `LISTEN_ADDR=0.0.0.0` (or another IPv4 address of this machine) opens it, for a container or behind a proxy.
 
-**Refuse to start**: `fn boot_payments() -> Option<str> needs { std.sys.Env }` in any of your files: the server prints the text and does not start, before it connects to anything. Jobs do not run it.
+**Refuse to start**: `fn boot_payments() -> Option<str> needs { std.sys.Env }` in any of your files: the server prints the text and does not start, before it opens `DATABASE_URL`. It may need any `std.sys.*`, not `sql.Db`: to ask a database, open your own `sql.pg.Pool`. Jobs do not run it.
