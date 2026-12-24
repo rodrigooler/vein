@@ -1,0 +1,67 @@
+namespace app
+//@use login
+
+// Login and the forgotten password ask Cloudflare Turnstile whether a person is there: turnstile_token in the body, TURNSTILE_SECRET_KEY in the environment.
+
+//@default
+/// Where APP_ENV test finds a fake of Cloudflare. Empty: a test needs a token, and any will do.
+const TURNSTILE_TEST_URL: str = ""
+
+const TURNSTILE_TEST_SECRETS: str = "1x0000000000000000000000000000000AA 2x0000000000000000000000000000000AA 3x0000000000000000000000000000000AA"
+
+/// Lets a browser with a valid Cloudflare Turnstile token through. The token and the secret are never logged.
+fn need_human(body: std.json.Value, action: str) needs { Caller, Web, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let token = read_str(body, "turnstile_token") ?? ""
+    if token.is_empty() || token.char_count() > 2048 { fail bot(action, "client_code:missing-input-response") }
+    let secret = trimmed_env("TURNSTILE_SECRET_KEY")
+    let base = if is_set("TURNSTILE_BASE_URL") { trimmed_env("TURNSTILE_BASE_URL") } else { "https://challenges.cloudflare.com" }
+    if secret.is_empty() && trimmed_env("APP_ENV") == "test" {
+        if TURNSTILE_TEST_URL.is_empty() { return }
+        secret = "1x0000000000000000000000000000000AA"
+        if !is_set("TURNSTILE_BASE_URL") { base = "$TURNSTILE_TEST_URL" }
+    }
+    let testing = is_one_of(TURNSTILE_TEST_SECRETS, secret)
+    // The published secrets accept anything: outside development they are no secret at all.
+    if secret.is_empty() || (testing && !is_dev()) { fail no_verdict("not_configured", []) }
+    let form = "secret="
+    std.url.encode_form(mut form, secret)
+    form.push("&response=")
+    std.url.encode_form(mut form, token)
+    let ip = Caller.principal().ip
+    if !ip.is_empty() {
+        form.push("&remoteip=")
+        std.url.encode_form(mut form, ip)
+    }
+    let res = Web.post("$base/turnstile/v0/siteverify", [("content-type", "application/x-www-form-urlencoded")], form) ?? fail no_verdict("network", [])
+    if res.status < 200 || res.status > 299 { fail no_verdict("http_${res.status}", []) }
+    let said = json_of(res.body) ?? fail no_verdict("bad_body", [])
+    let success = value_of(said, "success").as_bool() ?? fail no_verdict("bad_body", [])
+    if !success {
+        let codes: Vec<str> = []
+        for one in list_of(said, "error-codes") { if one.as_str() is .Some(code) { codes.push(code) } }
+        for code in codes { if is_one_of("invalid-input-response missing-input-response timeout-or-duplicate", code) { fail bot(action, "client_code:$code") } }
+        fail no_verdict("provider_code", codes)
+    }
+    if !testing && (read_str(said, "action") ?? "") != action { fail bot(action, "action_mismatch") }
+    let hosts = trimmed_env("TURNSTILE_HOSTNAMES")
+    let named = false
+    let known = false
+    let host = read_str(said, "hostname") ?? ""
+    for raw in hosts.split(",") {
+        let one = raw.trim()
+        if one.is_empty() { continue }
+        named = true
+        if one == host { known = true }
+    }
+    if named && !known { fail bot(action, "hostname_mismatch") }
+}
+
+fn bot(action: str, reason: str) -> Stop needs { Caller, std.sys.Stdio } {
+    log_line("warn", "turnstile_rejected", Caller.principal().request_id, [("action", text(action)), ("reason", text(reason))])
+    Stop { status: 400, code: "turnstile_failed" }
+}
+
+fn no_verdict(reason: str, codes: Vec<str>) -> Stop needs { Caller, std.sys.Stdio } {
+    log_line("error", "turnstile_unavailable", Caller.principal().request_id, [("reason", text(reason)), ("codes", text_list(codes))])
+    Stop { status: 503, code: "turnstile_unavailable" }
+}
