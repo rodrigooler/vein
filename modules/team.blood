@@ -1,0 +1,216 @@
+namespace app
+//@use login
+
+// The people of an account and their invites. An admin manages staff but never the owner role.
+
+@derive(sql.Row)
+struct ListedMember { id: str, email: str, name: str, role: str, last_login_at: Option<str> }
+
+@derive(sql.Row)
+struct Invite { id: str, email: str, role: str, expires_at: str }
+
+@derive(sql.Row)
+struct Inviter { account_id: str, account_name: str, user_id: str, name: str, role: str }
+
+@derive(sql.Row)
+struct PendingInvites { total: i64, owner_invite: bool }
+
+@derive(sql.Row)
+struct InviteOwner { owner: str, email_in_use: bool }
+
+@derive(sql.Row)
+struct UsedInvite { id: str, account_id: str, email: str, role: str }
+
+@derive(sql.Row)
+struct TeamMember { row_id: str, account_id: str, email: str, name: str, role: str, status: str }
+
+fn may_act_on(actor: str, target: str) -> bool { actor == "owner" || (actor == "admin" && target != "owner") }
+
+fn team_down() -> Stop { Stop { status: 500, code: "team_store_failed" } }
+
+fn team_db<T>(move done: Result<T, sql.Error>, operation: str) -> T needs { Caller, std.sys.Stdio } fails { Stop } {
+    if done.is_err() { log_line("error", "invite_repo_db_error", Caller.principal().request_id, [("operation", text(operation))]) }
+    done.ok() ?? fail team_down()
+}
+
+fn invite_json(row: Invite) -> std.json.Value { obj([("id", text(row.id)), ("email", text(row.email)), ("role", text(row.role)), ("expires_at", text(row.expires_at))]) }
+
+//@route GET /v1/team/members Access { kind: "TeamMembers", roles: "owner admin", scopes: "console_only" }
+/// A login lives 8 hours, so its end gives its time: this role may not read created_at.
+/// shortcut: 500 people and 500 invites, add a cursor when a team is larger.
+fn list_team() -> http.Response needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let people = team_db(try sql"SELECT u.public_id AS id, u.email, u.name, u.role, to_char((s.expires_at - interval '8 hours') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS last_login_at FROM users u LEFT JOIN (SELECT user_id, max(expires_at) AS expires_at FROM user_sessions GROUP BY user_id) s ON s.user_id = u.id WHERE u.deleted_at IS NULL ORDER BY u.email LIMIT 500".query_as<ListedMember>(), "list_team")?
+    let pending = team_db(try sql"SELECT public_id AS id, email, role, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS expires_at FROM team_invites WHERE used_at IS NULL AND revoked_at IS NULL AND team_invites.expires_at > now() ORDER BY created_at LIMIT 500".query_as<Invite>(), "list_team")?
+    let members: Vec<std.json.Value> = []
+    for row in people {
+        if !is_role(row.role) { log_line("error", "invite_repo_db_error", Caller.principal().request_id, [("operation", text("list_team"))]); fail team_down() }
+        members.push(obj([("id", text(row.id)), ("email", text(row.email)), ("name", text(row.name)), ("role", text(row.role)), ("last_login_at", maybe(row.last_login_at))]))
+    }
+    let invites: Vec<std.json.Value> = []
+    for row in pending { invites.push(invite_json(row)) }
+    reply(200, obj([("members", json_list(members)), ("invites", json_list(invites))]))
+}
+
+//@route POST /v1/team/invites Access { kind: "TeamInviteCreate", roles: "owner admin", scopes: "console_only" }
+fn create_invite(req: http.Request) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    at_most("invite:${Caller.principal().owner}", 20, 3600000)?
+    let body = json_object(req, "invalid_request")?
+    let email = email_in(body) ?? fail bad_request()
+    let role = read_str(body, "role") ?? ""
+    if !is_role(role) { fail bad_request() }
+    let who = Caller.principal()
+    if !may_act_on(who.role, role) { fail forbidden() }
+    let token = new_token("${TOKENS}i_") ?? fail team_down()
+    let id = short_id("inv_") ?? fail team_down()
+    let tx = team_db(try sql.Db.begin(.Immediate), "create_invite")?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    let made = provide { sql.InTx(tx) } {
+        // One invite at a time per account keeps the cap; the row lock waits for a demotion of the inviter in flight.
+        let _ = team_db(try sql"SELECT 1::bigint FROM pg_advisory_xact_lock(app_account_id())".scalar<i64>(), "create_invite")?
+        let found = team_db(try sql"SELECT a.id::text AS account_id, a.legal_name AS account_name, u.id::text AS user_id, u.name, u.role FROM accounts a JOIN users u ON u.account_id = a.id WHERE a.public_id = ${account_of(who.owner)} AND a.status = 'approved' AND a.deleted_at IS NULL AND u.public_id = ${own_id()} AND u.deleted_at IS NULL AND u.status = 'active' FOR UPDATE OF u".query_opt<Inviter>(), "create_invite")?
+        let inviter = found ?? fail Stop { status: 404, code: "account_not_found" }
+        if !may_act_on(inviter.role, role) { fail forbidden() }
+        let open = team_db(try sql"SELECT count(*)::bigint AS total, coalesce(bool_or(role = 'owner' AND email = $email), false) AS owner_invite FROM team_invites WHERE account_id = ${inviter.account_id}::text::bigint AND used_at IS NULL AND revoked_at IS NULL".query_opt<PendingInvites>(), "create_invite")?
+        let pending = open ?? fail team_down()
+        if pending.owner_invite && inviter.role != "owner" { fail forbidden() }
+        if pending.total >= 50 { fail conflict("invite_limit") }
+        let _ = team_db(try sql"UPDATE team_invites SET revoked_at = now() WHERE account_id = ${inviter.account_id}::text::bigint AND email = $email AND used_at IS NULL AND revoked_at IS NULL".exec(), "create_invite")?
+        let written = try sql"INSERT INTO team_invites (public_id, account_id, inviter_user_id, email, role, token_hash, expires_at) VALUES ($id, ${inviter.account_id}::text::bigint, ${inviter.user_id}::text::bigint, $email, $role, ${sha_hex(token)}, now() + interval '7 days') RETURNING public_id AS id, email, role, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS expires_at".returning_one<Invite>()
+        if written is .Err(sql.Error.UniqueViolation) { fail conflict("invite_pending") }
+        let row = team_db(written, "create_invite")?
+        let queued = try enqueue_email(who.owner, "team_invite/${sha_hex(token)}", email, "invite", [("inviterName", text(inviter.name)), ("accountName", text(inviter.account_name)), ("token", text(token))], .None)
+        if queued.is_err() { fail team_down() }
+        audit("team.invite.create", "team_invite:$id", obj([("id", text(id)), ("email", text(email)), ("role", text(role))]))?
+        row
+    }
+    team_db(try sql.Db.commit(tx), "create_invite")?
+    reply(201, member("invite", invite_json(made)))
+}
+
+//@route POST /v1/team/invites/accept Access { kind: "TeamInviteAccept", roles: "", scopes: "none", public: true }
+fn accept_invite(req: http.Request) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    at_most("accept:${Caller.principal().ip}", 20, 900000)?
+    need_json_type(req)?
+    let body = json_object(req, "invalid_request")?
+    let token = read_str(body, "token") ?? ""
+    let password = read_str(body, "password") ?? fail bad_request()
+    let name = (read_str(body, "name") ?? "").trim()
+    if !is_token(token, "${TOKENS}i_") || name.is_empty() || js_len(name) > 200 { fail bad_request() }
+    if js_len(password) < 12 || js_len(password) > 128 { fail wrong("weak_password") }
+    let found = provide { DbAs(tenant("")) } { team_db(try sql"SELECT owner, coalesce(email_in_use, false) AS email_in_use FROM team_invite_owner(${sha_hex(token)})".query_opt<InviteOwner>(), "team_invite_owner")? }
+    let place = found ?? fail wrong("invite_token_invalid")
+    if place.email_in_use { fail conflict("invite_email_in_use") }
+    let hash = password_hash(password) ?? fail team_down()
+    let id = short_id("usr_") ?? fail team_down()
+    let user = provide { DbAs(tenant(place.owner)), SignedIn(as_user(place.owner, id)) } { join_team(sha_hex(token), id, name, hash)? }
+    reply(201, member("user", user))
+}
+
+/// The update uses the token once: a replay or an expired link matches no row.
+fn join_team(token: str, id: str, name: str, hash: str) -> std.json.Value needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let tx = team_db(try sql.Db.begin(.Immediate), "accept_invite")?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    let user = provide { sql.InTx(tx) } {
+        let used = team_db(try sql"UPDATE team_invites i SET used_at = now() WHERE i.token_hash = $token AND i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = i.account_id AND a.status = 'approved' AND a.deleted_at IS NULL) RETURNING i.public_id AS id, i.account_id::text AS account_id, i.email, i.role".returning_opt<UsedInvite>(), "accept_invite")?
+        let invite = used ?? fail wrong("invite_token_invalid")
+        let made = try sql"INSERT INTO users (public_id, account_id, email, name, role, password_hash) VALUES ($id, ${invite.account_id}::text::bigint, ${invite.email}, $name, ${invite.role}, $hash)".exec()
+        if made is .Err(sql.Error.UniqueViolation) { fail conflict("invite_email_in_use") }
+        let _ = team_db(made, "accept_invite")?
+        audit("team.invite.accept", "team_invite:${invite.id}", obj([("user", text(id)), ("role", text(invite.role))]))?
+        person_json(id, invite.email, name, invite.role)
+    }
+    team_db(try sql.Db.commit(tx), "accept_invite")?
+    user
+}
+
+//@route DELETE /v1/team/invites/{id} Access { kind: "TeamInviteRevoke", roles: "owner admin", scopes: "console_only" }
+fn revoke_invite(id: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let missing = Stop { status: 404, code: "not_found" }
+    let tx = team_db(try sql.Db.begin(.Immediate), "revoke_invite")?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let found = team_db(try sql"SELECT public_id AS id, account_id::text AS account_id, email, role FROM team_invites WHERE public_id = $id AND used_at IS NULL AND revoked_at IS NULL".query_opt<UsedInvite>(), "revoke_invite")?
+        let invite = found ?? fail missing
+        if !may_act_on(Caller.principal().role, invite.role) { fail forbidden() }
+        let ended = team_db(try sql"UPDATE team_invites SET revoked_at = now() WHERE public_id = $id AND used_at IS NULL AND revoked_at IS NULL".exec(), "revoke_invite")?
+        if ended != 1 { fail missing }
+        audit("team.invite.revoke", "team_invite:$id", .Null)?
+    }
+    team_db(try sql.Db.commit(tx), "revoke_invite")?
+    http.Response.no_content()
+}
+
+fn team_member(id: str) -> TeamMember needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let found = team_db(try sql"SELECT id::text AS row_id, account_id::text AS account_id, email, name, role, status FROM users WHERE public_id = $id AND deleted_at IS NULL".query_opt<TeamMember>(), "team_member")?
+    let row = found ?? fail Stop { status: 404, code: "not_found" }
+    if !is_role(row.role) { fail team_down() }
+    row
+}
+
+/// The owners are locked in one order, so two removals at once cannot both leave the account without one.
+fn need_other_owner(row: TeamMember) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    if row.role != "owner" || row.status != "active" { return }
+    let _ = team_db(try sql"SELECT id::text AS row_id FROM users WHERE account_id = ${row.account_id}::text::bigint AND role = 'owner' AND status = 'active' AND deleted_at IS NULL ORDER BY id FOR UPDATE".query_as<RowId>(), "lock_owners")?
+    let owners = team_db(try sql"SELECT count(*)::bigint FROM users WHERE account_id = ${row.account_id}::text::bigint AND role = 'owner' AND status = 'active' AND deleted_at IS NULL".scalar<i64>(), "count_owners")?
+    if owners <= 1 { fail conflict("last_owner_required") }
+}
+
+/// An invite carries the power of who sent it: it dies when that person may no longer give the role.
+fn revoke_ungrantable(user: str, role: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let grantable = std.text.join(ROLES.split(" ").filter { one => may_act_on(role, one) }, " ")
+    let _ = team_db(try sql"UPDATE team_invites SET revoked_at = now() WHERE inviter_user_id = $user::text::bigint AND used_at IS NULL AND revoked_at IS NULL AND NOT (role = ANY(string_to_array($grantable::text, ' ')))".exec(), "revoke_ungrantable")?
+}
+
+//@route PATCH /v1/team/members/{id}/role Access { kind: "TeamMemberRole", roles: "owner admin", scopes: "console_only" }
+fn change_member_role(id: str, req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let role = read_str(json_object(req, "invalid_request")?, "role") ?? ""
+    if !is_role(role) { fail bad_request() }
+    let actor = Caller.principal().role
+    let tx = team_db(try sql.Db.begin(.Immediate), "change_user_role")?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    let row = provide { sql.InTx(tx) } {
+        let row = team_member(id)?
+        if !may_act_on(actor, row.role) || !may_act_on(actor, role) { fail forbidden() }
+        if row.role != role {
+            need_other_owner(row)?
+            let changed = team_db(try sql"UPDATE users SET role = $role, updated_at = now() WHERE public_id = $id AND deleted_at IS NULL AND role = ${row.role} AND status = ${row.status}".exec(), "change_user_role")?
+            if changed == 0 { fail conflict("member_changed") }
+            if row.role == "owner" || row.role == "admin" { revoke_ungrantable(row.row_id, role)? }
+            audit("team.member.role_change", "user:$id", obj([("user", text(id)), ("role", text(role)), ("previous_role", text(row.role))]))?
+        }
+        row
+    }
+    team_db(try sql.Db.commit(tx), "change_user_role")?
+    reply(200, member("user", person_json(id, row.email, row.name, role)))
+}
+
+/// Takes a person out of an account, inside the caller's transaction.
+fn drop_member(id: str, role: str, actor: str) -> TeamMember needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let row = team_member(id)?
+    if !may_act_on(role, row.role) { fail forbidden() }
+    need_other_owner(row)?
+    let removed = team_db(try sql"UPDATE users SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE public_id = $id AND deleted_at IS NULL AND role = ${row.role} AND status = ${row.status}".exec(), "remove_user")?
+    if removed == 0 { fail conflict("member_changed") }
+    revoke_ungrantable(row.row_id, "viewer")?
+    let _ = team_db(try sql"UPDATE user_sessions SET revoked_at = now() WHERE user_id = ${row.row_id}::text::bigint AND revoked_at IS NULL".exec(), "remove_user")?
+    if (try drop_factor(row.row_id)).is_err() { fail team_down() }
+    member_removed(row, id, actor)?
+    row
+}
+
+//@route DELETE /v1/team/members/{id} Access { kind: "TeamMemberRemove", roles: "owner admin", scopes: "console_only" }
+fn remove_member(id: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let who = Caller.principal()
+    let tx = team_db(try sql.Db.begin(.Immediate), "remove_user")?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let row = drop_member(id, who.role, who.actor)?
+        audit("team.member.remove", "user:$id", obj([("user", text(id)), ("role", text(row.role)), ("removed", yes_no(true))]))?
+    }
+    team_db(try sql.Db.commit(tx), "remove_user")?
+    http.Response.no_content()
+}
+
+//@default
+/// Yours may record more than the audit trail does, inside the same transaction.
+fn member_removed(_row: TeamMember, _id: str, _actor: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {}
