@@ -131,3 +131,5 @@ fn as_user(owner: str, user_id: str) -> Principal needs { Caller } { Principal {
 
 /// Who a job acts for: no request, no account signed in.
 fn worker_caller(owner: str) -> Principal { Principal { id: 0, db: [], owner: owner.clone(), actor: "worker", environment: "live", ip: "", request_id: "", route: "", role: "" } }
+
+fn is_role(role: str) -> bool { is_one_of(ROLES, role) }

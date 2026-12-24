@@ -27,6 +27,11 @@ fn second_factor(_user: LoginUser) -> Option<http.Response> needs { sql.Db, Call
 fn has_factor(_user: str) -> bool needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } { false }
 
 //@default
+/// Forgets the second factor of a person who left, by the id of the row.
+fn drop_factor(_user: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {}
+
+//@default
+/// A new password ends a login that waits for its second factor.
 fn drop_challenges(_user: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {}
 
 @derive(sql.Row)
@@ -349,3 +354,6 @@ fn new_account(name: str, email: str, person: str, password_hash: Option<str>) -
     let _ = stored(made)?
     .Some(account)
 }
+
+@derive(sql.Row)
+struct RowId { row_id: str }

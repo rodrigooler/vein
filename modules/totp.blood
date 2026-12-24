@@ -1,0 +1,308 @@
+namespace app
+//@use login
+
+// The second factor of a person: RFC 6238 with SHA-1, 6 digits, steps of 30 seconds and one step of slack, and ten recovery codes. Never logs secrets or codes.
+// TOTP_REQUIRED names the roles that must have one.
+
+//@default
+/// The name of your product in the authenticator app.
+const TOTP_ISSUER: str = "App"
+
+fn second_factor(user: LoginUser) -> Option<http.Response> needs { sql.Db, Caller, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let enrolled = user_db(try sql"SELECT EXISTS (SELECT 1 FROM user_totp_secrets WHERE user_id = ${user.row_id}::text::bigint AND confirmed_at IS NOT NULL)".scalar<bool>(), "totp_status", auth_down())?
+    if !enrolled { return .None }
+    let challenge = new_token("${TOKENS}c_") ?? fail auth_down()
+    let made = user_db(try sql"INSERT INTO login_2fa_challenges (user_id, account_id, token_hash, expires_at) SELECT id, account_id, ${sha_hex(challenge)}, now() + interval '5 minutes' FROM users WHERE id = ${user.row_id}::text::bigint AND deleted_at IS NULL AND status = 'active'".exec(), "create_challenge", auth_down())?
+    if made != 1 { fail auth_down() }
+    log_auth("info", "console_login_challenge", who_facts(user.id, user.owner))
+    .Some(reply(200, obj([("two_factor_required", yes_no(true)), ("two_factor_enrolled", yes_no(true)), ("challenge", text(challenge))])))
+}
+
+fn has_factor(user: str) -> bool needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    user_db(try sql"SELECT EXISTS (SELECT 1 FROM user_totp_secrets t JOIN users u ON u.id = t.user_id WHERE u.public_id = $user AND t.confirmed_at IS NOT NULL)".scalar<bool>(), "totp_status", auth_down())?
+}
+
+fn drop_challenges(user: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let _ = user_db(try sql"DELETE FROM login_2fa_challenges WHERE user_id = (SELECT id FROM users WHERE public_id = $user)".exec(), "complete_reset", auth_down())?
+}
+
+fn drop_factor(user: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let _ = totp_db(try sql"DELETE FROM login_2fa_challenges WHERE user_id = $user::text::bigint".exec())?
+    forget_factor(user)?
+}
+
+@derive(sql.Row)
+struct FactorState { enrolled: bool, remaining: i64 }
+
+@derive(sql.Row)
+struct Factor { row_id: str, sealed: str }
+
+@derive(sql.Row)
+struct FactorUser { row_id: str, id: str, email: str, name: str, role: str, sealed: str }
+
+@derive(sql.Row)
+struct ChallengeOwner { owner: str, user_id: str }
+
+@derive(sql.Row)
+struct Target { row_id: str, role: str }
+
+fn totp_down() -> Stop { Stop { status: 500, code: "totp_store_failed" } }
+
+fn totp_db<T>(move done: Result<T, sql.Error>) -> T needs { Caller, std.sys.Stdio } fails { Stop } {
+    if done.is_err() { log_line("error", "totp_repo_db_error", Caller.principal().request_id, []) }
+    done.ok() ?? fail totp_down()
+}
+
+//@route GET /v1/auth/2fa/enroll Access { kind: "TotpEnrollmentStatus", roles: ROLES, scopes: "console_only", unenrolled: true }
+fn factor_state() -> http.Response needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let found = totp_db(try sql"SELECT t.confirmed_at IS NOT NULL AS enrolled, (SELECT count(*) FROM user_totp_recovery_codes r WHERE r.user_id = t.user_id AND r.used_at IS NULL)::bigint AS remaining FROM user_totp_secrets t JOIN users u ON u.id = t.user_id WHERE u.public_id = ${own_id()} AND u.deleted_at IS NULL".query_opt<FactorState>())?
+    let row = found.clone() ?? FactorState { enrolled: false, remaining: 0 }
+    reply(200, obj([("enrolled", yes_no(row.enrolled)), ("pending", yes_no(found.is_some() && !row.enrolled)), ("recovery_codes_remaining", int(row.remaining))]))
+}
+
+fn totp_at(secret: str, step: i64) -> Option<str> {
+    let key = (try std.enc.base32_decode_vec(secret, .StandardNoPad)).ok() ?? return .None
+    if key.len() != 20 || step < 0 { return .None }
+    let counter: Vec<u8> = []
+    for i in 0..8 { counter.push(((step >> (56 - i * 8).to_i64()) & 255).to_u8()) }
+    let digest = std.crypto.hmac_sha1(key, counter)
+    let at = (digest[19] & 15u8).to_u64()
+    let n = (digest[at] & 127u8).to_u64() * 16777216 + digest[at + 1].to_u64() * 65536 + digest[at + 2].to_u64() * 256 + digest[at + 3].to_u64()
+    let padded = "${1000000 + n % 1000000}"
+    .Some(padded[1..].clone())
+}
+
+/// The step this code belongs to, so its reuse can be refused.
+fn totp_step(secret: str, code: str, at_ms: i64) -> Option<i64> {
+    let now = at_ms / 30000
+    for step in [now - 1, now, now + 1] {
+        let expected = totp_at(secret, step) ?? return .None
+        if std.crypto.ct_eq(expected, code) { return .Some(step) }
+    }
+    .None
+}
+
+test "the RFC 6238 vector, and one step of slack" {
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    assert totp_at(secret, 1) == .Some("287082") && totp_step(secret, "287082", 59000) == .Some(1)
+    assert totp_step(secret, "287082", 89000) == .Some(1) && totp_step(secret, "287082", 90000).is_none() && totp_at("A", 1).is_none()
+}
+
+fn is_code(value: str) -> bool { value.len() == 6 && made_of(value, "0123456789") }
+
+/// AAAA-AAAA-AAAA-AAAA-AAAA-AAAA in base32.
+fn is_recovery_code(value: str) -> bool {
+    let groups = value.split("-")
+    if groups.len() != 6 { return false }
+    for group in groups { if group.len() != 4 || !made_of(group, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") { return false } }
+    true
+}
+
+fn new_recovery_code() -> Option<str> needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(15)).ok() ?? return .None
+    let raw = std.enc.base32_str(bytes, .StandardNoPad)
+    let groups: Vec<str> = []
+    for i in 0u64..6u64 { groups.push(raw[i * 4..i * 4 + 4].clone()) }
+    .Some(std.text.join(groups, "-"))
+}
+
+/// A wrong password or code leaves a row in the audit chain. It never changes the answer.
+fn note_wrong_factor() needs { sql.Db, Caller, std.sys.Env } { let _ = (try reveal("auth.2fa.failed", Caller.principal().actor, .Null)).ok() }
+
+//@route POST /v1/auth/2fa/enroll Access { kind: "TotpEnroll", roles: ROLES, scopes: "console_only", unenrolled: true }
+fn enroll_factor(req: http.Request) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    // Only an absent body starts again: an unreadable one must not replace the pending secret.
+    if req.body_bytes().len == 0 { return start_enrollment()? }
+    let code = read_str(json_object(req, "invalid_request")?, "code") ?? return start_enrollment()?
+    if !is_code(code) { fail bad_request() }
+    let key = "2fa|${own_id()}"
+    let wait = Limits.hit(key, 10, 900000, now_ms())
+    if wait > 0 { Limits.undo(key); return too_many(wait, "rate_limited") }
+    let done = try confirm_enrollment(code, sha_hex(session_tokens(req)[0]))
+    if done is .Err(stop) { if stop.code == "invalid_code" { note_wrong_factor() } }
+    settled(key, answer(done))
+}
+
+fn start_enrollment() -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let user = own_profile(totp_down())? ?? fail totp_down()
+    let bytes = (try std.sys.Random.bytes(20)).ok() ?? fail totp_down()
+    let secret = std.enc.base32_str(bytes, .StandardNoPad)
+    let tx = totp_db(try sql.Db.begin(.Immediate))?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let owner = Caller.principal().owner
+        let row_id = totp_db(try sql"SELECT id::text FROM users WHERE public_id = ${user.id}".scalar<str>())?
+        let sealed = (try seal_secret(owner, row_id, secret)).ok() ?? fail totp_down()
+        let written = totp_db(try sql"INSERT INTO user_totp_secrets (user_id, account_id, secret_enc) SELECT id, account_id, $sealed FROM users WHERE public_id = ${user.id} ON CONFLICT (user_id) DO UPDATE SET secret_enc = excluded.secret_enc, confirmed_at = NULL, last_step = NULL, updated_at = now() WHERE user_totp_secrets.confirmed_at IS NULL".exec())?
+        if written == 0 { fail conflict("two_factor_already_enrolled") }
+        audit("auth.2fa.enroll_start", "user:${user.id}", member("pending", yes_no(true)))?
+    }
+    totp_db(try sql.Db.commit(tx))?
+    let label = ""
+    let issuer = ""
+    std.url.encode_component(mut issuer, TOTP_ISSUER)
+    std.url.encode_component(mut label, "$TOTP_ISSUER:${user.email}")
+    reply(200, obj([("secret", text(secret)), ("uri", text("otpauth://totp/$label?secret=$secret&issuer=$issuer&algorithm=SHA1&digits=6&period=30"))]))
+}
+
+fn seal_secret(owner: str, row_id: str, secret: str) -> str needs { sql.Db, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } { seal_field(field_key(owner)?, "user_totp_secrets.secret", row_id, secret)? }
+
+fn own_factor(confirmed: bool) -> Option<Factor> needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    totp_db(try sql"SELECT t.user_id::text AS row_id, t.secret_enc AS sealed FROM user_totp_secrets t JOIN users u ON u.id = t.user_id WHERE u.public_id = ${own_id()} AND (t.confirmed_at IS NOT NULL) = $confirmed AND u.deleted_at IS NULL AND t.secret_enc IS NOT NULL".query_opt<Factor>())?
+}
+
+/// The first valid code turns the second factor on, hands out new recovery codes and ends the other sessions.
+fn confirm_enrollment(code: str, session: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let codes: Vec<str> = []
+    for _ in 0..10 { codes.push(new_recovery_code() ?? fail totp_down()) }
+    let tx = totp_db(try sql.Db.begin(.Immediate))?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let who = Caller.principal()
+        let not_pending = conflict("two_factor_not_pending")
+        let factor = own_factor(false)? ?? fail not_pending
+        let secret = open_field(who.owner, "user_totp_secrets.secret", factor.row_id, factor.sealed) ?? fail not_pending
+        let step = totp_step(secret, code, wall_ms()) ?? fail wrong_code()
+        let updated = totp_db(try sql"UPDATE user_totp_secrets SET confirmed_at = now(), last_step = $step, updated_at = now() WHERE user_id = ${factor.row_id}::text::bigint AND confirmed_at IS NULL AND secret_enc = ${factor.sealed}".exec())?
+        if updated != 1 { fail not_pending }
+        let _ = totp_db(try sql"DELETE FROM user_totp_recovery_codes WHERE user_id = ${factor.row_id}::text::bigint".exec())?
+        let hashes: Vec<str> = []
+        for one in codes { hashes.push(sha_hex(one)) }
+        let _ = totp_db(try sql"INSERT INTO user_totp_recovery_codes (user_id, account_id, code_hash) SELECT u.id, u.account_id, h FROM users u, unnest(string_to_array(${std.text.join(hashes, " ")}::text, ' ')) h WHERE u.id = ${factor.row_id}::text::bigint".exec())?
+        end_other_sessions(factor.row_id, session)?
+        audit("auth.2fa.enroll", who.actor, member("enrolled", yes_no(true)))?
+    }
+    totp_db(try sql.Db.commit(tx))?
+    reply(200, member("recovery_codes", text_list(codes)))
+}
+
+fn wrong_code() -> Stop { Stop { status: 401, code: "invalid_code" } }
+
+fn end_other_sessions(user: str, session: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let _ = totp_db(try sql"UPDATE user_sessions SET revoked_at = now() WHERE user_id = $user::text::bigint AND token_hash <> $session AND revoked_at IS NULL".exec())?
+}
+
+/// True once per step: a code seen before, or older, is a replay.
+fn step_taken(user: str, step: i64) -> bool needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    totp_db(try sql"UPDATE user_totp_secrets SET last_step = $step, updated_at = now() WHERE user_id = $user::text::bigint AND (last_step IS NULL OR last_step < $step)".exec())? == 1
+}
+
+//@route POST /v1/auth/2fa/disable Access { kind: "TotpDisable", roles: ROLES, scopes: "console_only" }
+fn disable_factor(req: http.Request) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let body = json_object(req, "invalid_request")?
+    let password = read_str(body, "password") ?? ""
+    let code = read_str(body, "code") ?? ""
+    if password.is_empty() || !is_code(code) { fail bad_request() }
+    let key = "2fa|${own_id()}"
+    let wait = Limits.hit(key, 10, 900000, now_ms())
+    if wait > 0 { Limits.undo(key); return too_many(wait, "rate_limited") }
+    let done = try disable_with(password, code, sha_hex(session_tokens(req)[0]))
+    if done is .Err(stop) { if stop.status == 401u16 { note_wrong_factor() } }
+    settled(key, answer(done))
+}
+
+fn disable_with(password: str, code: str, session: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let me = own_profile(totp_down())? ?? fail totp_down()
+    let user = (try login_user(me.email)).ok() ?? .None
+    let known = user ?? fail totp_down()
+    let hash = known.password_hash ?? fail totp_down()
+    if !(password_matches(password, hash) ?? false) { fail Stop { status: 401, code: "invalid_credentials" } }
+    let tx = totp_db(try sql.Db.begin(.Immediate))?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let who = Caller.principal()
+        let factor = own_factor(true)? ?? fail conflict("two_factor_not_enrolled")
+        let secret = open_field(who.owner, "user_totp_secrets.secret", factor.row_id, factor.sealed) ?? fail conflict("two_factor_not_enrolled")
+        let step = totp_step(secret, code, wall_ms()) ?? fail wrong_code()
+        if !step_taken(factor.row_id, step)? { fail wrong_code() }
+        let _ = totp_db(try sql"DELETE FROM login_2fa_challenges WHERE user_id = ${factor.row_id}::text::bigint AND used_at IS NULL".exec())?
+        forget_factor(factor.row_id)?
+        end_other_sessions(factor.row_id, session)?
+        audit("auth.2fa.disable", who.actor, member("enrolled", yes_no(false)))?
+    }
+    totp_db(try sql.Db.commit(tx))?
+    http.Response.no_content()
+}
+
+fn forget_factor(user: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let _ = totp_db(try sql"DELETE FROM user_totp_recovery_codes WHERE user_id = $user::text::bigint".exec())?
+    let _ = totp_db(try sql"DELETE FROM user_totp_secrets WHERE user_id = $user::text::bigint".exec())?
+}
+
+//@route DELETE /v1/team/members/{id}/2fa Access { kind: "TotpMemberReset", roles: "owner", scopes: "console_only" }
+fn reset_factor(id: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let who = Caller.principal()
+    let tx = totp_db(try sql.Db.begin(.Immediate))?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let found = totp_db(try sql"SELECT id::text AS row_id, role FROM users WHERE public_id = $id AND deleted_at IS NULL".query_opt<Target>())?
+        let target = found ?? fail Stop { status: 404, code: "user_not_found" }
+        if !is_role(target.role) { fail Stop { status: 404, code: "user_not_found" } }
+        if who.role != "owner" || target.role == "owner" || who.actor == "user:$id" { fail forbidden() }
+        // A login holding the challenge finishes first; ending the sessions last also ends the one it just made.
+        let _ = totp_db(try sql"DELETE FROM login_2fa_challenges WHERE user_id = ${target.row_id}::text::bigint".exec())?
+        forget_factor(target.row_id)?
+        end_other_sessions(target.row_id, "")?
+        audit("auth.2fa.reset", "user:$id", member("sessions_revoked", yes_no(true)))?
+    }
+    totp_db(try sql.Db.commit(tx))?
+    http.Response.no_content()
+}
+
+//@route POST /v1/auth/login/2fa Access { kind: "ConsoleLoginSecondFactor", roles: "", scopes: "none", public: true }
+fn log_in_with_factor(req: http.Request) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    at_most("login:${Caller.principal().ip}", 20, 900000)?
+    need_json_type(req)?
+    let body = body_json(req) ?? .Null
+    let challenge = read_str(body, "challenge") ?? ""
+    let code = read_str(body, "code") ?? ""
+    let recovery = std.text.upper((read_str(body, "recovery_code") ?? "").trim())
+    if !is_token(challenge, "${TOKENS}c_") || (!is_code(code) && !is_recovery_code(recovery)) { fail bad_request() }
+    let found = provide { DbAs(tenant("")) } { user_db(try sql"SELECT owner, user_public_id AS user_id FROM login_2fa_challenge_owner(${sha_hex(challenge)})".query_opt<ChallengeOwner>(), "challenge_owner", auth_down())? }
+    let user = found ?? fail Stop { status: 401, code: "invalid_challenge" }
+    // Both are charged before the check, so guesses in parallel count. Only a success gives them back.
+    let by_user = Limits.hit("2fa|${user.user_id}", 10, 900000, now_ms())
+    let by_place = Limits.hit("${user.user_id}|${Caller.principal().ip}", 10, 900000, now_ms())
+    let wait = std.num.max(by_user, by_place)
+    if wait > 0 { return too_many(wait, "rate_limited") }
+    let token = new_token("${TOKENS}s_") ?? fail auth_down()
+    let done = provide { DbAs(tenant(user.owner)), SignedIn(as_user(user.owner, user.user_id)) } { try finish_challenge(sha_hex(challenge), if is_code(code) { code } else { "" }, recovery, token) }
+    let outcome = done.ok() ?? fail auth_down()
+    if outcome.refusal is .Some(refused) { fail refused.clone() }
+    Limits.undo("2fa|${user.user_id}")
+    Limits.undo("${user.user_id}|${Caller.principal().ip}")
+    signed_in(outcome.user, user.owner, token, [("two_factor_enrolled", yes_no(true))])
+}
+
+/// A refusal here still commits: the wrong code is counted.
+struct Finished { refusal: Option<Stop>, user: std.json.Value }
+
+/// Locks the challenge until the end, so two attempts at one never both pass. Five wrong ones burn it.
+fn finish_challenge(challenge: str, code: str, recovery: str, token: str) -> Finished needs { sql.Db, Caller, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let gone = Finished { refusal: .Some(Stop { status: 401, code: "invalid_challenge" }), user: .Null }
+    let who = Caller.principal()
+    let tx = totp_db(try sql.Db.begin(.Immediate))?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    let outcome = provide { sql.InTx(tx) } {
+        let locked = totp_db(try sql"SELECT user_id::text AS row_id FROM login_2fa_challenges WHERE token_hash = $challenge AND used_at IS NULL AND expires_at > now() FOR UPDATE".query_opt<RowId>())?
+        let found: Option<FactorUser> = if locked is .Some(row) { totp_db(try sql"SELECT u.id::text AS row_id, u.public_id AS id, u.email, u.name, u.role, t.secret_enc AS sealed FROM users u JOIN user_totp_secrets t ON t.user_id = u.id WHERE u.id = ${row.row_id}::text::bigint AND t.confirmed_at IS NOT NULL AND u.deleted_at IS NULL AND u.status = 'active'".query_opt<FactorUser>())? } else { .None }
+        if found is .Some(user) {
+            let secret = open_field(who.owner, "user_totp_secrets.secret", user.row_id, user.sealed) ?? fail totp_down()
+            let passed = if code.is_empty() {
+                totp_db(try sql"UPDATE user_totp_recovery_codes SET used_at = now() WHERE user_id = ${user.row_id}::text::bigint AND code_hash = ${sha_hex(recovery)} AND used_at IS NULL".exec())? == 1
+            } else if totp_step(secret, code, wall_ms()) is .Some(step) { step_taken(user.row_id, step)? } else { false }
+            if passed {
+                let _ = totp_db(try sql"UPDATE login_2fa_challenges SET used_at = now() WHERE token_hash = $challenge AND used_at IS NULL".exec())?
+                insert_session(user.row_id, token)?
+                audit(if code.is_empty() { "auth.2fa.recovery_use" } else { "auth.2fa.login" }, who.actor, member("recovery_used", yes_no(code.is_empty())))?
+                Finished { refusal: .None, user: person_json(user.id, user.email, user.name, user.role) }
+            } else {
+                let _ = totp_db(try sql"UPDATE login_2fa_challenges SET failed_attempts = failed_attempts + 1, used_at = CASE WHEN failed_attempts + 1 >= 5 THEN now() ELSE used_at END WHERE token_hash = $challenge AND used_at IS NULL".exec())?
+                audit("auth.2fa.failed", who.actor, .Null)?
+                Finished { refusal: .Some(wrong_code()), user: .Null }
+            }
+        } else { gone }
+    }
+    totp_db(try sql.Db.commit(tx))?
+    outcome
+}
