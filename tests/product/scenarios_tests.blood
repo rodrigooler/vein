@@ -214,3 +214,19 @@ test "a padded APP_ENV does not switch the captcha off" {
         }
     }
 }
+
+test "a request has the name that the server gave it, also in the audit trail" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        ana.push(("x-request-id", "mine"))
+        assert sent("/v1/notes", "{\"text\":\"x\"}", ana).starts_with("201") && count(sql"SELECT count(*) FROM audit_log WHERE request_id ~ '^req_[0-9a-f]{16}$$'") == 1
+    }
+}
+
+test "the docs page is open and lists every route" {
+    provide { Fresh } {
+        assert seen("/docs", []).contains("<title>API reference</title>")
+        let listed = seen("/openapi.json", [])
+        for path in ["/v1/notes", "/v1/api-keys", "/v1/auth/login", "/docs"] { assert listed.contains("\"$path\":{") }
+    }
+}

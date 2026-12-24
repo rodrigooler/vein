@@ -1,0 +1,113 @@
+namespace app
+//@use kit
+
+// Can a domain receive mail: one question to the name servers of this machine.
+
+/// Can this domain receive mail? MX first; with no MX, an address still accepts it (RFC 5321 5.1).
+/// "has_mx", "address_only", "no_mx", or "timeout" / "dns_failure" when nobody could say.
+fn mail_exchange(domain: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs } {
+    // A label is at most 63 bytes; a longer or an empty one is no domain, and would break the question.
+    for label in domain.split(".") { if label.is_empty() || label.len() > 63 { return "no_mx" } }
+    let config = (try std.sys.Fs.read_text("/etc/resolv.conf")).ok() ?? ""
+    let last = "dns_failure"
+    for line in config.split("\n") {
+        let words = line.split_whitespace()
+        if words.len() < 2 || words[0] != "nameserver" { continue }
+        last = ask_mx(words[1], domain) ?? "dns_failure"
+        if last == "absent" { return mail_address(domain) }
+        if last == "has_mx" || last == "no_mx" { return last }
+    }
+    last
+}
+
+/// false only when the domain of the address surely takes no mail: a name server that is down must not turn a client away.
+fn receives_mail(email: str) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs } {
+    let at = (try email.rfind("@")).ok() ?? return false
+    mail_exchange(std.text.lower(email[at + 1..])) != "no_mx"
+}
+
+fn mail_address(domain: str) -> str needs { std.sys.Dns } {
+    let found = try std.sys.Dns.resolve(domain)
+    match found {
+        .Ok(all) => if all.is_empty() { "no_mx" } else { "address_only" },
+        .Err(.NotFound { .. }) => "no_mx",
+        .Err(_) => "dns_failure",
+    }
+}
+
+/// One question over UDP. None: the server could not be reached.
+fn ask_mx(server: str, domain: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let addr = (try std.sys.SocketAddr.parse_ip(server, 53u16)).ok() ?? return .None
+    let id = (try std.sys.Random.bytes(2)).ok() ?? return .None
+    let asked = mx_question(domain, id[0], id[1])
+    let fd = (try std.sys.Net.socket(addr.family(), .Datagram)).ok() ?? return .None
+    defer { let _ = (try std.sys.Net.close(move fd)).ok() }
+    if (try std.sys.Net.send_to(fd, addr, asked.view_of())).is_err() { return .None }
+    let poller = (try std.sys.Poll.open()).ok() ?? return .None
+    defer { let _ = (try std.sys.Poll.close(mut poller)).ok() }
+    if (try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_err() { return .None }
+    // Three tries at most: an answer to somebody else's question is dropped.
+    for _k in 0..3 {
+        let events: Vec<std.sys.PollEvent> = []
+        let ready = (try std.sys.Poll.wait(mut poller, mut events, .Some(5000000000u64))).ok() ?? return .None
+        if ready == 0 { return .Some("timeout") }
+        let got = std.bytes.Bytes.new()
+        let from = (try std.sys.Net.recv_from(fd, mut got, 4096)).ok() ?? return .None
+        if from.addr == addr && from.len >= asked.len() - 11 && got.byte(0) == id[0] && got.byte(1) == id[1] { return .Some(mx_answer(got, asked.len() - 11)) }
+    }
+    .None
+}
+
+fn mx_question(domain: str, id0: u8, id1: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // Recursion wanted, one question, one extra record: the size of answer this side takes.
+    for b in [id0, id1, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] { out.push_byte(b) }
+    for label in domain.split(".") { out.push_byte(label.len().to_u8()); out.push_str(label) }
+    for b in [0u8, 0u8, 15u8, 0u8, 1u8, 0u8, 0u8, 41u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { out.push_byte(b) }
+    out
+}
+
+/// "has_mx", "no_mx" (RFC 7505: the only exchange is the root), "absent", or "dns_failure". start is where the answers begin.
+fn mx_answer(got: std.bytes.Bytes, start: u64) -> str {
+    let code = got.byte(3) & 15u8
+    if code == 3u8 { return "absent" }
+    if code != 0u8 { return "dns_failure" }
+    let at = start
+    let refused = false
+    for _k in 0..pair_at(got, 6) {
+        while at < got.len() {
+            let size = got.byte(at)
+            if size >= 192u8 { at = at + 2; break }
+            at = at + size.to_u64() + 1
+            if size == 0u8 { break }
+        }
+        if at + 10 > got.len() { return "dns_failure" }
+        let size = pair_at(got, at + 8)
+        if at + 10 + size > got.len() { return "dns_failure" }
+        if pair_at(got, at) == 15 && size >= 3 {
+            if got.byte(at + 12) != 0u8 { return "has_mx" }
+            refused = true
+        }
+        at = at + 10 + size
+    }
+    if refused { "no_mx" } else if (got.byte(2) & 2u8) != 0u8 { "dns_failure" } else { "absent" }
+}
+
+fn pair_at(got: std.bytes.Bytes, at: u64) -> u64 { got.byte(at).to_u64() * 256 + got.byte(at + 1).to_u64() }
+
+fn mx_sample(code: u8, answer: Vec<u8>) -> str {
+    let asked = mx_question("a.br", 7u8, 9u8)
+    let start = asked.len() - 11
+    let got = std.bytes.Bytes.new()
+    for b in [7u8, 9u8, 129u8, 128u8 + code, 0u8, 1u8, 0u8, if answer.is_empty() { 0u8 } else { 1u8 }, 0u8, 0u8, 0u8, 0u8] { got.push_byte(b) }
+    for i in 12..start { got.push_byte(asked.byte(i)) }
+    for b in answer { got.push_byte(b) }
+    mx_answer(got, start)
+}
+
+test "an answer is read, a broken one is a failure" {
+    assert mx_sample(0u8, [192u8, 12u8, 0u8, 15u8, 0u8, 1u8, 0u8, 0u8, 0u8, 9u8, 0u8, 5u8, 0u8, 10u8, 1u8, 109u8, 0u8]) == "has_mx"
+    assert mx_sample(0u8, [192u8, 12u8, 0u8, 15u8, 0u8, 1u8, 0u8, 0u8, 0u8, 9u8, 0u8, 3u8, 0u8, 0u8, 0u8]) == "no_mx"
+    assert mx_sample(0u8, []) == "absent" && mx_sample(3u8, []) == "absent" && mx_sample(2u8, []) == "dns_failure"
+    assert mx_sample(0u8, [192u8, 12u8, 0u8, 15u8]) == "dns_failure" && mx_sample(0u8, [200u8]) == "dns_failure"
+}

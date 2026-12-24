@@ -1,7 +1,7 @@
 namespace app
 
 // An app of ready parts: what it switches on, what it replaces, and routes of its own.
-//@use totp team keys webhooks idempotency turnstile
+//@use totp team keys webhooks idempotency turnstile documents mx envelope docs
 
 const KEY_BRAND: str = "shop"
 

@@ -1,0 +1,50 @@
+namespace app
+//@use kit
+
+// Around every request: its id, the headers of every answer, one log line.
+
+//@default
+/// x-request-id: made here, never taken from the client, in the answer and in every log line. A handler reads it with req.header.
+pub layer AppAround: http.App needs { http.App, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let started = now_ms()
+        let id = short_id("req_") ?? return failure(500, "internal_error")
+        let named = with_first_header(req, "x-request-id", id)
+        let res = in_envelope(http.App.handle(mut named), id)
+        log_request(named, res.status, now_ms() - started, id)
+        res
+    }
+    ..
+}
+
+/// An answer that nobody stores unless it says so, that no browser reads as another type, and that names its request.
+fn in_envelope(move res: http.Response, id: str) -> http.Response {
+    let out = res
+    if out.header("cache-control").is_none() { out = out.with_header("cache-control", "no-store") }
+    out.with_header("x-request-id", id).with_header("x-content-type-options", "nosniff")
+}
+
+/// {"level", "event": "http_request", "request_id", "method", "route", "status", "ms"} on stderr. The route is the pattern, /v1/orders/{id}: what a client puts in a path or a query is not logged.
+fn log_request(req: http.Request, status: u16, ms: i64, id: str) needs { std.sys.Stdio } {
+    let level = if status == 500 { "error" } else if status > 500 { "warn" } else { "info" }
+    log_line(level, "http_request", id, [("method", text(method_name(req))), ("route", text(route_pattern(req))), ("status", int(status.to_i64())), ("ms", int(ms))])
+}
+
+fn route_pattern(req: http.Request) -> str { "${req.pattern}" }
+
+/// A copy of the request with this header before the ones of the client, so req.header finds it and never a forged one.
+fn with_first_header(req: http.Request, name: str, value: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(req.rx.view_of())
+    let start = rx.len()
+    rx.push_str("$name: $value\r\n")
+    rx.push_bytes(req.rx.view_span(req.head.headers))
+    let head = http.RequestHead { headers: std.bytes.Span { off: start.to_u32(), len: (rx.len() - start).to_u32() }, header_count: req.head.header_count + 1u32, header_mask: 0xffu8, ..req.head }
+    http.Request { head, body_span: req.body_span, trailers: req.trailers, params: req.params, param_count: req.param_count, route_id: req.route_id, match_status: req.match_status, allow: req.allow.clone(), pattern: req.pattern.clone(), rx }
+}
+
+test "every answer names its request and is not stored, unless it says so" {
+    let plain = in_envelope(http.Response.text(200, "x"), "req_1")
+    assert plain.header("x-request-id") == .Some("req_1") && plain.header("cache-control") == .Some("no-store") && plain.header("x-content-type-options") == .Some("nosniff")
+    assert in_envelope(http.Response.text(200, "x").with_header("cache-control", "public"), "req_1").header("cache-control") == .Some("public")
+}

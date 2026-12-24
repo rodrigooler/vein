@@ -3220,6 +3220,10 @@ fn refusal(why: Stop) -> http.Response {
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
     ready = run(base, {"a.blood": "namespace app\n//@use kit\n\nfn failure(status: u16, code: str) -> http.Response { http.Response.status(status) }"})
     assert "fn failure" not in ready["gen/use_kit.blood"] and "fn at_most" in ready["gen/use_kit.blood"] and "//@default" not in ready["gen/use_kit.blood"] and not [n for n in mine if n.startswith("gen/use_")]
+    envelope = "namespace app\n//@use envelope\n"
+    assert "ApiLive, Api.App, AppAround }" in run(base, {"a.blood": envelope})["gen/main.blood"] and "layer AppAround" in run(base, {"a.blood": envelope})["gen/use_envelope.blood"]
+    ready = run(base, {"a.blood": envelope + "pub layer AppAround: http.App needs { http.App } {\n    ..\n}"})["gen/use_envelope.blood"]
+    assert "layer AppAround" not in ready and "fn in_envelope" in ready and "fn with_first_header" in ready, "an app that wraps the requests itself keeps the pieces"
     for text in ("//@use nothing", "//@use", "//@use kit (tables: yours)", "//@use kit\nfn at_most() {\n}"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
     assert "boot_x() is .Some(why)" in run(base, {"a.blood": "fn boot_x() -> Option<str> needs { std.sys.Env, std.sys.Net } {\n}"})["gen/main.blood"]

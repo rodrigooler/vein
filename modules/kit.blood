@@ -196,6 +196,50 @@ fn is_email(raw: str) -> bool {
     labels.len() >= 2
 }
 
+/// At least two labels of letters, digits and hyphens. Only the last may start or end with a hyphen, and it has two characters.
+fn is_domain(raw: str) -> bool {
+    if !made_of(raw, "abcdefghijklmnopqrstuvwxyz0123456789-.") { return false }
+    let labels = raw.split(".")
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if label.is_empty() || label.len() > 63 { return false }
+        if i + 1 == labels.len() { return i > 0 && label.len() >= 2 }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+    }
+    false
+}
+
+test "a domain has two labels and no stray hyphen" {
+    assert is_domain("mail.example.com") && !is_domain("example") && !is_domain("-a.com") && !is_domain("a..com") && !is_domain("Example.com") && !is_domain("a.c")
+}
+
+/// Upper case without accents. What is not Latin becomes a space.
+/// shortcut: Latin letters up to U+017F and U+1E00 to U+1EFF only; use a full Unicode fold when the standard library has one.
+fn fold(raw: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < raw.len() {
+        let first = raw.byte(i).to_i64()
+        let size = if first < 128 { 1u64 } else if first < 224 { 2u64 } else if first < 240 { 3u64 } else { 4u64 }
+        if size == 1 { out.push_byte(raw.byte(i)); i = i + 1; continue }
+        let point = if size == 2 { first - 192 } else if size == 3 { first - 224 } else { first - 240 }
+        for k in 1u64..size { if i + k < raw.len() { point = point * 64 + (raw.byte(i + k).to_i64() - 128) } }
+        i = i + size
+        // Combining marks belong to the letter before them.
+        if point >= 768 && point <= 879 { continue }
+        if point == 223 { out.push("SS"); continue }
+        if point == 329 { out.push(" N"); continue }
+        let letter = if point >= 192 && point <= 383 { LATIN.byte((point - 192).to_u64()) } else if point >= 7680 && point <= 7935 { LATIN_MORE.byte((point - 7680).to_u64()) } else { 45u8 }
+        out.push_byte(if letter == 45u8 { 32u8 } else { letter })
+    }
+    std.text.upper(out)
+}
+
+const LATIN: str = "AAAAAA-CEEEEIIII-NOOOOO--UUUUY--AAAAAA-CEEEEIIII-NOOOOO--UUUUY-YAAAAAACCCCCCCCDD--EEEEEEEEEEGGGGGGGGHH--IIIIIIIIII--JJKK-LLLLLL----NNNNNN---OOOOOO--RRRRRRSSSSSSSSTTTT--UUUUUUUUUUUUWWYYYZZZZZZS"
+const LATIN_MORE: str = "AABBBBBBCCDDDDDDDDDDEEEEEEEEEEFFGGHHHHHHHHHHIIIIKKKKKKLLLLLLLLMMMMMMNNNNNNNNOOOOOOOOPPPPRRRRRRRRSSSSSSSSSSTTTTTTTTUUUUUUUUUUVVVVWWWWWWWWWWXXXXYYZZZZZZHTWY-S----AAAAAAAAAAAAAAAAAAAAAAAAEEEEEEEEEEEEEEEEIIIIOOOOOOOOOOOOOOOOOOOOOOOOUUUUUUUUUUUUUUYYYYYYYY------"
+
+test "accents do not matter to a search" { assert fold("José d'Ávila ß Ñandú") == "JOSE D'AVILA SS NANDU" && fold("Jose\u{301}") == "JOSE" }
+
 /// Lowercase letters, digits and these.
 fn only_bytes(value: str, others: str) -> bool {
     for i in 0..value.len() {

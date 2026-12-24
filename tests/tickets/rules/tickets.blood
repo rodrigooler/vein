@@ -1,21 +1,9 @@
 namespace app
 
-//@use kit
+//@use documents
 
 @derive(sql.Row, std.Json)
 struct Ticket { id: i64, title: str, email: str, cpf: Option<str>, priority: str, hours: i64, due_on: Option<str>, status: str, reason: Option<str>, created_at: str }
-
-fn is_cpf(v: str) -> bool {
-    if v.len() != 11 || !made_of(v, "0123456789") || v.replace(v[0..1], "").is_empty() { return false }
-    cpf_digit(v, 9) == v.byte(9).to_i64() - 48 && cpf_digit(v, 10) == v.byte(10).to_i64() - 48
-}
-
-fn cpf_digit(v: str, count: u64) -> i64 {
-    let sum = 0
-    for i in 0..count { sum = sum + (v.byte(i).to_i64() - 48) * (count + 1 - i).to_i64() }
-    let rest = sum % 11
-    if rest < 2 { 0 } else { 11 - rest }
-}
 
 //@public POST /v1/tickets 201
 fn add_ticket(t: NewTicket) -> Ticket needs { sql.Db } fails { Stop } {

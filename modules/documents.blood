@@ -1,0 +1,105 @@
+namespace app
+//@use kit
+
+// Brazilian documents and phones: CPF, CNPJ (also with letters), numbers with their area code.
+
+fn only_digits(raw: str) -> str { document_chars(raw, false) }
+
+/// Digits, and with letters also A to Z, uppercased; everything else is punctuation.
+fn document_chars(raw: str, letters: bool) -> str {
+    let out = ""
+    let upper = std.text.upper(raw)
+    for i in 0..upper.len() {
+        let b = upper.byte(i)
+        if std.text.is_ascii_digit(b) || (letters && std.text.is_ascii_upper(b)) { out.push_byte(b) }
+    }
+    out
+}
+
+fn is_cpf(document: str) -> bool {
+    document.len() == 11 && only_digits(document) == document && !one_char(document) && check_digit(document, 9, 10) == document.byte(9).to_i64() - 48 && check_digit(document, 10, 11) == document.byte(10).to_i64() - 48
+}
+
+fn is_cnpj(document: str) -> bool {
+    if document.len() != 14 || document_chars(document, true) != document || one_char(document) { return false }
+    if !std.text.is_ascii_digit(document.byte(12)) || !std.text.is_ascii_digit(document.byte(13)) { return false }
+    check_digit(document, 12, 9) == document.byte(12).to_i64() - 48 && check_digit(document, 13, 9) == document.byte(13).to_i64() - 48
+}
+
+/// Modulo 11 over the first count characters; weights grow from 2 at the right and restart after top.
+fn check_digit(document: str, count: u64, top: i64) -> i64 {
+    let sum = 0
+    let weight = 2
+    for back in 1u64..count + 1 {
+        sum = sum + weight * (document.byte(count - back).to_i64() - 48)
+        weight = if weight == top { 2 } else { weight + 1 }
+    }
+    let rest = sum % 11
+    if rest < 2 { 0 } else { 11 - rest }
+}
+
+fn one_char(document: str) -> bool {
+    for i in 1u64..document.len() { if document.byte(i) != document.byte(0) { return false } }
+    true
+}
+
+/// The document in a cell of an official file: a valid alphanumeric CNPJ, or whatever has 11 or 14 digits.
+fn document_of_any_kind(raw: str) -> Option<str> {
+    let letters = document_chars(raw, true)
+    let digits = only_digits(raw)
+    if letters != digits && is_cnpj(letters) { return .Some(letters) }
+    if digits.len() == 11 || digits.len() == 14 { .Some(digits) } else { .None }
+}
+
+fn mask_document(document: str) -> str {
+    if document.len() == 11 { return "***.${document[3..6]}.${document[6..9]}-**" }
+    if document.len() == 14 { return "**.${document[2..5]}.${document[5..8]}/${document[8..12]}-**" }
+    "***"
+}
+
+/// A valid CPF or CNPJ without its punctuation, or None: for a form that takes either, punctuated or not.
+fn document_of(raw: str) -> Option<str> {
+    let document = document_of_any_kind(raw) ?? return .None
+    if is_document(document) { .Some(document) } else { .None }
+}
+
+fn is_document(value: str) -> bool { is_cpf(value) || is_cnpj(value) }
+
+fn cpf_text(cpf: str) -> str { if cpf.len() == 11 { "${cpf[0..3]}.${cpf[3..6]}.${cpf[6..9]}-${cpf[9..11]}" } else { cpf.clone() } }
+
+fn cnpj_text(cnpj: str) -> str { if cnpj.len() == 14 { "${cnpj[0..2]}.${cnpj[2..5]}.${cnpj[5..8]}/${cnpj[8..12]}-${cnpj[12..14]}" } else { cnpj.clone() } }
+
+test "check digits, masks and punctuation" {
+    assert is_cpf("11144477735") && !is_cpf("11144477734") && !is_cpf("11111111111") && !is_cpf("111.444.777-35")
+    assert is_cnpj("58979037000193") && is_cnpj("12ABC34501DE35") && !is_cnpj("12ABC34501DE36") && !is_cnpj("12abc34501de35")
+    assert document_of("111.444.777-35") == .Some("11144477735") && document_of("12.abc.345/01de-35") == .Some("12ABC34501DE35") && document_of("111.444.777-34").is_none() && document_of("").is_none()
+    assert mask_document("11144477735") == "***.444.777-**" && cpf_text("11144477735") == "111.444.777-35" && cnpj_text("58979037000193") == "58.979.037/0001-93"
+}
+
+/// A Brazilian number: "+5516991234567", its area code, and whether it is a mobile.
+struct Phone { e164: str, ddd: str, mobile: bool }
+
+/// With or without +55, the trunk zero and punctuation. The error is phone_length, phone_ddd_unknown, phone_mobile_prefix or phone_landline_prefix.
+fn phone_of(raw: str) -> Result<Phone, str> {
+    let digits = only_digits(raw)
+    if digits.len() >= 12 && digits.starts_with("55") { digits = digits[2..].clone() }
+    if digits.starts_with("0") { digits = digits[1..].clone() }
+    if digits.len() != 10 && digits.len() != 11 { return .Err("phone_length") }
+    let ddd = digits[0..2].clone()
+    // Anatel area codes in use.
+    if !has_word("11 12 13 14 15 16 17 18 19 21 22 24 27 28 31 32 33 34 35 37 38 41 42 43 44 45 46 47 48 49 51 53 54 55 61 62 63 64 65 66 67 68 69 71 73 74 75 77 79 81 82 83 84 85 86 87 88 89 91 92 93 94 95 96 97 98 99", ddd) { return .Err("phone_ddd_unknown") }
+    let first = digits.byte(2)
+    let mobile = digits.len() == 11
+    if mobile && first != 57u8 { return .Err("phone_mobile_prefix") }
+    if !mobile && (first < 50u8 || first > 53u8) { return .Err("phone_landline_prefix") }
+    .Ok(Phone { e164: "+55$digits", ddd, mobile })
+}
+
+fn is_phone(value: str) -> bool { phone_of(value).is_ok() }
+
+test "a phone is read or says what is wrong" {
+    for (raw, want) in [("+55 (16) 99123-4567", "+5516991234567 16 true"), ("0 16 3712-3456", "+551637123456 16 false"), ("20 99123-4567", "phone_ddd_unknown"), ("16 89123-4567", "phone_mobile_prefix"), ("16 6712-3456", "phone_landline_prefix"), ("123", "phone_length")] {
+        let got = match phone_of(raw) { .Ok(p) => "${p.e164} ${p.ddd} ${p.mobile}", .Err(why) => why }
+        assert got == want && is_phone(raw) == want.starts_with("+")
+    }
+}

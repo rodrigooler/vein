@@ -56,6 +56,19 @@ fn get_ticket(id: i64) -> Ticket needs { sql.Db } fails { Stop } { row_of(sql"SE
 | Client | `client_ip(req)`: the `CLIENT_IP_HEADER` of a proxy listed in `TRUSTED_PROXY_CIDRS`, else the peer, 127.0.0.1. Blood does not tell who connected, so it is empty when `LISTEN_ADDR` is not a loopback address. `ip_allowed("10.0.0.0/8 192.168.1.7", ip)` |
 | Ids, time, log | `short_id("ord_")`, `new_token("tok_")`, `sha_hex`, `same_secret(a, b)`, `wall_ms()`, `iso_at(ms)`, `iso_of(raw)`, `trimmed_env(name)`, `log_line("info", "paid", request_id, [("id", text(id))])` |
 
+Also `fold(s)`, upper case without accents for a search (`fold("José") == "JOSE"`), and `is_domain(s)`.
+
+## documents, mx, envelope, docs
+
+Four small parts that need only `kit` and bring no table.
+
+| Part | Brings |
+|---|---|
+| `documents` | Brazil. `document_of(raw)`: a CPF or CNPJ (also with letters) without punctuation, or None. `is_cpf`, `is_cnpj`, `is_document` and `is_phone` are formats for an input, `@Input(format: "cpf") cpf: str`; the first three take it without punctuation only. `phone_of(raw)`: `Result<Phone { e164, ddd, mobile }, str>`. To show one: `cpf_text`, `cnpj_text`, `mask_document` |
+| `mx` | `receives_mail(email)`: false only when the domain surely takes no mail, so a name server that is down turns nobody away. `mail_exchange(domain)` says `has_mx`, `address_only`, `no_mx`, `timeout` or `dns_failure`. Both need `std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Fs` and wait up to 5 s for each name server: never inside a transaction |
+| `envelope` | around every request: a new `x-request-id` in the request, the answer, the audit trail and the logs; `cache-control: no-store` unless the answer sets its own; `nosniff`; one JSON log line on stderr with method, route pattern, status and ms, never the path or the query as sent. An `AppAround` of your own replaces it and can call its `with_first_header`, `in_envelope` and `log_request` |
+| `docs` | `/docs`, a page that shows `/openapi.json`, both open to anyone. The document lists every route, without bodies: write `fn openapi_document() -> str` for more. `const DOCS_TITLE`. The page loads its script from cdn.jsdelivr.net, pinned by hash |
+
 The server does not start with: an `APP_ENV` that is not development, test, staging or production (`kit`, so every module), no `TURNSTILE_SECRET_KEY` outside test or a published one outside development (`turnstile`), or, outside development and test: field keys (`fields`) or audit keys (`audit`) that are missing or published, a `LISTEN_ADDR` that is not loopback, or a `CLIENT_IP_HEADER` without `127.0.0.1` in `TRUSTED_PROXY_CIDRS` (`kit`).
 
 So in production the proxy runs on the same machine, or in the same network namespace of a container. An app that needs no client address can listen elsewhere with its own `fn boot_client_ip() -> Option<str> { .None }`: then `client_ip` is empty, all clients share one limit, a key with a network list is refused, and the audit trail has no address.
