@@ -1,0 +1,5 @@
+namespace app
+
+pub fn Entry.before_shift(old: Entry, input: ShiftEntry) needs { sql.Db, Caller } fails { Refused } {
+    let _ = Entry.add_level(old.id, input.steps)?
+}

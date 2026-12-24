@@ -741,6 +741,11 @@ fn apply_sql_file(file: SqlFile) -> bool needs { sql.Db } fails { sql.Error } {
 }
 '''
 
+COUNTED = '''
+@derive(sql.Row, Copy)
+struct VeinRows { n: i64 }
+'''
+
 HOOK = '''
 /// Who sends the request, as authenticate said. A rule reads it after adding Caller to its needs.
 pub service Caller {
@@ -805,12 +810,9 @@ impl http.Status for Refused {
 }
 
 /// Wrap every query: "db(try sql"...".query_as<T>())?". A duplicate or a broken reference is a Conflict.
-pub fn db<T: std.Clone>(move r: Result<T, sql.Error>) -> T fails { Refused } {
-    match move r {
-        .Ok(v) => v.clone(),
-        .Err(sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation) => fail Refused.Conflict,
-        .Err(_) => fail Refused.Unavailable,
-    }
+pub fn db<T>(move r: Result<T, sql.Error>) -> T fails { Refused } {
+    let conflict = r is .Err(sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation)
+    r.ok() ?? { if conflict { fail Refused.Conflict } else { fail Refused.Unavailable } }
 }
 
 /// One page of a list. Send "next" back as "after"; null means there is no more.
@@ -838,12 +840,22 @@ pub fn idempotency_key(req: http.Request) -> Option<str> fails { Refused } {
 /// Claims an Idempotency-Key inside the create's transaction, or returns the answer saved under it.
 /// A concurrent request with the same key waits here until the first one commits or rolls back.
 pub fn replay(caller: i64, resource: str, key: str, body: str) -> Option<str> needs { sql.Db } fails { Refused } {
-    if key.trim().is_empty() || key.len() > 255 { fail Refused.Invalid }
-    let hash = std.enc.hex_32(std.crypto.sha256(body))
+    let hash = key_hash(key, body)?
     let claimed = db(try sql"INSERT INTO idempotency_keys(caller_id, resource, key, body_hash) VALUES($caller, $resource, $key, $hash) ON CONFLICT DO NOTHING".exec())?
     if claimed == 1 { return .None }
+    .Some(saved_answer(caller, resource, key, hash)?)
+}
+
+/// What the body of a request is compared by. A key that no answer could be saved under is Invalid.
+fn key_hash(key: str, body: str) -> str fails { Refused } {
+    if key.trim().is_empty() || key.len() > 255 { fail Refused.Invalid }
+    std.enc.hex_32(std.crypto.sha256(body))
+}
+
+/// A Conflict when the key belongs to another body, or to nothing.
+fn saved_answer(caller: i64, resource: str, key: str, hash: str) -> str needs { sql.Db } fails { Refused } {
     let saved = db(try sql"SELECT response FROM idempotency_keys WHERE caller_id = $caller AND resource = $resource AND key = $key AND body_hash = $hash".scalar_opt<str>())?
-    .Some(saved ?? fail Refused.Conflict)
+    saved ?? fail Refused.Conflict
 }
 
 pub fn remember(caller: i64, resource: str, key: str, response: str) needs { sql.Db } fails { Refused } {
@@ -952,13 +964,37 @@ LIST = '''    fn list(q: %S%Query, req: http.Request) -> Page<%P%> fails { Refus
 %predicates%        ])
         // One row more than asked tells whether there is a next page.
         let items = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE $matches ORDER BY id LIMIT ${q.limit + 1}".query_as<%P%>())?
-        let next: Option<i64> = .None
+%empty%        let next: Option<i64> = .None
         if items.len() > q.limit.to_u64() {
             items = items.slice(0, q.limit.to_u64())
             next = .Some(items[items.len() - 1].id)
         }
         Page { items, next }
     }
+'''
+
+ONCE = '''// Saves the answer under its Idempotency-Key, so a retry gets it back and creates nothing.
+fn once_%name%(input: New%P%, %once_param%) -> %P% needs { %needs% } fails { Refused } {
+%no_key%    if replay(%caller%, "%table%", key, body_of_%name%(input))? is .Some(saved) {
+        return (try std.json.decode<%P%>(saved)).ok() ?? fail Refused.Unavailable
+    }
+    let row = create_%name%(input)?
+    remember(%caller%, "%table%", key, std.json.encode(row))?
+    row
+}
+'''
+
+# For a create that no rule, limit or other user's row can refuse.
+ONCE_ONLY = '''// The row and its answer in one statement, so both are kept or neither. A retry finds the key and creates nothing.
+fn once_%name%(input: New%P%, %once_param%) -> %P% needs { %needs% } fails { Refused } {
+%no_key%    let hash = key_hash(key, body_of_%name%(input))?
+    let made = try sql"WITH vein_made AS (INSERT INTO %table%(%names%) SELECT %values% WHERE NOT EXISTS (SELECT 1 FROM idempotency_keys WHERE caller_id = %caller_sql% AND resource = '%table%' AND key = $key) RETURNING ${cols_%name%()}), vein_kept AS (INSERT INTO idempotency_keys(caller_id, resource, key, body_hash, response) SELECT %caller_sql%, '%table%', $key, $hash, row_to_json(vein_made)::text FROM vein_made) SELECT * FROM vein_made".returning_opt<%P%>()
+    // Two requests with one key at the same time: the second waits for the first, breaks on its key and creates nothing.
+    if !(made is .Err(sql.Error.UniqueViolation)) {
+        if db(move made)? is .Some(row) { return row.clone() }
+    }
+    (try std.json.decode<%P%>(saved_answer(%caller%, "%table%", key, hash)?)).ok() ?? fail Refused.Unavailable
+}
 '''
 
 RESOURCE = '''
@@ -994,7 +1030,7 @@ pub service %S% {
     fn list(q: %S%Query, req: http.Request) -> Page<%P%> fails { Refused }
 
     @http.get(path: "/{id}")
-    fn get(id: i64) -> %P% fails { std.NotFound, Refused }
+%get_with%    fn get(id: i64%get_param%) -> %P% fails { std.NotFound, Refused }
 
     @http.post(path: "/", status: 201)
     @http.body(input)
@@ -1011,8 +1047,8 @@ pub service %S% {
 
 pub layer %S%Sql: %S% needs { %needs% } {
 %list%
-    fn get(id: i64) -> %P% fails { std.NotFound, Refused } {
-%may_read%        let found = db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE id = $id%scope%".query_opt<%P%>())?
+    fn get(id: i64%get_param%) -> %P% fails { std.NotFound, Refused } {
+%may_read%        let found = db(try sql"/* by key */ SELECT ${cols_%name%()} FROM %table% WHERE id = $id%read_scope%".query_opt<%P%>())?
         found ?? fail std.NotFound {}
     }
 
@@ -1034,16 +1070,7 @@ fn body_of_%name%(input: New%P%) -> str {
 %body_parts%    text
 }
 
-// Saves the answer under its Idempotency-Key, so a retry gets it back and creates nothing.
-fn once_%name%(input: New%P%, %once_param%) -> %P% needs { %needs% } fails { Refused } {
-%no_key%    if replay(%caller%, "%table%", key, body_of_%name%(input))? is .Some(saved) {
-        return (try std.json.decode<%P%>(saved)).ok() ?? fail Refused.Unavailable
-    }
-    let row = create_%name%(input)?
-    remember(%caller%, "%table%", key, std.json.encode(row))?
-    row
-}
-
+%once%
 %pure%// A write with a rule that uses the database runs with it in one transaction; update and delete then hold the row lock.
 fn create_%name%(input: New%P%) -> %P% needs { %needs% } fails { Refused } {
 %own_refs%%before_create%%computed%    %settle_new%db(try sql"INSERT INTO %table%(%names%) VALUES(%values%) RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
@@ -1125,6 +1152,15 @@ pub fn %P%.add_%field%(id: i64, by: i64) -> %P% needs { %save_needs% } fails { R
 }
 '''
 
+# One statement, for a table whose writes have nothing else to check.
+ADD_ONLY = '''
+/// Adds "by" (negative takes away) in one statement. Outside min and max is a Conflict.
+pub fn %P%.add_%field%(id: i64, by: i64) -> %P% needs { %save_needs% } fails { Refused } {
+    let saved = db(try sql"UPDATE %table% SET %field% = %field% + $by, updated_at = clock_timestamp() WHERE id = $id%scope% AND %field%::numeric + $by::bigint BETWEEN %low% AND %high% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
+    saved ?? fail Refused.Conflict
+}
+'''
+
 SEARCH = '''
 @derive(Eq, Show)
 pub struct %P%Filter {
@@ -1154,13 +1190,16 @@ fn settle_%name%(%old%: Option<%P%>, move row: %P%) -> %P% needs { sql.Db } fail
 '''
 
 # Taking the parent's lock after the write is safe: it does not conflict with the lock a foreign key takes, and the
-# count starts after the lock is held, so it sees every row committed by the requests that held it before.
+# count is a statement of its own that starts after the lock is held, so it sees every row committed by the requests
+# that held it before. Both travel in one message. The count stops at the first row too many.
 LIMIT = '''    %parent%
         let counted = %was%
         if %now%!counted {
-            let _ = db(try sql"SELECT id FROM %parents% WHERE id = ${parent} FOR NO KEY UPDATE".scalar_opt<i64>())?
-            let rows = db(try sql"SELECT count(*) FROM %table% WHERE %per% = ${parent}%where%".scalar<i64>())?
-            if rows > %max% { fail Refused.Conflict }
+            let both = sql.batch()
+            let _ = both.exec(sql"SELECT id FROM %parents% WHERE id = ${parent} FOR NO KEY UPDATE")
+            let held = both.query_one<VeinRows>(sql"SELECT count(*) AS n FROM (SELECT 1 FROM %table% WHERE %per% = ${parent}%where% LIMIT %over%) some_rows")
+            let answers = db(try both.run())?
+            if db(try answers.one(held))?.n > %max% { fail Refused.Conflict }
         }
     }
 '''
@@ -1328,9 +1367,15 @@ pub layer SignedIn(user: User): Caller {
     fn role() -> UserRole { user.role }
 }
 
+/// For the reads, which ask the database who calls inside their own statement. No row belongs to 0.
+layer VeinNobody: Caller {
+    fn id() -> i64 { 0 }
+    fn role() -> UserRole { UserRole.%first_role% }
+}
+
 fn caller(got: Option<str>) -> Option<User> needs { sql.Db } fails { Refused } {
     let .Some(token) = got else { return .None }
-    db(try sql"SELECT ${cols_user()} FROM users WHERE token_hash = ${token_hash(token)}".query_opt<User>())?
+    db(try sql"/* by key */ SELECT ${cols_user()} FROM users WHERE token_hash = ${token_hash(token)}".query_opt<User>())?
 }
 
 /// No proxy or browser may keep a copy of a token.
@@ -1404,6 +1449,18 @@ USER_MOUNT = '''        let .Some(found) = (try caller(r.bearer())).ok() else { 
         provide { SignedIn(user), %layer% } { %S%.handle(mut r) }
 '''
 
+# A read asks for its rows and its token in one message, and answers 200 only with rows that the token may see.
+READ_MOUNT = '''        if r.method() is .Get {
+            let token = r.bearer() ?? return unauthorized()
+            let answer = provide { VeinNobody, %layer% } { %S%.handle(mut r) }
+            if answer.status == 200 { return answer }
+            // Anything else says first who may not ask.
+            let .Some(found) = (try caller(.Some(token))).ok() else { return http.Response.status(500) }
+            let .Some(user) = found else { return unauthorized() }
+%may%            return answer
+        }
+'''
+
 SAMPLE = '''
 /// A valid input for the generated tests. When your rules refuse it, write your own %P%.sample.
 fn %P%.sample(%params%) -> %P% {
@@ -1416,6 +1473,97 @@ TX = '''        let tx = db(try sql.Db.begin(.Immediate))?
         let row = provide { sql.InTx(tx) } { %call%? }
         db(try sql.Db.commit(tx))?
         row
+'''
+
+# No timer: a lookup that finds nobody else leaves at once, and those that come while messages are on their way leave together in the next one.
+GATHER = '''
+const VEIN_MESSAGES: u64 = 3
+const VEIN_LOOKUPS: u64 = 16
+
+/// Lookups by key of different requests that wait for the database together share one message to it.
+pub struct VeinGate { waiting: std.sync.Shared<std.sync.Mutex<VeinWaiting>> }
+
+linear struct VeinWaiting { lookups: Vec<VeinLookup>, leaders: u64 }
+
+linear struct VeinLookup { op: sql.BatchOp, reply: std.sync.Sink<VeinTold> }
+
+/// Lead: carry the next message. Done: the rows, or None when the shared message failed.
+enum VeinTold { Lead, Done(Option<sql.BatchOut>) }
+
+pub fn VeinGate.new() -> VeinGate { VeinGate { waiting: std.sync.Shared.new_mutex(VeinWaiting { lookups: [], leaders: 0 }) } }
+
+pub fn VeinGate.close(move gate: VeinGate) {
+    let VeinGate { waiting } = move gate
+    std.sync.Shared.release_mutex_with(move waiting) { move w =>
+        let VeinWaiting { lookups, leaders: _ } = move w
+        for lookup in move lookups {
+            let VeinLookup { op: _, reply } = move lookup
+            std.sync.Sink.release(move reply)
+        }
+    }
+}
+
+/// The pool, except for the lookups that vein marked: they go through the gate.
+pub layer VeinGathered(pool: sql.pg.Pool, gate: VeinGate): sql.Db needs { %net% } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        provide { sql.pg.Pooled(pool) } {
+            // A slow statement would hold everyone in its message, so only the mark joins.
+            if !(tx is .Auto) || !s.starts_with("/* by key */") { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+            let values: Vec<sql.Val> = []
+            for v in params { values.push(v.clone()) }
+            // After a shared message that failed each one asks alone, so an error reaches only the request that caused it.
+            vein_gather(gate, sql.BatchOp { kind, sql: s.clone(), params: move values, stmt_id }) ?? sql.Db.run(tx, kind, s, params, stmt_id)?
+        }
+    }
+%pass_%}
+
+fn vein_gather(gate: VeinGate, move op: sql.BatchOp) -> Option<sql.BatchOut> needs { sql.Db } {
+    // Room for one Lead of every leader and the Done after them.
+    let told = std.sync.Channel.new<VeinTold>(VEIN_MESSAGES + 1)
+    defer std.sync.Channel.release(move told)
+    let lookup = VeinLookup { op: move op, reply: told.sink() }
+    let lead = gate.waiting.with_mutex { mut w =>
+        w.lookups.push(move lookup)
+        if w.leaders < VEIN_MESSAGES { w.leaders += 1; true } else { false }
+    }
+    if lead { vein_carry(gate) }
+    while true {
+        match (try told.recv()) {
+            .Ok(.Done(out)) => return out,
+            .Ok(.Lead) => vein_carry(gate),
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+/// Sends everything that waits as one message and hands out the rows. Whoever came meanwhile leads the next one.
+fn vein_carry(gate: VeinGate) needs { sql.Db } {
+    let ops: Vec<sql.BatchOp> = []
+    let replies: Vec<std.sync.Sink<VeinTold>> = []
+    let taken: Vec<VeinLookup> = gate.waiting.with_mutex { mut w =>
+        let first: Vec<VeinLookup> = []
+        while first.len() < VEIN_LOOKUPS && w.lookups.len() > 0 { first.push((try w.lookups.remove(0)).ok() ?? break) }
+        first
+    }
+    for lookup in move taken {
+        let VeinLookup { op, reply } = move lookup
+        ops.push(move op)
+        replies.push(move reply)
+    }
+    // In the order of the lookups, from the end: pop takes the last one.
+    let answers: Vec<sql.BatchOut> = if ops.len() == 0 { [] } else { (try sql.Db.run_batch(.Auto, ops)).ok() ?? [] }
+    let whole = answers.len() == ops.len()
+    answers.reverse()
+    for reply in move replies {
+        let _ = reply.try_send(.Done(if whole { (try answers.pop()).ok() } else { .None }))
+        std.sync.Sink.release(move reply)
+    }
+    gate.waiting.with_mutex { mut w =>
+        if w.lookups.len() == 0 { w.leaders -= 1 } else { let _ = w.lookups[0].reply.try_send(.Lead) }
+    }
+}
 '''
 
 MAIN = '''
@@ -1464,18 +1612,18 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
         }
         defer { std.sys.Net.close(move listener) ?? () }
         std.sys.Stdio.eprintln("http://localhost:${port}")
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, sql.pg.Pooled(pool)%once% } {
+%gate%        provide { std.tasks.Tasks = std.tasks.PoolTasks, sql.pg.Pooled(pool)%once% } {
             // Shed nothing: the server already refuses connections past its own limit.
             let limits = http.OffloadOptions { max_in_flight: http.ServeOptions {}.max_conns }
             let workers = http.WorkerPool.new(http.WorkerConfig { offload: limits, workers: std.num.min<u64>(%workers%, http.WorkerPool.max_workers()) })?
             defer workers.release()
             let routes = provide { %fixed_env%%layers%, Api.App%wrap% } { http.compile_app()? }
             scope {
-%background%                provide { VeinWorker(pool, routes%key_arg%%env_arg%), http.SseHub.None } {
+%background%                provide { VeinWorker(pool%gate_arg%, routes%key_arg%%env_arg%), http.SseHub.None } {
                     let running = fork { workers.run() }
                     defer std.tasks.Task.join_ok<()>(move running)
                     defer workers.close()
-                    provide { VeinDoor(pool, routes%key_arg%%env_arg%), http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(workers) } {
+                    provide { VeinDoor(pool%gate_arg%, routes%key_arg%%env_arg%), http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(workers) } {
                         http.serve_exchange_on(listener, http.ServeOptions {%config%})%served%
                     }
                 }
@@ -1485,7 +1633,7 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
 }
 
 /// Accepts, reads and writes for every connection on one thread, and hands each request to a worker: no query or password hash holds the others.
-layer VeinDoor(pool: sql.pg.Pool, routes: http.Router%key_param%%env_param%): http.Exchange%needs% {
+layer VeinDoor(pool: sql.pg.Pool%gate_param%, routes: http.Router%key_param%%env_param%): http.Exchange%needs% {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 0
         for method in [http.Method.Get, .Post, .Put, .Delete, .Patch, .Options, .Head, .Trace, .Connect, .Query] {
@@ -1499,14 +1647,14 @@ layer VeinDoor(pool: sql.pg.Pool, routes: http.Router%key_param%%env_param%): ht
     }
 }
 
-layer VeinWorker(pool: sql.pg.Pool, routes: http.Router%key_param%%env_param%): http.WorkerHandler%needs% {
+layer VeinWorker(pool: sql.pg.Pool%gate_param%, routes: http.Router%key_param%%env_param%): http.WorkerHandler%needs% {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(%with_env%)
     }
 }
 
-fn vein_answer(pool: sql.pg.Pool, routes: http.Router, mut req: http.Request%key_param%) -> http.Response%fn_needs% {
-    provide { sql.pg.Pooled(pool), %layers%, Api.App%wrap% } { http.dispatch(routes, mut req) }
+fn vein_answer(pool: sql.pg.Pool%gate_param%, routes: http.Router, mut req: http.Request%key_param%) -> http.Response%fn_needs% {
+    provide { %db%, %layers%, Api.App%wrap% } { http.dispatch(routes, mut req) }
 }
 '''
 
@@ -1575,6 +1723,23 @@ fn send(req: http.TestReq) -> http.TestRes needs { http.App, sql.Db, sql.pg.Pg, 
         let _ = if res.status < 400 { (try sql.Db.commit(tx)).is_ok() } else { (try sql.Db.rollback(tx)).is_ok() }
     }
     res
+}
+
+/// Outside a transaction a refused statement undoes only itself. A section is one transaction, so there each gets a savepoint.
+layer Alone: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if tx is .In(_) { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        let step = sql.Db.begin(.Immediate)?
+        errdefer { let _ = (try sql.Db.rollback(step)).ok() }
+        let out = sql.Db.run(.In(step), kind, s, params, stmt_id)?
+        sql.Db.commit(step)?
+        out
+    }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
 }
 
 fn text_of(n: u64) -> str {
@@ -1670,15 +1835,21 @@ def users_file(users):
     name, role, _ = users["fields"]
     cols = ["id", "name", "role", "token_hash IS NOT NULL AS active"] + [select(f) for f in TIMES]
     return HEAD + enum_file(users, role) + fill(
-        USERS, cols=", ".join(cols), checks=check(name),
-        list=fill(LIST, P="User", S="Users", name="user", table="users", known='"after", "limit"', may_read="", param_checks="", predicates=""))
+        USERS, cols=", ".join(cols), checks=check(name), first_role=pascal(role["args"][0]),
+        list=fill(LIST, P="User", S="Users", name="user", table="users", known='"after", "limit"', may_read="", param_checks="", predicates="", empty=""))
 
 
-def may(allowed):
+def may(allowed, role="Caller.role()", refuse="fail Refused.Forbidden"):
     if not allowed:
         return ""
-    others = " && ".join(f"Caller.role() != UserRole.{pascal(role)}" for role in allowed)
-    return f"        if {others} {{ fail Refused.Forbidden }}\n"
+    others = " && ".join(f"{role} != UserRole.{pascal(x)}" for x in allowed)
+    return f"        if {others} {{ {refuse} }}\n"
+
+
+def reader(r):
+    """SQL for the id of the user whose token this is, when that role may read r."""
+    allowed = r["access"]["read"]
+    return "SELECT id FROM users WHERE token_hash = $hash" + f" AND role IN ({', '.join(repr(role) for role in allowed)})" * bool(allowed)
 
 
 def needs_key(r):
@@ -2044,13 +2215,15 @@ def helpers(r, needs, params, predicates, settle):
     # Only an owner's row is sure to link to rows of the caller. Others keep a link that another user made.
     row_refs = "".join(own_ref(f, at="row", linked="" if r["owner"] else f" OR id = (SELECT {f['name']} FROM {r['table']} WHERE id = ${{row.id}})") for f in r["fields"])
     common = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": own, "save_needs": needs if row_refs else own, **settle}
-    out = fill(HELPERS, row_refs=row_refs, all_needs=needs, scope=" AND owner_id = ${Caller.id()}" * r["owner"], save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
+    scope = " AND owner_id = ${Caller.id()}" * r["owner"]
+    out = fill(HELPERS, row_refs=row_refs, all_needs=needs, scope=scope, save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
                row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
                row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
     for f in r["fields"]:
         if f["type"] in ("int", "money") and f["required"]:
             bounds = " || ".join(f"sum {op} {f[k]}" for k, op in (("min", "<"), ("max", ">")) if k in f)
-            out += fill(ADD, field=f["name"], bounds=f"    if {bounds} {{ fail Refused.Conflict }}\n" * bool(bounds), **common)
+            out += fill(ADD if row_refs or settle["settled"] else ADD_ONLY, field=f["name"], bounds=f"    if {bounds} {{ fail Refused.Conflict }}\n" * bool(bounds),
+                        scope=scope, low=f.get("min", -2**63), high=f.get("max", 2**63 - 1), **common)
     if params:
         out += fill(SEARCH, params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params), predicates=predicates.replace("            ", "        "), **common)
     return out
@@ -2064,7 +2237,7 @@ def settle_file(r):
         per, where = limit["per"], limit["where"]
         was = f"old is .Some(was) && was.{per['name']} == row.{per['name']}" + (f" && {holds(r, where, 'was')}" if where else "")
         rules += fill(LIMIT, per=per["name"], parent=f"{{\n        let parent = row.{per['name']}" if per["required"] else f"if row.{per['name']} is .Some(parent) {{", was=was, now=f"{holds(r, where, 'row')} && " if where else "",
-                      parents=per["args"][0], table=r["table"], max=limit["max"],
+                      parents=per["args"][0], table=r["table"], max=limit["max"], over=limit["max"] + 1,
                       where=f" AND {where[0]['name']} IN ({', '.join(sql_value(where[0], v) for v in where[1])})" if where else "")
     return fill(SETTLE, P=r["P"], name=r["name"], old="old" if r["limits"] else "_old", rules=rules)
 
@@ -2091,7 +2264,7 @@ def action_file(r, a, needs, settle):
             fill(ACTION_HANDLER, may=may(a["roles"]), validate=f"        validate_{a['name']}(input)?\n" * has, tx=fill(TX, call=f"once_{a['name']}(id{common['pass']}, key)"), **common), out)
 
 
-def resource_file(r, needs):
+def resource_file(r, needs, roles=()):
     fields, inputs = r["fields"], from_client(r)
     computed = [f for f in fields if f["computed"]]
     values = {f["name"]: sql_value(f, f["start"]) if "start" in f else bound(f, f["name"] if f["computed"] else "input." + f["name"]) for f in fields}
@@ -2106,22 +2279,34 @@ def resource_file(r, needs):
     # One statement is its own transaction. Opening one for it costs two more round trips, half the speed of a create.
     alone = not ruled and not own_refs and all(is_pure(n, rule) for n, rule in rules.items() if n.startswith("compute_"))
     alone_create = alone and not needs_key(r) and all(is_pure(n, rules[n]) for n in ["before_create"] if n in rules)
+    # A saved answer comes before the rules, so only a create without them may ask for both at once.
+    whole_create = alone and not computed and "before_create" not in rules
     alone_update = alone and not frozen and "before_update" not in rules
     alone_delete = not frozen and "before_delete" not in rules
     tx = {f"tx_{op}": f"        {op}_{r['name']}({args})?\n" if single else fill(TX, call=f"{op}_{r['name']}({args})") for op, args, single in (
-        ("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?", False), ("update", "id, input", alone_update), ("delete", "id", alone_delete))}
-    if alone_create:
+        ("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?", whole_create), ("update", "id, input", alone_update), ("delete", "id", alone_delete))}
+    if alone_create and not whole_create:
         tx["tx_once"] = f"        if idempotency_key(req)? is .None {{ return create_{r['name']}(input)? }}\n" + tx["tx_once"]
     pure = "".join(fill(PURE, fn=n, name=r["name"], P=r["P"], ask="?" * rule["fails"], returns=f" -> {blood_type(r, field_of(r, n[8:])).split(' =')[0]}" if n.startswith("compute_") else "")
                    for n, rule in rules.items() if is_pure(n, rule))
     computes = "".join(f"    let {f['name']} = {ask(r, 'compute_' + f['name'], 'input')}\n{check(f, f['name'])}" for f in computed)
+    caller = "Caller.id()" if "Caller" in needs else "0"
+    stored = {"names": ", ".join(["owner_id"] * r["owner"] + names), "values": ", ".join(["${Caller.id()}"] * r["owner"] + list(values.values()))}
+    once = fill(ONCE_ONLY if whole_create else ONCE, P=r["P"], name=r["name"], table=r["table"], needs=needs, caller=caller, caller_sql="${Caller.id()}" if caller != "0" else "0", once_param="key: str" if needs_key(r) else "given: Option<str>",
+                no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input)? }}\n", **stored)
     write = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": needs, "scope": scope, "frozen": frozen, "own_refs": own_refs, "computed": computes, **settle,
              "sets": ", ".join(f"{n} = {v}" for n, v in values.items() if n not in [f["name"] for f in fields if "start" in f])}
     before_update = when(r, "before_update", "old, input")
     params = [(f, param, op) for f in fields for param, op in filters(f)]
     allowed = {f"may_{op}": may(who) for op, who in r["access"].items()}
-    predicates = '            sql"owner_id = ${Caller.id()}",\n' * r["owner"] + "".join(
-        f"            sql.opt(q.{p}, |v| sql\"{f['name']} {op} ${{sql.bind(v)}}\"),\n" for f, p, op in params)
+    filtered = "".join(f"            sql.opt(q.{p}, |v| sql\"{f['name']} {op} ${{sql.bind(v)}}\"),\n" for f, p, op in params)
+    predicates = '            sql"owner_id = ${Caller.id()}",\n' * r["owner"] + filtered
+    read = {"predicates": predicates, "empty": "", "may_read": ""}
+    if roles:
+        seen = f"owner_id = ({reader(r)})" if r["owner"] else f"EXISTS ({reader(r)})"
+        read = {"predicates": f'            sql"{seen}",\n' + filtered, "may_read": "        let hash = token_hash(req.bearer() ?? fail Refused.Forbidden)\n",
+                "empty": f'        // Rows prove the token. An empty page proves nothing.\n        if items.is_empty() && db(try sql"{reader(r)}".scalar_opt<i64>())? is .None {{ fail Refused.Forbidden }}\n'}
+    allowed["may_read"] = read["may_read"]
     return HEAD + "".join(enum_file(r, f) for f in fields if f["type"] == "enum") + fill(
         RESOURCE, P=r["P"], S=r["S"], name=r["name"], table=r["table"], arg="input" if checks else "_input", checks=checks,
         action_routes="".join(a[0] for a in acts), action_handlers="".join(a[1] for a in acts),
@@ -2133,18 +2318,16 @@ def resource_file(r, needs):
         fields="".join(f"    {f['name']}: {blood_type(r, f)}{' = ' + literal(r, f, f['start']) if 'start' in f else ''},\n" for f in fields),
         params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params),
         # shortcut: only ref and unique columns have an index, add one to a filter that gets slow on a big table.
-        list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], predicates=predicates,
-                  known=", ".join(f'"{p}"' for p in ["after", "limit"] + [p for _, p, _ in params]), may_read=allowed["may_read"],
+        list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], **read,
+                  known=", ".join(f'"{p}"' for p in ["after", "limit"] + [p for _, p, _ in params]),
                   param_checks="".join(param_check(f, p) for f, p, _ in params)),
-        owner_field="    owner_id: i64,\n" * r["owner"], scope=scope,
+        owner_field="    owner_id: i64,\n" * r["owner"], scope=scope, read_scope=f" AND {seen}" if roles else scope,
+        get_with="    @http.request(req)\n" * bool(roles), get_param=", req: http.Request" * bool(roles),
         # By name, so a field added or moved in the spec does not reorder an older body.
         body_parts="".join(map(body_part, sorted(inputs, key=lambda f: f["name"]))),
         key_source='@http.headers(key: "Idempotency-Key")' if needs_key(r) else "@http.request(req)",
-        key_param="key: str" if needs_key(r) else "req: http.Request", once_param="key: str" if needs_key(r) else "given: Option<str>",
-        no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input)? }}\n",
-        caller="Caller.id()" if "Caller" in needs else "0",
-        needs=needs, own_refs=own_refs,
-        cols=", ".join(["id"] + [select(f) for f in columns(r)]), names=", ".join(["owner_id"] * r["owner"] + names), values=", ".join(["${Caller.id()}"] * r["owner"] + list(values.values())), **allowed, **tx
+        key_param="key: str" if needs_key(r) else "req: http.Request", once=once, needs=needs, own_refs=own_refs,
+        cols=", ".join(["id"] + [select(f) for f in columns(r)]), **stored, **allowed, **tx
     ) + helpers(r, needs, params, predicates, settle) + settle_file(r) + "".join(a[2] for a in acts)
 
 
@@ -2491,7 +2674,7 @@ def section(name, layers, lines):
     body = "".join(f"                    {x}\n" for line in lines for x in line.split("\n"))
     return f'''            {{ // {name}
                 let tx = sql.Db.begin(.Immediate)?
-                provide {{ sql.InTx(tx), {layers}, Api.App }} {{
+                provide {{ sql.InTx(tx), Alone, {layers}, Api.App }} {{
 {body}                }}
                 sql.Db.rollback(tx)?
             }}
@@ -2641,8 +2824,11 @@ def plan(spec, lock, files):
     guard = "        if !has_key(r.bearer(), key) { return unauthorized() }\n"
 
     def handler(r):
-        if hook or roles and r not in users:
-            return fill(HOOK_MOUNT if hook else USER_MOUNT, S=r["S"], layer=r["S"] + "Sql")
+        if hook:
+            return fill(HOOK_MOUNT, S=r["S"], layer=r["S"] + "Sql")
+        if roles and r not in users:
+            refuse = may(r["access"]["read"], "user.role", "return http.Response.status(403)")
+            return fill(READ_MOUNT + USER_MOUNT, S=r["S"], layer=r["S"] + "Sql", may=refuse and "    " + refuse)
         return guard * r["auth"] + f"        {r['S']}.handle(mut r)\n"
 
     def own_handler(route):
@@ -2663,7 +2849,7 @@ def plan(spec, lock, files):
         APP, param="(key: str)" * auth, services=", ".join(["sql.Db"] * bool(roles or hook or "sql.Db" in asked) + [r["S"] for r in shared] + [S for S in shared_state if S in asked] + system),
         mounts="".join(f'    @http.mount(path: "{path}")\n    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response\n' for name, path, S, _ in mounts),
         handlers="".join(f'    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response {{\n{body}    }}\n' for name, _, S, body in mounts),
-    ) + declared_blood + HAS_KEY * auth + HOOK * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources + inputs for f in r["fields"])
+    ) + declared_blood + HAS_KEY * auth + COUNTED * any(r["limits"] for r in resources) + HOOK * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources + inputs for f in r["fields"])
     layers_in_tests = layers + '("test-key")' * auth
     sections = samples = ""
     if roles:
@@ -2672,7 +2858,7 @@ def plan(spec, lock, files):
     for r in resources:
         samples += fill(SAMPLE, P=f"New{r['P']}", **sample(r, from_client(r), r["checks"])) * (not r["sampled"])
         samples += "".join(fill(SAMPLE, P=a["P"], **sample(a, a["fields"])) for a in r["actions"] if a["fields"] and not a["sampled"])
-        out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles or hook else "sql.Db")
+        out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles or hook else "sql.Db", roles)
         untouched = not any(p["sampled"] or [n for n in p["rules"] if n.startswith("compute_") or n in ("before_create", "before_update", "before_delete")] for p in parents(r) + [r])
         sections += test_section(r, roles, layers_in_tests, untouched)
     # vein has no credentials that the app's authenticate accepts: there the scenarios of the app are the test.
@@ -2701,15 +2887,19 @@ def plan(spec, lock, files):
              f"{f['at']}: write fn {name}() -> Option<str> needs {{ std.sys.Env }}: why the server must not start, or None. Of the rest only std.sys.{HOST_NAMES} come from vein")
     held = shared_state + sorted({*NET.split(", "), *outside})
     # A worker cannot share Env: each request gets a copy of the variables.
-    env, one = "std.sys.Env" in outside, f"vein_answer(pool, routes, mut req{', key' * auth})"
+    env, one = "std.sys.Env" in outside, f"vein_answer(pool{', gate' * bool(resources)}, routes, mut req{', key' * auth})"
     out["gen/main.blood"] = HEAD + fill(
         MAIN, fixed_env="std.sys.Env.Fixed(std.sys.Env.snapshot()), " * env, with_env=f"provide {{ std.sys.Env.Fixed(vars.clone()) }} {{ {one} }}" if env else one, env_param=", vars: std.sys.EnvMap" * env, env_arg=", std.sys.Env.snapshot()" * env, config=" config: http.Config { max_body: MAX_BODY } " * says("MAX_BODY"), workers="WORKERS" if says("WORKERS") else "sql.pg.DEFAULT_MAX_SIZE", layers=per_request + "(key)" * auth, wrap=wrap, key_arg=", key" * auth, key_param=", key: str" * auth,
+        db="VeinGathered(pool, gate)" if resources else "sql.pg.Pooled(pool)", gate_param=", gate: VeinGate" * bool(resources), gate_arg=", gate" * bool(resources),
+        gate="        let gate = VeinGate.new()\n        defer gate.close()\n" * bool(resources),
         once="".join(f", {S}Once" for S in shared_state), needs=f" needs {{ {', '.join(n for n in held if n != 'std.sys.Env')} }}", fn_needs=f" needs {{ {', '.join(held)} }}",
         jobs=fill(MAIN_JOBS, once="".join(f", {S}Once" for S in shared_state), names=", ".join(jobs), arms="".join(f'                    "{word}" => {name}(rest),\n' for word, (name, _) in jobs.items())) * bool(jobs),
         background=f"                let beside = fork {{ vein_background(pool{', std.sys.Env.snapshot()' * ('std.sys.Env' in apart)}) }}\n                defer std.tasks.Task.join_ok<()>(move beside)\n" * bool(background),
         served=' ?? give_up("the server stopped")' if background else "?",
         boot=fill(MAIN_BOOT, checks="".join(f"            if {name}() is .Some(why) {{ give_up(why) }}\n" for name in boots)) * bool(boots),
         key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
+    if resources:
+        out["gen/gather.blood"] = HEAD + fill(GATHER, net=NET, pass_=pool_calls("run_batch", "exec_script", "begin", "commit", "rollback", "run_savepoint"))
     if background:
         out["gen/main.blood"] += fill(MAIN_BACKGROUND, env_param=", vars: std.sys.EnvMap" * ("std.sys.Env" in apart), env=", std.sys.Env.Fixed(vars.clone())" * ("std.sys.Env" in apart), needs=f" needs {{ {', '.join(sorted({*NET.split(', '), *apart} - {'sql.Db', 'std.sys.Env'}))} }}")
     if scripts:
@@ -2927,6 +3117,13 @@ DB_CALLS = """    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [
     fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64)"""
 
 
+def pool_calls(*wanted):
+    """The methods of sql.Db that only hand the call to the pool."""
+    calls = [(line, *re.match(r"\s+fn (\w+)\((.*)\)", line).groups()) for line in DB_CALLS.split("\n")]
+    passed = lambda asked: ", ".join(re.findall(r"(\w+):", asked))
+    return "".join(f"{line} fails {{ sql.Error }} {{ provide {{ sql.pg.Pooled(pool) }} {{ sql.Db.{name}({passed(asked)})? }} }}\n" for line, name, asked in calls if name in wanted)
+
+
 def world_row(r, roles):
     """Test<P>, and what a test asks of a row."""
     sent, values = from_client(r), sample(r, from_client(r), r["checks"])["values"]
@@ -2975,9 +3172,7 @@ def world_row(r, roles):
 
 def world_file(resources, roles, layers, system=(), hook=False, files=False, generated=True, wrap="", more=()):
     """What the tests of the app use: gen/world_tests.blood, which no build includes."""
-    calls = [(line, re.match(r"\s+fn (\w+)\((.*)\)", line)) for line in DB_CALLS.split("\n")]
-    names = {line: ", ".join(re.findall(r"(\w+):", m[2])) for line, m in calls}
-    db = "".join(f"{line} fails {{ sql.Error }} {{ provide {{ sql.pg.Pooled(pool) }} {{ sql.Db.{m[1]}({names[line]})? }} }}\n" for line, m in calls)
+    db = pool_calls("run", "run_batch", "exec_script", "begin", "commit", "rollback", "run_savepoint")
     env = "std.sys.Env" in system
     services = lambda *more: ", ".join(dict.fromkeys([*more, *NET.split(", "), *(n for n in system if n != "std.sys.Env")]))
     tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources) + ["public." * (t == "idempotency_keys") + t for t in more]
@@ -3173,6 +3368,25 @@ fn list(id: i64, req: http.Request, q: VisitPage) -> VisitList {
     # add_<field> for every required number, so a rule never needs start= to move one safely.
     numbers = run("resource item items\n  qty int required\n  spare int\n  name str required\n")["gen/items.blood"]
     assert ".add_qty(" in numbers and ".add_spare(" not in numbers and ".add_name(" not in numbers
+    # Fewer trips to the database, only where nothing else must happen in between.
+    whole = lambda files, table: "WITH vein_made" in body(files[f"gen/{table}.blood"], f"once_{table[:-1]}")
+    keyed = "resource item items key\n  size int required\n  total int required start=0\n"
+    assert whole(run(keyed), "items") and "sql.Db.begin" not in body(run(keyed)["gen/items.blood"], "create") and "${0}" not in run(keyed)["gen/items.blood"]
+    for spec, files in ((keyed, {"item.blood": "pub fn Item.before_create(i: NewItem) fails { Refused } {}\n"}), ("resource kind kinds\n  a int\n" + keyed + "  kind_id ref(kind) required\n  limit 5 per kind_id\n", {}),
+                        (keyed + "  sum int required computed\n", {"item.blood": "pub fn Item.compute_sum(i: NewItem) -> i64 { 1 }\n"}), (keyed + "  check size > total\n", {})):
+        made = run(spec, files)
+        assert not whole(made, "items") and "sql.Db.begin" in body(made["gen/items.blood"], "create"), f"one statement in spite of {spec} {files}"
+        assert ("Item.save(row)?" in made["gen/items.blood"]) == (" limit " in spec or " check " in spec), "add_<field> skips a check"
+    assert "size::numeric + $by::bigint BETWEEN -9223372036854775808 AND 9223372036854775807 " in run(keyed)["gen/items.blood"]
+    # A read of an app with users proves the token in its own statement, so it asks nobody else who calls.
+    for table, seen in (("products", "EXISTS (SELECT id FROM users WHERE token_hash = $hash)"), ("sales", "owner_id = (SELECT id FROM users WHERE token_hash = $hash)")):
+        reads = body(three[f"gen/{table}.blood"].split("Sql: ")[1], "get") + body(three[f"gen/{table}.blood"].split("Sql: ")[1], "list")
+        assert reads.count(seen) == 2 and "Caller" not in reads and "if items.is_empty() && " in reads, reads
+    only = run(shop.replace("read=any write=boss", "read=boss write=boss", 1))
+    assert "token_hash = $hash AND role IN ('boss'))" in body(only["gen/products.blood"].split("Sql: ")[1], "get") and "if user.role != UserRole.Boss { return http.Response.status(403) }" in body(only["gen/app.blood"].split("ApiLive")[1], "products")
+    # Only what finds one row by its key may share a message with other requests.
+    assert sorted(line.split("FROM ")[1].split(" =")[0] for path, text in three.items() if path.startswith("gen/") for line in text.split("\n") if 'sql"/* by key */ ' in line) == ["products WHERE id", "sales WHERE id", "users WHERE token_hash"]
+    assert "VeinGathered(pool, gate)" in one["gen/main.blood"] and "gate" not in run(None, {"a.blood": "namespace app\n//@public GET /x\nfn x() -> http.Response {\n}\n"})["gen/main.blood"]
     # The SQL and the routes that the app wrote.
     assert sql_statements("BEGIN; -- it's; a comment\nSELECT 'a;''b', E'\\';', \"c;\" /* d; /* e; */ ; */;\nCREATE FUNCTION f() AS $x$ BEGIN; $$ END; $x$;\nSTART TRANSACTION ISOLATION LEVEL SERIALIZABLE; COMMIT") == [
         "SELECT 'a;''b', E'\\';', \"c;\"", "CREATE FUNCTION f() AS $x$ BEGIN; $$ END; $x$"]
@@ -3186,7 +3400,7 @@ fn list(id: i64, req: http.Request, q: VisitPage) -> VisitList {
     hooked = {"auth.blood": "pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db, std.sys.Clock } {"}
     mine = run(base.replace("products\n", "products owner\n"), hooked)
     assert mine["gen/app.blood"].count("match authenticate(r.req)") == 1 and "Api needs { sql.Db, std.sys.Clock } {" in mine["gen/app.blood"] and "gen/app_tests.blood" not in mine
-    assert "REFERENCES users" not in mine["gen/migrations.blood"] and "replay(Caller.id()" in mine["gen/products.blood"]
+    assert "REFERENCES users" not in mine["gen/migrations.blood"] and "caller_id = ${Caller.id()} AND resource = 'products'" in mine["gen/products.blood"]
     assert refused(base.replace("products\n", "products auth\n"), hooked) and refused(shop, hooked) and refused(base, {"a.blood": hooked["auth.blood"].replace("Clock", "Tty")})
     assert not refused(base, {"a_tests.blood": hooked["auth.blood"]}) and "match authenticate" not in run(base, {"a_tests.blood": hooked["auth.blood"]})["gen/app.blood"], "a test decides who the caller is"
     around = {**hooked, "around.blood": "pub layer HitsOnce: Hits { }\npub layer AppAround: http.App needs { http.App, Hits, std.sys.Random } { .. }"}

@@ -25,6 +25,9 @@ test "concurrent retries create one row" {
         assert TestOrder { customer_id: 9223372036854775807 }.call().key("race").status() == 409
         assert TestOrder { customer_id: c.id }.call().key("race").times(8) == "8x201"
         assert Order.all().len() == 1
+        // The email is unique too: a retry that breaks on it first still gets the answer, another request does not.
+        assert TestCustomer { email: "race@x" }.call().key("mail").times(8) == "8x201"
+        assert TestCustomer { email: "race@x" }.call().key("other").status() == 409 && Customer.all().len() == 2
 
         // Written by hand: a null for each absent field would make a retry fail after the next field is added.
         let sent = "customer_id=${c.id}\ndue_on=\"2026-01-31\"\ngift=false\nsent_at=\"2026-01-31T12:00:00Z\"\nstatus=\"open\"\ntotal_cents=1\n"
