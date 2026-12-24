@@ -2492,7 +2492,8 @@ def plan(spec, lock, files):
     if scripts:
         out["gen/migrations.blood"] += sql_files_file(scripts)
     if taken:
-        out.update({path: re.sub(r"\bidempotency_keys\b", keys, text) for path, text in out.items() if path not in ("vein.lock", "gen/migrations.blood")})
+        # Only vein's own table: "public." marks the other one, and ready parts mean theirs.
+        out.update({path: re.sub(r"(?<!public\.)\bidempotency_keys\b", keys, text) for path, text in out.items() if path not in ("vein.lock", "gen/migrations.blood") and not path.startswith("gen/use_")})
     return out
 
 
@@ -2756,7 +2757,7 @@ def world_file(resources, roles, layers, system=(), hook=False, files=False, gen
     db = "".join(f"{line} fails {{ sql.Error }} {{ provide {{ sql.pg.Pooled(pool) }} {{ sql.Db.{m[1]}({names[line]})? }} }}\n" for line, m in calls)
     env = "std.sys.Env" in system
     services = lambda *more: ", ".join(dict.fromkeys([*more, *NET.split(", "), *(n for n in system if n != "std.sys.Env")]))
-    tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources) + list(more)
+    tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources) + ["public." * (t == "idempotency_keys") + t for t in more]
     return HEAD + fill(WORLD, wrap=wrap, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * files), world=services("std.sys.Stdio", *["std.sys.Env"] * env).replace(", std.tasks.Tasks", ""), live=services("std.sys.Env", *["std.sys.Stdio"] * files), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
                        user=", user: i64 = 0" * (not hook), turn=SCENE_TRY if files else SCENE_TURN, migrate=SCENE_FILES * files + "        let _ = sql.migrate(migrations())?\n" * generated,
                        empty=f'        let _ = sql"TRUNCATE {", ".join(tables)} RESTART IDENTITY CASCADE".exec()?\n' * bool(tables),
@@ -2982,6 +2983,8 @@ fn refusal(why: Stop) -> http.Response {
     assert "fn failure" not in ready["gen/use_kit.blood"] and "fn at_most" in ready["gen/use_kit.blood"] and "//@default" not in ready["gen/use_kit.blood"] and not [n for n in mine if n.startswith("gen/use_")]
     for text in ("//@use nothing", "//@use", "//@use kit (tables: yours)", "//@use kit\nfn at_most() {\n}"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
+    ready = run(base, {"a.blood": "namespace app\n//@use idempotency"})
+    assert "INTO idempotency_keys (" in ready["gen/use_idempotency.blood"] and "INTO vein_idempotency_keys(" in ready["gen/app.blood"] and "vein_idempotency_keys, " in ready["gen/world_tests.blood"] and "public.idempotency_keys" in ready["gen/world_tests.blood"]
     kept = run(base, {"migrations/1.sql": "CREATE TABLE idempotency_keys(id INT)"})
     assert "INTO vein_idempotency_keys(" in kept["gen/app.blood"] and run(base, {"vein.lock": kept["vein.lock"]})["gen/app.blood"] == kept["gen/app.blood"]
     print("vein selftest: ok")
@@ -3197,7 +3200,7 @@ def check_app():
     write_guides(ROOT)
     typecheck()
     with database(database_name("check"), "1h") as url:
-        env = {**os.environ, "DATABASE_URL": url, "BLOOD_NO_VERDICT_CACHE": "1"}
+        env = {"APP_ENV": "test", **os.environ, "DATABASE_URL": url, "BLOOD_NO_VERDICT_CACHE": "1"}
         code, output = run([BLOOD, "test", "--show-output"], env)
         forget_reports(url)
         if code:
@@ -3284,7 +3287,7 @@ def dev():
     clean_leftovers()
     generate()
     typecheck()
-    key_file, env = ROOT / ".vein/api_key", dict(os.environ)
+    key_file, env = ROOT / ".vein/api_key", {"APP_ENV": "development", **os.environ}
     name, record = database_name("dev"), ROOT / ".vein/dev.json"
     try:
         if 'env.var("api_key")' in (ROOT / "gen/main.blood").read_text().lower():

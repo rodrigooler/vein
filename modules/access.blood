@@ -64,7 +64,7 @@ fn by_key(_key: str) -> Result<Option<Who>, http.Response> needs { sql.Db } { .O
 fn by_session(_req: http.Request) -> Result<Option<Who>, http.Response> needs { sql.Db } { .Ok(.None) }
 
 //@default
-fn admit_key(_req: http.Request, _route: Access, _row: KeyRow) -> Option<http.Response> needs { sql.Db, Limits, std.sys.Clock, std.sys.Stdio } { .None }
+fn admit_key(_req: http.Request, _route: Access, _row: KeyRow) -> Option<http.Response> needs { sql.Db, Limits, std.sys.Clock, std.sys.Env, std.sys.Stdio } { .None }
 
 fn environment_of(who: Who) -> str { if who.key is .Some(row) { row.environment.clone() } else { "live" } }
 

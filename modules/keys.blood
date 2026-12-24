@@ -49,7 +49,7 @@ fn by_key(key: str) -> Result<Option<Who>, http.Response> needs { sql.Db } {
     .Ok(.Some(Who { owner: row.owner.clone(), key: .Some(row), ..nobody("", "api_key:${hash[0..16]}") }))
 }
 
-fn admit_key(req: http.Request, route: Access, row: KeyRow) -> Option<http.Response> needs { sql.Db, Limits, std.sys.Clock, std.sys.Stdio } {
+fn admit_key(req: http.Request, route: Access, row: KeyRow) -> Option<http.Response> needs { sql.Db, Limits, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let testing = row.environment == "test"
     if !ip_allowed(row.allowlist, caller_ip(req)) { return refuse_key(req, row, "ip_not_allowed", failure(403, "ip_not_allowed")) }
     // Test keys count apart, with fixed limits, and never touch the quota of a live key.
