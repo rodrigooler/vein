@@ -213,7 +213,7 @@ test "a domain has two labels and no stray hyphen" {
 }
 
 /// Upper case without accents. What is not Latin becomes a space.
-/// shortcut: Latin letters up to U+017F and U+1E00 to U+1EFF only; use a full Unicode fold when the standard library has one.
+/// shortcut: combining marks past U+036F become spaces too; use a full Unicode fold when the standard library has one.
 fn fold(raw: str) -> str {
     let out = ""
     let i = 0u64
@@ -226,18 +226,18 @@ fn fold(raw: str) -> str {
         i = i + size
         // Combining marks belong to the letter before them.
         if point >= 768 && point <= 879 { continue }
-        if point == 223 { out.push("SS"); continue }
-        if point == 329 { out.push(" N"); continue }
-        let letter = if point >= 192 && point <= 383 { LATIN.byte((point - 192).to_u64()) } else if point >= 7680 && point <= 7935 { LATIN_MORE.byte((point - 7680).to_u64()) } else { 45u8 }
+        let joined = match point { 223 => "SS", 329 => " N", 8490 => "K", 8491 => "A", 64256 => "FF", 64257 => "FI", 64258 => "FL", 64259 => "FFI", 64260 => "FFL", 64261 => "ST", 64262 => "ST", _ => "" }
+        if !joined.is_empty() { out.push(joined); continue }
+        let letter = if point >= 192 && point <= 563 { LATIN.byte((point - 192).to_u64()) } else if point >= 7680 && point <= 7935 { LATIN_MORE.byte((point - 7680).to_u64()) } else { 45u8 }
         out.push_byte(if letter == 45u8 { 32u8 } else { letter })
     }
     std.text.upper(out)
 }
 
-const LATIN: str = "AAAAAA-CEEEEIIII-NOOOOO--UUUUY--AAAAAA-CEEEEIIII-NOOOOO--UUUUY-YAAAAAACCCCCCCCDD--EEEEEEEEEEGGGGGGGGHH--IIIIIIIIII--JJKK-LLLLLL----NNNNNN---OOOOOO--RRRRRRSSSSSSSSTTTT--UUUUUUUUUUUUWWYYYZZZZZZS"
+const LATIN: str = "AAAAAA-CEEEEIIII-NOOOOO--UUUUY--AAAAAA-CEEEEIIII-NOOOOO--UUUUY-YAAAAAACCCCCCCCDD--EEEEEEEEEEGGGGGGGGHH--IIIIIIIIII--JJKK-LLLLLL----NNNNNN---OOOOOO--RRRRRRSSSSSSSSTTTT--UUUUUUUUUUUUWWYYYZZZZZZS--------------------------------OO-------------UU----------------------------AAIIOOUUUUUUUUUU-AAAA----GGKKOOOO--J---GG--NNAA----AAAAEEEEIIIIOOOORRRRUUUUSSTT--HH------AAEEOOOOOOOOYY"
 const LATIN_MORE: str = "AABBBBBBCCDDDDDDDDDDEEEEEEEEEEFFGGHHHHHHHHHHIIIIKKKKKKLLLLLLLLMMMMMMNNNNNNNNOOOOOOOOPPPPRRRRRRRRSSSSSSSSSSTTTTTTTTUUUUUUUUUUVVVVWWWWWWWWWWXXXXYYZZZZZZHTWY-S----AAAAAAAAAAAAAAAAAAAAAAAAEEEEEEEEEEEEEEEEIIIIOOOOOOOOOOOOOOOOOOOOOOOOUUUUUUUUUUUUUUYYYYYYYY------"
 
-test "accents do not matter to a search" { assert fold("José d'Ávila ß Ñandú") == "JOSE D'AVILA SS NANDU" && fold("Jose\u{301}") == "JOSE" }
+test "accents do not matter to a search" { assert fold("José d'Ávila ß Ñandú") == "JOSE D'AVILA SS NANDU" && fold("Jose\u{301}") == "JOSE" && fold("Ștefan Țurcanu Nguyễn Đ Ơn Ǎ ȳ ﬁ") == "STEFAN TURCANU NGUYEN   ON A Y FI" }
 
 /// Lowercase letters, digits and these.
 fn only_bytes(value: str, others: str) -> bool {
@@ -488,6 +488,8 @@ struct Fetched { status: i64, body: str }
 pub service Web {
     fn get(url: str, headers: Vec<(str, str)>) -> Option<Fetched>
     fn post(url: str, headers: Vec<(str, str)>, body: str) -> Option<Fetched>
+    /// A get, or a post when there is a body, that gives up after limit_ms instead of 15 s. A content-type in headers replaces the JSON one.
+    fn within(limit_ms: u64, url: str, headers: Vec<(str, str)>, body: Option<str>) -> Option<Fetched>
 }
 
 /// Cleartext and private addresses: a provider mock in development, and the servers of your own network in INTERNAL_URLS.
@@ -507,10 +509,11 @@ test "in production only the servers of INTERNAL_URLS are internal" {
 pub layer WebOutside: Web needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     fn get(url: str, headers: Vec<(str, str)>) -> Option<Fetched> { fetched(url, headers, .None, is_internal(url), 15000) }
     fn post(url: str, headers: Vec<(str, str)>, body: str) -> Option<Fetched> { fetched(url, headers, .Some(body.clone()), is_internal(url), 15000) }
+    fn within(limit_ms: u64, url: str, headers: Vec<(str, str)>, body: Option<str>) -> Option<Fetched> { fetched(url, headers, body, is_internal(url), limit_ms) }
 }
 
 fn fetched(url: str, headers: Vec<(str, str)>, body: Option<str>, local: bool, limit_ms: u64) -> Option<Fetched> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let options = http.RequestOptions { headers: headers.clone(), timeout: .Some(http.ClientTimeout { connect_ms: 5000, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms }), max_response_bytes: .Some(4000000) }
+    let options = http.RequestOptions { headers: headers.clone(), timeout: .Some(http.ClientTimeout { connect_ms: std.num.min(5000u64, limit_ms), headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms }), max_response_bytes: .Some(4000000) }
     let done = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: local, allow_private_ips: local }) } {
         match body {
             .Some(data) => (try http.Client.post(url, http.ClientBody.Json { data: data.clone() }, options)).ok(),
