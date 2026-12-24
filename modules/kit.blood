@@ -266,6 +266,13 @@ fn is_dev() -> bool needs { std.sys.Env } {
     name == "development" || name == "test"
 }
 
+//@default
+/// A misspelled APP_ENV would run as production without saying so: the server does not start.
+fn boot_app_env() -> Option<str> needs { std.sys.Env } {
+    let name = std.sys.Env.var("APP_ENV") ?? ""
+    if is_one_of("development test staging production", name) && !name.contains(" ") { .None } else { .Some("APP_ENV must be exactly one of development, test, staging, production") }
+}
+
 fn trimmed_env(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
 
 fn is_set(name: str) -> bool needs { std.sys.Env } { !trimmed_env(name).is_empty() }

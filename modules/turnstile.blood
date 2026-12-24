@@ -9,6 +9,12 @@ const TURNSTILE_TEST_URL: str = ""
 
 const TURNSTILE_TEST_SECRETS: str = "1x0000000000000000000000000000000AA 2x0000000000000000000000000000000AA 3x0000000000000000000000000000000AA"
 
+fn boot_turnstile() -> Option<str> needs { std.sys.Env } {
+    if (std.sys.Env.var("APP_ENV") ?? "") == "test" { return .None }
+    let secret = trimmed_env("TURNSTILE_SECRET_KEY")
+    if secret.is_empty() || (is_one_of(TURNSTILE_TEST_SECRETS, secret) && !is_dev()) { .Some("TURNSTILE_SECRET_KEY is required, and a published test secret only works in development") } else { .None }
+}
+
 /// Lets a browser with a valid Cloudflare Turnstile token through. The token and the secret are never logged.
 fn need_human(body: std.json.Value, action: str) needs { Caller, Web, std.sys.Env, std.sys.Stdio } fails { Stop } {
     let token = read_str(body, "turnstile_token") ?? ""

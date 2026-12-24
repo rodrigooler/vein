@@ -1299,12 +1299,27 @@ fn give_up(message: str) needs { std.sys.Stdio, std.sys.Process } {
     std.sys.Process.exit(1)
 }
 
+fn vein_ipv4(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let bits = 0u32
+    for part in parts {
+        let n = (try std.num.parse_u64(part)).ok() ?? return .None
+        if n > 255 { return .None }
+        bits = bits * 256u32 + n.to_u32()
+    }
+    .Some(bits)
+}
+
 pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("DATABASE_URL") ?? fail std.NotFound {}
 %key%        let port = (try std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080")).ok() ?? 0
         if port < 1 || port > 65535 { give_up("PORT must be a number from 1 to 65535") }
-        // Neither message repeats the URL: it holds the password.
+        let address = std.sys.Env.var("LISTEN_ADDR") ?? "127.0.0.1"
+        let bind = vein_ipv4(address)
+        if bind.is_none() { give_up("LISTEN_ADDR must be an IPv4 address: 127.0.0.1 is this machine only, 0.0.0.0 every interface") }
+%boot%        // Neither message repeats the URL: it holds the password.
         let unreachable = "cannot reach the database: check DATABASE_URL and that PostgreSQL is running"
         let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else {
             give_up(unreachable)
@@ -1317,8 +1332,8 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
         }
 %jobs%        provide { sql.pg.Pooled(pool) } {
 %migrate%        }
-        let Result.Ok(listener) = (try http.listen(port.to_u16())) else {
-            give_up("cannot listen on port ${port}: is it in use? Set PORT to another number")
+        let Result.Ok(listener) = (try http.listen_on(bind ?? http.LOOPBACK, port.to_u16())) else {
+            give_up("cannot listen on ${address}:${port}: is the port in use, or the address not of this machine? See PORT and LISTEN_ADDR")
             fail std.NotFound {}
         }
         defer { std.sys.Net.close(move listener) ?? () }
@@ -1367,6 +1382,11 @@ layer VeinWorker(pool: sql.pg.Pool, routes: http.Router%key_param%%env_param%): 
 fn vein_answer(pool: sql.pg.Pool, routes: http.Router, mut req: http.Request%key_param%) -> http.Response%fn_needs% {
     provide { sql.pg.Pooled(pool), %layers%, Api.App%wrap% } { http.dispatch(routes, mut req) }
 }
+'''
+
+MAIN_BOOT = '''        // The server only, before anything connects: a job checks what it needs itself.
+        if std.os.args().len() == 0 {
+%checks%        }
 '''
 
 MAIN_JOBS = '''        // A job runs instead of the server, and never migrates.
@@ -2477,6 +2497,11 @@ def plan(spec, lock, files):
         if name != "background":
             need(re.match(r"\s*_?\w+\s*:\s*Vec<str>\s*,?\s*\)\s*->\s*u8\b", f["head"]), f"{f['at']}: write fn {name}(args: Vec<str>) -> u8, the exit code")
     apart = needs_of(background["head"]) if background else []
+    boots = sorted(name for owner, name in functions if not owner and name.startswith("boot_"))
+    for name in boots:
+        f = functions["", name]
+        need(re.match(r"\s*\)\s*->\s*Option<str>", f["head"]) and not f["fails"] and set(needs_of(f["head"])) <= {"std.sys.Env"},
+             f"{f['at']}: write fn {name}() -> Option<str> needs {{ std.sys.Env }}: why the server must not start, or None")
     held = shared_state + sorted({*NET.split(", "), *outside})
     # A worker cannot share Env: each request gets a copy of the variables.
     env, one = "std.sys.Env" in outside, f"vein_answer(pool, routes, mut req{', key' * auth})"
@@ -2486,6 +2511,7 @@ def plan(spec, lock, files):
         jobs=fill(MAIN_JOBS, once="".join(f", {S}Once" for S in shared_state), names=", ".join(jobs), arms="".join(f'                    "{word}" => {name}(rest),\n' for word, (name, _) in jobs.items())) * bool(jobs),
         background=f"                let beside = fork {{ vein_background(pool{', std.sys.Env.snapshot()' * ('std.sys.Env' in apart)}) }}\n                defer std.tasks.Task.join_ok<()>(move beside)\n" * bool(background),
         served=' ?? give_up("the server stopped")' if background else "?",
+        boot=fill(MAIN_BOOT, checks="".join(f"            if {name}() is .Some(why) {{ give_up(why) }}\n" for name in boots)) * bool(boots),
         key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
     if background:
         out["gen/main.blood"] += fill(MAIN_BACKGROUND, env_param=", vars: std.sys.EnvMap" * ("std.sys.Env" in apart), env=", std.sys.Env.Fixed(vars.clone())" * ("std.sys.Env" in apart), needs=f" needs {{ {', '.join(sorted({*NET.split(', '), *apart} - {'sql.Db', 'std.sys.Env'}))} }}")
@@ -2982,6 +3008,9 @@ fn refusal(why: Stop) -> http.Response {
     ready = run(base, {"a.blood": "namespace app\n//@use kit\n\nfn failure(status: u16, code: str) -> http.Response { http.Response.status(status) }"})
     assert "fn failure" not in ready["gen/use_kit.blood"] and "fn at_most" in ready["gen/use_kit.blood"] and "//@default" not in ready["gen/use_kit.blood"] and not [n for n in mine if n.startswith("gen/use_")]
     for text in ("//@use nothing", "//@use", "//@use kit (tables: yours)", "//@use kit\nfn at_most() {\n}"):
+        assert refused(base, {"a.blood": text}), f"accepted: {text}"
+    assert "boot_app_env() is .Some(why)" in run(base, {"a.blood": "namespace app\n//@use kit"})["gen/main.blood"] and "boot_" not in mine["gen/main.blood"]
+    for text in ("fn boot_x(a: str) -> Option<str> {\n}", "fn boot_x() -> bool {\n}", "fn boot_x() -> Option<str> needs { sql.Db } {\n}"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
     ready = run(base, {"a.blood": "namespace app\n//@use idempotency"})
     assert "INTO idempotency_keys (" in ready["gen/use_idempotency.blood"] and "INTO vein_idempotency_keys(" in ready["gen/app.blood"] and "vein_idempotency_keys, " in ready["gen/world_tests.blood"] and "public.idempotency_keys" in ready["gen/world_tests.blood"]

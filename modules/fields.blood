@@ -126,6 +126,11 @@ fn active_master() -> Option<(str, Vec<u8>)> needs { std.sys.Env } {
     .None
 }
 
+fn boot_field_keys() -> Option<str> needs { std.sys.Env } {
+    if is_dev() || (active_master().is_some() && blind_index_key().is_some()) { return .None }
+    .Some("FIELD_ENCRYPTION_MASTER_KEYS, FIELD_ENCRYPTION_ACTIVE_KEY_ID and FIELD_BLIND_INDEX_KEY must be your own outside development and test: missing, malformed or the published ones")
+}
+
 fn key_down(owner: str, cause: str) -> Stop needs { std.sys.Stdio } {
     log_field("field_key_error", owner, "tenant_data_keys.wrapped_key", cause)
     Stop { status: 503, code: "db_unavailable" }

@@ -125,7 +125,14 @@ holder=$!
 while [ ! -s port ]; do sleep 0.1; done
 pgboxdb create "$db" --ttl 15m >/dev/null
 taken() { ( DATABASE_URL="$(pgboxdb url "$db")"; export DATABASE_URL; serve "$(cat port)" ); }
-want 1 "cannot listen on port $(cat port)" taken
+want 1 "cannot listen on 127.0.0.1:$(cat port)" taken
+# TEST-NET-1 belongs to no machine: the server tried the address it was given.
+export LISTEN_ADDR=192.0.2.1
+want 1 "cannot listen on 192.0.2.1:$(cat port)" taken
+export LISTEN_ADDR=localhost
+want 1 "LISTEN_ADDR must be an IPv4 address" taken
+one_line "bad address"
+unset LISTEN_ADDR
 echo "$out" | grep -q "blood failure: { kind" && bad "port in use: raw failure"
 
 # migrations/*.sql: "cannot listen" means that the server got past them.
@@ -133,18 +140,35 @@ port="$PWD/port"
 cp -R "$root/tests/tenants" "$tmp/tenants" && cd "$tmp/tenants" && rm -rf gen .blood && cp "$root/template/package.blood" "$root/template/package.lock" .
 pgboxdb create "${db}_sql" --ttl 1h >/dev/null
 start() { "$vein" >/dev/null && ( DATABASE_URL="$(pgboxdb url "${db}_sql")"; export DATABASE_URL; serve "$(cat "$port")" ); }
-want 1 "cannot listen on port" start
-want 1 "cannot listen on port" start
+want 1 "cannot listen on" start
+want 1 "cannot listen on" start
 printf 'CREATE TABLE half (id BIGINT);\nSELECT nope;\n' >migrations/004_half.sql
 want 1 'migrations/004_half.sql failed: column "nope" does not exist' start
 printf 'CREATE TABLE half (id BIGINT);\n' >migrations/004_half.sql
-want 1 "cannot listen on port" start
+want 1 "cannot listen on" start
 echo "-- a word" >>migrations/002_verifications.sql
 want 1 "migrations/002_verifications.sql changed after it was applied" start
 export MIGRATE=off
-want 1 "cannot listen on port" start
+want 1 "cannot listen on" start
 unset MIGRATE
 cp "$root/tests/tenants/migrations/002_verifications.sql" migrations/
+
+# The server of an app with ready parts does not start when a secret is missing or published; no database is reached.
+"$vein" new "$tmp/parts" >/dev/null && cd "$tmp/parts" && rm model.blood
+printf 'namespace app\n//@use fields turnstile\n' >parts.blood
+"$vein" >/dev/null || bad "vein: ready parts"
+boot() { ( export DATABASE_URL=postgres://127.0.0.1:1/vein_nowhere "$@"; serve 8080 ); }
+own=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk
+prod() { boot APP_ENV=production TURNSTILE_SECRET_KEY=own-secret FIELD_ENCRYPTION_MASTER_KEYS="{\"k1\":\"$own\"}" FIELD_ENCRYPTION_ACTIVE_KEY_ID=k1 FIELD_BLIND_INDEX_KEY="$own" "$@"; }
+want 1 "APP_ENV must be exactly one of" boot APP_ENV=prod
+one_line "misspelled APP_ENV"
+want 1 "APP_ENV must be exactly one of" boot APP_ENV="test "
+want 1 "TURNSTILE_SECRET_KEY is required" prod TURNSTILE_SECRET_KEY=
+want 1 "TURNSTILE_SECRET_KEY is required" prod TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
+want 1 "FIELD_ENCRYPTION_MASTER_KEYS" prod FIELD_ENCRYPTION_MASTER_KEYS=
+want 1 "FIELD_ENCRYPTION_MASTER_KEYS" prod FIELD_BLIND_INDEX_KEY=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI
+want 1 "cannot reach the database" prod
+cd "$tmp/tenants" || exit 1
 
 # The scenarios of tests/tenants see a tenant that reads the rows of another, and a door left open.
 breaks() {

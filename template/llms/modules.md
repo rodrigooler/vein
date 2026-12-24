@@ -37,6 +37,8 @@ fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.
 | Client | `client_ip(req)`: the `CLIENT_IP_HEADER` of a proxy listed in `TRUSTED_PROXY_CIDRS`, else the peer, which is 127.0.0.1 while the server listens on loopback. `ip_allowed("10.0.0.0/8 192.168.1.7", ip)` |
 | Ids, time, log | `short_id("ord_")`, `new_token("tok_")`, `sha_hex`, `same_secret(a, b)`, `wall_ms()`, `iso_at(ms)`, `iso_of(raw)`, `trimmed_env(name)`, `log_line("info", "paid", request_id, [("id", text(id))])` |
 
+The server does not start with: an `APP_ENV` that is not development, test, staging or production (`kit`, so every module), no `TURNSTILE_SECRET_KEY` outside test or a published one outside development (`turnstile`), or field keys that are missing or published outside development and test (`fields`).
+
 ## A product in one line
 
 ```blood
