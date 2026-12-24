@@ -1,0 +1,351 @@
+namespace app
+//@use mail audit
+
+// People who sign in with an e-mail and a password: login, session, logout and password reset. Never logs a password, a token or an e-mail.
+// A session is an opaque token in a cookie that scripts cannot read, and only its hash is stored. A request that changes something must echo csrf_token in x-csrf-token.
+// shortcut: a password check holds every other request for about 40 ms, move it to a worker when vein serves in parallel.
+
+//@default
+const SESSION_COOKIE: str = "__Host-session"
+
+//@default
+const CSRF_COOKIE: str = "__Host-csrf"
+
+//@default
+/// The start of every token of a person, so that a leaked one is recognized.
+const TOKENS: str = "vn"
+
+//@default
+/// Refuses a browser that is a robot. action is login or forgot_password. The module turnstile answers it.
+fn need_human(_body: std.json.Value, _action: str) needs { Caller, Web, std.sys.Env, std.sys.Stdio } fails { Stop } {}
+
+//@default
+/// What login answers instead of a session while the second factor is missing. The module totp answers it.
+fn second_factor(_user: LoginUser) -> Option<http.Response> needs { sql.Db, Caller, std.sys.Random, std.sys.Stdio } fails { Stop } { .None }
+
+//@default
+fn has_factor(_user: str) -> bool needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } { false }
+
+//@default
+fn drop_challenges(_user: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {}
+
+@derive(sql.Row)
+struct SessionRow { owner: str, user_id: str, role: str, enrolled: bool }
+
+fn by_session(req: http.Request) -> Result<Option<Who>, http.Response> needs { sql.Db } {
+    let tokens = session_tokens(req)
+    if tokens.len() > 1 { return .Err(failure(401, "unauthorized")) }
+    if tokens.is_empty() { return .Ok(.None) }
+    let found = try sql"SELECT owner, user_public_id AS user_id, role, coalesce(two_factor_enrolled, false) AS enrolled FROM console_session_for_token_v2(${sha_hex(tokens[0])})".query_opt<SessionRow>()
+    let known = found.ok() ?? return .Err(failure(503, "auth_unavailable"))
+    let row = known ?? return .Ok(.None)
+    if !has_word(ROLES, row.role) { return .Ok(.None) }
+    .Ok(.Some(Who { owner: row.owner.clone(), actor: "user:${row.user_id}", role: row.role.clone(), csrf: csrf_of(tokens[0]), enrolled: row.enrolled, key: .None }))
+}
+
+fn session_tokens(req: http.Request) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cookies = req.header("cookie") ?? ""
+    for part in cookies.split(";") {
+        let pair = part.trim()
+        if (try pair.strip_prefix("$SESSION_COOKIE=")).ok() is .Some(value) { if !value.is_empty() { tokens.push(value) } }
+    }
+    tokens
+}
+
+/// Bound to the session token, which the page cannot read, so a forged cookie cannot match.
+fn csrf_of(token: str) -> str { sha_hex("csrf:$token") }
+
+// ---- passwords
+
+/// argon2id with 64 MiB, 2 passes and 1 lane, above the minimum of OWASP.
+const ARGON_MEMORY: u32 = 65536
+const ARGON_PASSES: u32 = 2
+
+/// No password has this hash. An unknown e-mail costs one verify too, so its answer takes as long.
+const NO_PASSWORD: str = r"$argon2id$v=19$m=65536,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+/// None when the stored hash is not argon2id in PHC form.
+fn password_matches(password: str, stored: str) -> Option<bool> {
+    let parts = stored.split("$")
+    if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" { return .None }
+    let cost = parts[3].split(",")
+    if cost.len() != 3 { return .None }
+    let memory = cost_of(cost[0], "m=") ?? return .None
+    let passes = cost_of(cost[1], "t=") ?? return .None
+    let lanes = cost_of(cost[2], "p=") ?? return .None
+    let salt = (try std.enc.base64_decode_vec_with(parts[4], .StandardNoPad, .Lenient)).ok() ?? return .None
+    let tag = (try std.enc.base64_decode_vec_with(parts[5], .StandardNoPad, .Lenient)).ok() ?? return .None
+    let made = (try std.crypto.argon2id(password, salt, memory, passes, lanes, tag.len())).ok() ?? return .None
+    .Some(std.crypto.ct_eq(made, tag))
+}
+
+fn cost_of(part: str, name: str) -> Option<u32> {
+    let digits = (try part.strip_prefix(name)).ok() ?? return .None
+    let n = (try std.num.parse_u64(digits)).ok() ?? return .None
+    if n < 1 || n > 1048576 { .None } else { .Some(n.to_u32()) }
+}
+
+fn password_hash(password: str) -> Option<str> needs { std.sys.Random } {
+    let salt = (try std.sys.Random.bytes(32)).ok() ?? return .None
+    let tag = (try std.crypto.argon2id(password, salt, ARGON_MEMORY, ARGON_PASSES, 1, 32)).ok() ?? return .None
+    .Some(std.text.join(["", "argon2id", "v=19", "m=$ARGON_MEMORY,t=$ARGON_PASSES,p=1", phc(salt), phc(tag)], "$$"))
+}
+
+fn phc(bytes: [u8]) -> str { std.enc.base64_str(bytes, .StandardNoPad) }
+
+// ---- the routes
+
+// shortcut: a password check holds every other request for about 40 ms, move it to a worker when vein serves in parallel.
+
+@derive(sql.Row)
+struct LoginUser { row_id: str, id: str, owner: str, email: str, name: str, role: str, password_hash: Option<str> }
+
+@derive(sql.Row)
+struct Profile { id: str, email: str, name: str, role: str }
+
+@derive(sql.Row)
+struct SessionOwner { owner: str, user_id: str }
+
+fn auth_down() -> Stop { Stop { status: 503, code: "auth_unavailable" } }
+
+/// A statement about users: its own log line, then this refusal, or db_unavailable when the database is gone.
+fn user_db<T>(move done: Result<T, sql.Error>, operation: str, refusal: Stop) -> T needs { Caller, std.sys.Stdio } fails { Stop } {
+    if done is .Err(sql.Error.Connection) { fail Stop { status: 503, code: "db_unavailable" } }
+    if done.is_err() { log_line("error", "user_repo_db_error", Caller.principal().request_id, [("operation", text(operation))]) }
+    done.ok() ?? fail refusal.clone()
+}
+
+fn log_auth(level: str, event: str, facts: Vec<(str, std.json.Value)>) needs { Caller, std.sys.Stdio } { log_line(level, event, Caller.principal().request_id, facts) }
+
+fn who_facts(user_id: str, owner: str) -> Vec<(str, std.json.Value)> { [("user_id", text(user_id)), ("account_id", text(account_of(owner)))] }
+
+fn email_in(body: std.json.Value) -> Option<str> {
+    let email = std.text.lower((read_str(body, "email") ?? "").trim())
+    if is_email(email) { .Some(email) } else { .None }
+}
+
+fn with_cookies(move res: http.Response, token: str, csrf: str, seconds: i64) -> http.Response {
+    res.with_added_header("set-cookie", "$SESSION_COOKIE=$token; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=$seconds")
+        .with_added_header("set-cookie", "$CSRF_COOKIE=$csrf; Path=/; Secure; SameSite=Lax; Max-Age=$seconds")
+}
+
+fn person_json(id: str, email: str, name: str, role: str) -> std.json.Value { obj([("id", text(id)), ("email", text(email)), ("name", text(name)), ("role", text(role))]) }
+
+fn signed_in(user: std.json.Value, owner: str, token: str, factor: Vec<(str, std.json.Value)>) -> http.Response {
+    let csrf = csrf_of(token)
+    let body: Vec<(str, std.json.Value)> = [("user", user.clone()), ("account_id", text(account_of(owner))), ("csrf_token", text(csrf))]
+    for part in factor { body.push(part.clone()) }
+    with_cookies(http.Response.text(200, obj(body).encode()).with_content_type("application/json"), token, csrf, 28800)
+}
+
+/// An attempt is charged before it runs, so guesses in parallel cannot pass together. Only a 401 keeps its charge.
+fn settled(key: str, move res: http.Response) -> http.Response needs { Limits } {
+    if res.status != 401u16 { Limits.undo(key) }
+    res
+}
+
+fn login_user(email: str) -> Option<LoginUser> needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    user_db(try sql"SELECT user_id::text AS row_id, user_public_id AS id, owner, email, name, role, password_hash FROM console_user_for_email($email)".query_opt<LoginUser>(), "find_for_login", auth_down())?
+}
+
+//@route POST /v1/auth/logout Access { kind: "ConsoleLogout", roles: "", scopes: "none", public: true }
+fn log_out(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } {
+    let tokens = session_tokens(req)
+    if !tokens.is_empty() && same_secret(req.header("x-csrf-token") ?? "", csrf_of(tokens[0])) { end_session(tokens[0]) }
+    with_cookies(http.Response.no_content(), "", "", 0)
+}
+
+//@route POST /v1/auth/login Access { kind: "ConsoleLogin", roles: "", scopes: "none", public: true }
+fn log_in(req: http.Request) -> http.Response needs { sql.Db, Caller, Web, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    at_most("login:${Caller.principal().ip}", 20, 900000)?
+    need_json_type(req)?
+    let body = body_json(req) ?? .Null
+    need_human(body, "login")?
+    let email = email_in(body) ?? fail bad_request()
+    let password = read_str(body, "password") ?? ""
+    if password.is_empty() || js_len(password) > 128 { fail bad_request() }
+    let key = "login:$email|${Caller.principal().ip}"
+    let wait = Limits.hit(key, 10, 900000, now_ms())
+    if wait > 0 { Limits.undo(key); return too_many(wait, "rate_limited") }
+    settled(key, answer(try with_password(email, password)))
+}
+
+fn with_password(email: str, password: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let found = provide { DbAs(tenant("")) } { login_user(email)? }
+    let hash: Option<str> = if found is .Some(known) { known.password_hash.clone() } else { .None }
+    let matches = password_matches(password, hash.clone() ?? NO_PASSWORD)
+    let refused = Stop { status: 401, code: "invalid_credentials" }
+    let user = found ?? { log_auth("info", "console_login_failed", [("email_hash", text(sha_hex(email)))]); fail refused }
+    if matches.is_none() { log_auth("error", "password_hash_unreadable", who_facts(user.id, user.owner)) }
+    if hash.is_none() || !(matches ?? false) { log_auth("info", "console_login_failed", who_facts(user.id, user.owner)); fail refused }
+    provide { DbAs(tenant(user.owner)), SignedIn(as_user(user.owner, user.id)) } { open_session(user)? }
+}
+
+/// A session, or a challenge when the user has a second factor.
+fn open_session(user: LoginUser) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    if second_factor(user)? is .Some(challenge) { return challenge }
+    let token = new_token("${TOKENS}s_") ?? fail auth_down()
+    if (try start_session(user, token)).is_err() { fail auth_down() }
+    log_auth("info", "console_login_succeeded", who_facts(user.id, user.owner))
+    signed_in(person_json(user.id, user.email, user.name, user.role), user.owner, token, [("two_factor_required", yes_no(false)), ("two_factor_enrolled", yes_no(false))])
+}
+
+fn start_session(user: LoginUser, token: str) needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let tx = user_db(try sql.Db.begin(.Immediate), "create_session", auth_down())?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        insert_session(user.row_id, token)?
+        audit("auth.login", "user:${user.id}", .Null)?
+    }
+    user_db(try sql.Db.commit(tx), "create_session", auth_down())?
+}
+
+fn insert_session(user: str, token: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let made = user_db(try sql"INSERT INTO user_sessions (user_id, account_id, token_hash, expires_at) SELECT id, account_id, ${sha_hex(token)}, now() + interval '8 hours' FROM users WHERE id = $user::text::bigint AND deleted_at IS NULL AND status = 'active'".exec(), "create_session", auth_down())?
+    if made != 1 { fail auth_down() }
+}
+
+//@route GET /v1/auth/session Access { kind: "ConsoleSession", roles: "$ROLES apiKey", scopes: "console_only", unenrolled: true }
+fn own_session(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let who = Caller.principal()
+    let missing = Stop { status: 401, code: "session_required" }
+    if who.role == "apiKey" { fail missing }
+    let user = own_profile(auth_down())? ?? fail missing
+    let tokens = session_tokens(req)
+    let enrolled = has_factor(user.id)?
+    reply(200, obj([("user", person_json(user.id, user.email, user.name, user.role)), ("account_id", text(account_of(who.owner))), ("csrf_token", text(csrf_of(tokens[0]))), ("two_factor_required", yes_no(false)), ("two_factor_enrolled", yes_no(enrolled))]))
+}
+
+/// The id of the session's user; its actor is "user:<id>".
+fn own_id() -> str needs { Caller } { Caller.principal().actor["user:".len()..].clone() }
+
+fn own_profile(refusal: Stop) -> Option<Profile> needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    user_db(try sql"SELECT public_id AS id, email, name, role FROM users WHERE public_id = ${own_id()} AND deleted_at IS NULL AND status = 'active'".query_opt<Profile>(), "profile", refusal)?
+}
+
+/// A session the user ended dies even when its audit row cannot be written.
+fn end_session(token: str) needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } {
+    let found = provide { DbAs(tenant("")) } { try sql"SELECT owner, user_public_id AS user_id FROM console_session_for_token_v2(${sha_hex(token)})".query_opt<SessionOwner>() }
+    let known = found.ok() ?? .None
+    let row = known ?? return
+    let facts = who_facts(row.user_id, row.owner)
+    provide { DbAs(tenant(row.owner)), SignedIn(as_user(row.owner, row.user_id)) } {
+        if (try revoke_with_audit(token)).is_err() {
+            log_auth("error", "logout_audit_failed", facts)
+            if (try revoke_session(token)).is_err() { log_auth("error", "logout_revoke_failed", facts); return }
+        }
+    }
+    log_auth("info", "console_logout", facts)
+}
+
+fn revoke_with_audit(token: str) needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    provide { Transaction(broken_db()) } {
+        revoke_session(token)?
+        audit("auth.logout", Caller.principal().actor, .Null)?
+    }
+}
+
+fn revoke_session(token: str) needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let _ = user_db(try sql"UPDATE user_sessions SET revoked_at = now() WHERE token_hash = ${sha_hex(token)} AND revoked_at IS NULL".exec(), "revoke_session", auth_down())?
+}
+
+//@route POST /v1/auth/password/forgot Access { kind: "ConsoleForgotPassword", roles: "", scopes: "none", public: true }
+/// 202 whether or not the e-mail has a user, and when its limit is spent.
+fn forgot_password(req: http.Request) -> http.Response needs { sql.Db, Caller, Web, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    at_most("forgot:${Caller.principal().ip}", 10, 3600000)?
+    need_json_type(req)?
+    let body = body_json(req) ?? .Null
+    need_human(body, "forgot_password")?
+    let email = email_in(body) ?? fail bad_request()
+    let accepted = reply(202, member("status", text("accepted")))
+    if Limits.hit("forgot:$email", 3, 3600000, now_ms()) > 0 {
+        log_auth("info", "password_reset_suppressed", [("email_hash", text(sha_hex(email)))])
+        return accepted
+    }
+    let found = provide { DbAs(tenant("")) } { login_user(email)? }
+    let user = found ?? { log_auth("info", "password_reset_requested", [("email_hash", text(sha_hex(email)))]); return accepted }
+    log_auth("info", "password_reset_requested", who_facts(user.id, user.owner))
+    let issued = provide { DbAs(tenant(user.owner)) } { try issue_reset(user, email) }
+    if issued.is_err() { log_auth("error", "password_reset_issue_failed", [("account_id", text(account_of(user.owner)))]) }
+    accepted
+}
+
+/// The new token of a person and its e-mail, inside the caller's transaction.
+fn queue_reset(owner: str, user_id: str, name: str, email: str, token: str, first: bool) needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let _ = user_db(try sql"UPDATE password_reset_tokens SET used_at = now() WHERE user_id = $user_id::text::bigint AND used_at IS NULL".exec(), "issue_reset", auth_down())?
+    let made = user_db(try sql"INSERT INTO password_reset_tokens (user_id, account_id, token_hash, expires_at) SELECT u.id, u.account_id, ${sha_hex(token)}, now() + interval '30 minutes' FROM users u JOIN accounts a ON a.id = u.account_id WHERE u.id = $user_id::text::bigint AND u.deleted_at IS NULL AND u.status = 'active' AND a.status = 'approved' AND a.deleted_at IS NULL RETURNING expires_at::text".scalar<str>(), "issue_reset", auth_down())?
+    let message: Vec<(str, std.json.Value)> = [("name", text(name)), ("token", text(token))]
+    if first { message.push(("reason", text("first_access"))) }
+    enqueue_email(owner, "password_reset/${sha_hex(token)}", email, "password_reset", message, .Some(made))?
+}
+
+/// The token and its e-mail commit together: no e-mail without a token, no token unsent.
+fn issue_reset(user: LoginUser, email: str) needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let token = new_token("${TOKENS}r_") ?? fail auth_down()
+    let tx = user_db(try sql.Db.begin(.Immediate), "issue_reset", auth_down())?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        queue_reset(user.owner, user.row_id, user.name, email, token, user.password_hash.is_none())?
+    }
+    user_db(try sql.Db.commit(tx), "issue_reset", auth_down())?
+}
+
+//@route POST /v1/auth/password/reset Access { kind: "ConsoleResetPassword", roles: "", scopes: "none", public: true }
+fn reset_password(req: http.Request) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    at_most("reset:${Caller.principal().ip}", 20, 900000)?
+    need_json_type(req)?
+    let body = body_json(req) ?? .Null
+    let token = read_str(body, "token") ?? ""
+    let password = read_str(body, "password") ?? fail bad_request()
+    if !is_token(token, "${TOKENS}r_") { fail bad_request() }
+    if js_len(password) < 12 || js_len(password) > 128 { fail wrong("weak_password") }
+    let found = provide { DbAs(tenant("")) } { user_db(try sql"SELECT coalesce(password_reset_owner(${sha_hex(token)}), '')".scalar<str>(), "password_reset_owner", auth_down())? }
+    if found.is_empty() { fail wrong("reset_token_invalid") }
+    let hash = password_hash(password) ?? fail auth_down()
+    let user_id = provide { DbAs(tenant(found)) } { complete_reset(found, sha_hex(token), hash)? }
+    log_auth("info", "password_reset_completed", who_facts(user_id, found))
+    http.Response.no_content()
+}
+
+/// Uses the token once, sets the password, and ends every session, challenge and other reset of the user.
+fn complete_reset(owner: str, token: str, hash: str) -> str needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let tx = user_db(try sql.Db.begin(.Immediate), "complete_reset", auth_down())?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    let user_id = provide { sql.InTx(tx) } {
+        let used = user_db(try sql"UPDATE password_reset_tokens t SET used_at = now() FROM users u JOIN accounts a ON a.id = u.account_id WHERE t.token_hash = $token AND t.used_at IS NULL AND t.expires_at > now() AND u.id = t.user_id AND u.deleted_at IS NULL AND u.status = 'active' AND a.status = 'approved' AND a.deleted_at IS NULL RETURNING u.public_id".returning_opt<PublicId>(), "complete_reset", auth_down())?
+        let user = used ?? fail wrong("reset_token_invalid")
+        let _ = user_db(try sql"UPDATE users SET password_hash = $hash, updated_at = now() WHERE public_id = ${user.public_id}".exec(), "complete_reset", auth_down())?
+        for query in [
+            sql"UPDATE user_sessions SET revoked_at = now() WHERE revoked_at IS NULL AND user_id = (SELECT id FROM users WHERE public_id = ${user.public_id})",
+            sql"UPDATE password_reset_tokens SET used_at = now() WHERE used_at IS NULL AND user_id = (SELECT id FROM users WHERE public_id = ${user.public_id})",
+        ] { let _ = user_db(try query.exec(), "complete_reset", auth_down())? }
+        drop_challenges(user.public_id)?
+        provide { SignedIn(as_user(owner, user.public_id)) } { audit("auth.password_reset", "user:${user.public_id}", .Null)? }
+        user.public_id.clone()
+    }
+    user_db(try sql.Db.commit(tx), "complete_reset", auth_down())?
+    user_id
+}
+
+@derive(sql.Row)
+struct PublicId { public_id: str }
+
+const KNOWN_HASH: str = r"$argon2id$v=19$m=65536,t=2,p=1$dH49Gc20DtJVeHm4drUXH+rD7YmQObUWhue84SdDD28$ZP2PV3xEN3/YIKuKQM3EUONC8q2d18PwLbJ/3rfpRag"
+
+test "a stored hash matches only its password" {
+    // Made by the argon2id of Bun.
+    assert password_matches("wrong", KNOWN_HASH) == .Some(false) && password_matches("correct horse battery staple", KNOWN_HASH) == .Some(true)
+    assert password_matches("x", "plain").is_none() && password_matches("x", NO_PASSWORD) == .Some(false)
+    assert js_len("a\u{1f600}é") == 4
+}
+
+/// A new account and who owns it. The first one comes from your own sign-up route or job. None: the e-mail is taken.
+fn new_account(name: str, email: str, person: str, password_hash: Option<str>) -> Option<str> needs { sql.Db, std.sys.Random } fails { Stop } {
+    let account = short_id("acc_") ?? fail broken_db()
+    let user = short_id("usr_") ?? fail broken_db()
+    let made = try sql"WITH a AS (INSERT INTO accounts (public_id, legal_name) VALUES ($account, $name) RETURNING id) INSERT INTO users (public_id, account_id, email, name, role, password_hash) SELECT $user, a.id, $email, $person, 'owner', $password_hash FROM a".exec()
+    if made is .Err(sql.Error.UniqueViolation) { return .None }
+    let _ = stored(made)?
+    .Some(account)
+}
