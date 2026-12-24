@@ -1,0 +1,82 @@
+namespace app
+//@use audit fields
+
+// A key in Idempotency-Key makes a retry get the first answer instead of doing the work twice. Answers are sealed and live 24 hours.
+//
+//     let id = match first_time(req, "/v1/orders")? { .Ok(id) => id, .Err(answered) => return answered }
+//     once_done(id, try make_order(req))?
+
+//@default
+/// What the audit trail names when an answer is given again.
+fn replayed_subject(_req: http.Request) -> str needs { Caller, std.sys.Env } fails { Stop } { "route:${Caller.principal().route}" }
+
+/// status is 0 for a key this request holds, else that of the kept answer.
+@derive(sql.Row)
+struct Claimed { id: str, request_hash: str, status: i64, answer: str }
+
+/// The claim to give to once_done, empty for a request without the header, or what to answer instead of doing the work.
+fn first_time(req: http.Request, path: str) -> Result<str, http.Response> needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let key = req.header("idempotency-key") ?? return .Ok("")
+    if !is_idempotency_key(key) { fail Stop { status: 422, code: "invalid_idempotency_key" } }
+    let blind = blind_index_key() ?? fail Stop { status: 503, code: "db_unavailable" }
+    let who = Caller.principal()
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    // Keyed: the body may hold personal data, and a plain digest of it could be brute-forced from a dump.
+    let request_hash = mac_hex(blind, "idempotency:${method_name(req)} $path\n$body")
+    let mine = claim("${who.route}:${who.environment}", mac_hex(blind, "idempotency:$key"), request_hash)? ?? return .Err(failure(409, "idempotency_in_progress").with_header("retry-after", "2"))
+    if mine.status > 0 { .Err(replayed(req, mine)?) } else { .Ok(mine.id) }
+}
+
+/// Answers with the status and body of the work. Only a success is kept: an error may be fixed and sent again with the same key.
+fn once_done(id: str, move done: Result<(u16, std.json.Value), Stop>) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    if !id.is_empty() { if done is .Ok(made) { keep_answer(id, made.0, made.1) } else { release(id) } }
+    let made = done?
+    reply(made.0, made.1)
+}
+
+/// The claim, or None while another request holds the key.
+fn claim(route: str, key_hash: str, request_hash: str) -> Option<Claimed> needs { sql.Db, Caller } fails { Stop } {
+    let owner = Caller.principal().owner
+    // An expired answer or a dead claim frees the key before the insert.
+    let _ = claimed(try sql"DELETE FROM idempotency_keys WHERE owner = $owner AND route = $route AND key_hash = $key_hash AND (created_at < now() - make_interval(hours => 24) OR (status IS NULL AND created_at < now() - make_interval(secs => 600)))".exec())?
+    let made = claimed(try sql"INSERT INTO idempotency_keys (owner, route, key_hash, request_hash) VALUES ($owner, $route, $key_hash, $request_hash) ON CONFLICT (owner, route, key_hash) DO NOTHING RETURNING id::text AS id, request_hash, 0::bigint AS status, '' AS answer".returning_opt<Claimed>())?
+    if made.is_some() { return made }
+    let found = claimed(try sql"SELECT id::text AS id, request_hash, coalesce(status, 0)::bigint AS status, coalesce(response_enc, '') AS answer FROM idempotency_keys WHERE owner = $owner AND route = $route AND key_hash = $key_hash".query_opt<Claimed>())?
+    let row = found ?? return .None
+    if row.request_hash != request_hash { fail Stop { status: 409, code: "idempotency_key_reused" } }
+    if row.status == 0 || row.answer.is_empty() { .None } else { .Some(row) }
+}
+
+/// A replay hands the data out again, so it writes its own audit row first.
+fn replayed(req: http.Request, kept_answer: Claimed) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let who = Caller.principal()
+    let body = open_field(who.owner, "idempotency_keys.response_enc", kept_answer.id, kept_answer.answer) ?? fail Stop { status: 503, code: "db_unavailable" }
+    reveal("idempotency.replay", replayed_subject(req)?, obj([("route", text(who.route)), ("status", int(kept_answer.status))]))?
+    http.Response.text(std.num.min(kept_answer.status, 299).to_u16(), body).with_content_type("application/json; charset=utf-8").with_header("idempotent-replayed", "true")
+}
+
+/// The answer already exists: a failed write only loses the replay, never the result.
+fn keep_answer(id: str, status: u16, body: std.json.Value) needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let owner = Caller.principal().owner
+    let sealed = (try seal_answer(owner, id, body)).ok() ?? { log_kept("idempotency_store_failed"); release(id); return }
+    let saved = try sql"UPDATE idempotency_keys SET status = ${status.to_i64()}, response_enc = $sealed WHERE id = $id::text::uuid AND status IS NULL".exec()
+    if saved.is_err() { log_kept("idempotency_store_failed"); release(id) }
+}
+
+fn seal_answer(owner: str, id: str, body: std.json.Value) -> str needs { sql.Db, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    seal_field(field_key(owner)?, "idempotency_keys.response_enc", id, body.encode())?
+}
+
+fn release(id: str) needs { sql.Db, Caller, std.sys.Stdio } {
+    if (try sql"DELETE FROM idempotency_keys WHERE id = $id::text::uuid".exec()).is_err() { log_kept("idempotency_release_failed") }
+}
+
+fn log_kept(event: str) needs { Caller, std.sys.Stdio } { log_line("warn", event, Caller.principal().request_id, [("route", text(Caller.principal().route))]) }
+
+fn claimed<T>(move done: Result<T, sql.Error>) -> T fails { Stop } { done.ok() ?? fail Stop { status: 503, code: "db_unavailable" } }
+
+fn is_idempotency_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 255 { return false }
+    for i in 0..key.len() { if key.byte(i) < 33u8 || key.byte(i) > 126u8 { return false } }
+    true
+}
