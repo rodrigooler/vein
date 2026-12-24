@@ -1,0 +1,94 @@
+namespace app
+
+// The routes of tests/tickets as they were written before inputs, typed answers and the module documents. Same behaviour, but for the body of a refusal.
+//@use kit
+
+@derive(sql.Row)
+struct Ticket { id: i64, title: str, email: str, cpf: Option<str>, priority: str, hours: i64, due_on: Option<str>, status: str, reason: Option<str>, created_at: str }
+
+fn ticket_columns() -> sql.Query { sql.frag("id, title, email, cpf, priority, hours, due_on::text AS due_on, status, reason, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at") }
+
+fn ticket_json(t: Ticket) -> std.json.Value {
+    obj([
+        ("id", int(t.id)), ("title", text(t.title)), ("email", text(t.email)), ("cpf", maybe(t.cpf)), ("priority", text(t.priority)), ("hours", int(t.hours)),
+        ("due_on", maybe(t.due_on)), ("status", text(t.status)), ("reason", maybe(t.reason)), ("created_at", text(t.created_at)),
+    ])
+}
+
+struct NewTicket { title: str, email: str, cpf: Option<str>, priority: str, hours: i64, due_on: Option<str> }
+
+fn new_ticket(req: http.Request) -> NewTicket fails { Stop } {
+    let body = json_object(req, "invalid_request")?
+    let title = bounded_text(body, "title", 120) ?? fail wrong("title_invalid")
+    let email = bounded_text(body, "email", 254) ?? fail wrong("email_required")
+    if !is_email(email) { fail wrong("email_invalid") }
+    let cpf = optional_text(body, "cpf")?
+    if cpf is .Some(v) { if !is_cpf(v) { fail wrong("cpf_invalid") } }
+    let priority = optional_text(body, "priority")? ?? "normal"
+    if !is_one_of("low normal high", priority) { fail wrong("priority_invalid") }
+    let hours = if value_of(body, "hours").is_null() { 1 } else { int_up_to(body, "hours", 80) ?? fail wrong("hours_invalid") }
+    let due_on = optional_text(body, "due_on")?
+    if due_on is .Some(v) { if !is_date(v) { fail wrong("due_on_invalid") } }
+    NewTicket { title, email, cpf, priority, hours, due_on }
+}
+
+fn optional_text(body: std.json.Value, key: str) -> Option<str> fails { Stop } {
+    if value_of(body, key).is_null() { return .None }
+    .Some(bounded_text(body, key, 200) ?? fail wrong("${key}_invalid"))
+}
+
+fn is_date(v: str) -> bool { (try std.time.parse_date(v)).is_ok() && !v.starts_with("0000") }
+
+fn is_cpf(v: str) -> bool {
+    if v.len() != 11 || !made_of(v, "0123456789") || v.replace(v[0..1], "").is_empty() { return false }
+    cpf_digit(v, 9) == v.byte(9).to_i64() - 48 && cpf_digit(v, 10) == v.byte(10).to_i64() - 48
+}
+
+fn cpf_digit(v: str, count: u64) -> i64 {
+    let sum = 0
+    for i in 0..count { sum = sum + (v.byte(i).to_i64() - 48) * (count + 1 - i).to_i64() }
+    let rest = sum % 11
+    if rest < 2 { 0 } else { 11 - rest }
+}
+
+//@public POST /v1/tickets
+fn add_ticket(req: http.Request) -> http.Response needs { sql.Db } fails { Stop } {
+    let t = new_ticket(req)?
+    let made = stored(try sql"INSERT INTO tickets (title, email, cpf, priority, hours, due_on) VALUES (${t.title}, ${t.email}, ${t.cpf}, ${t.priority}, ${t.hours}, ${t.due_on}::text::date) RETURNING ${ticket_columns()}".returning_one<Ticket>())?
+    reply(201, ticket_json(made))
+}
+
+fn query_date(req: http.Request, key: str) -> Option<str> fails { Stop } {
+    let day = query_value(req, key)
+    if day is .Some(v) { if !is_date(v) { fail wrong("${key}_invalid") } }
+    day
+}
+
+//@public GET /v1/tickets
+fn list_tickets(req: http.Request) -> http.Response needs { sql.Db } fails { Stop } {
+    let status = query_value(req, "status")
+    if status is .Some(s) { if !is_one_of("open closed", s) { fail wrong("status_invalid") } }
+    let due_from = query_date(req, "due_from")?
+    let due_until = query_date(req, "due_until")?
+    if due_from is .Some(a) { if due_until is .Some(b) { if b < a { fail wrong("due_until_invalid") } } }
+    let limit = page_limit(req, 50, 100) ?? fail wrong("limit_invalid")
+    let after = id_cursor(req, "after")? ?? "0"
+    let found = stored(try sql"SELECT ${ticket_columns()} FROM tickets WHERE id > ${after}::text::bigint AND (${status}::text IS NULL OR status = ${status}) AND (${due_from}::text IS NULL OR due_on >= ${due_from}::text::date) AND (${due_until}::text IS NULL OR due_on <= ${due_until}::text::date) ORDER BY id LIMIT ${limit + 1}".query_as<Ticket>())?
+    let (rows, more) = page_of(found, limit)
+    let items: Vec<std.json.Value> = []
+    for row in rows { items.push(ticket_json(row)) }
+    reply(200, obj([("items", json_list(items)), ("next", if more { int(rows[rows.len() - 1].id) } else { .Null })]))
+}
+
+//@public GET /v1/tickets/{id}
+fn get_ticket(id: i64) -> http.Response needs { sql.Db } fails { Stop } {
+    let found = stored(try sql"SELECT ${ticket_columns()} FROM tickets WHERE id = $id".query_opt<Ticket>())?
+    reply(200, ticket_json(found ?? fail Stop { status: 404, code: "not_found" }))
+}
+
+//@public POST /v1/tickets/{id}/close
+fn close_ticket(id: i64, req: http.Request) -> http.Response needs { sql.Db } fails { Stop } {
+    let reason = bounded_text(json_object(req, "invalid_request")?, "reason", 200) ?? fail wrong("reason_invalid")
+    let closed = stored(try sql"UPDATE tickets SET status = 'closed', reason = $reason WHERE id = $id AND status = 'open' RETURNING ${ticket_columns()}".returning_opt<Ticket>())?
+    reply(200, ticket_json(closed ?? fail conflict("not_open")))
+}

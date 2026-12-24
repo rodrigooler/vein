@@ -1,0 +1,46 @@
+namespace app
+
+fn sent(method: str, path: str, body: str) -> str needs { TestWorld } {
+    let got = TestCall { method: method.clone(), path: path.clone(), body: body.clone() }.answer()
+    "${got.status} ${got.body}"
+}
+
+fn emptied() needs { TestWorld } { assert (try sql"TRUNCATE tickets RESTART IDENTITY".exec()).is_ok() }
+
+const GOOD: str = "{\"title\":\"No light\",\"email\":\"ana@shop.test\",\"cpf\":\"11144477735\",\"due_on\":\"2026-02-01\"}"
+
+test "a ticket is made, read, listed and closed once" {
+    provide { Fresh } {
+        emptied()
+        let made = sent("POST", "/v1/tickets", GOOD)
+        assert made.starts_with("201 {\"id\":1,\"title\":\"No light\",\"email\":\"ana@shop.test\",\"cpf\":\"11144477735\",\"priority\":\"normal\",\"hours\":1,\"due_on\":\"2026-02-01\",\"status\":\"open\",\"reason\":null,\"created_at\":\"20") && made.ends_with("Z\"}")
+        assert sent("GET", "/v1/tickets/1", "")[4..] == made[4..] && sent("GET", "/v1/tickets/2", "") == "404 {\"error\":\"not_found\"}"
+        assert sent("POST", "/v1/tickets", GOOD.replace("\"cpf\"", "\"priority\":\"high\",\"hours\":80,\"cpf\"")).contains("\"priority\":\"high\",\"hours\":80")
+        let page = sent("GET", "/v1/tickets?limit=1", "")
+        assert page.contains("\"id\":1,") && page.ends_with("\"next\":1}") && sent("GET", "/v1/tickets?limit=1&after=1", "").ends_with("\"next\":null}")
+        assert sent("POST", "/v1/tickets/1/close", "{\"reason\":\"fixed\"}").contains("\"status\":\"closed\",\"reason\":\"fixed\"")
+        assert sent("POST", "/v1/tickets/1/close", "{\"reason\":\"again\"}") == "409 {\"error\":\"not_open\"}"
+        let open = sent("GET", "/v1/tickets?status=open", "")
+        assert open.contains("\"id\":2,") && !open.contains("\"id\":1,")
+        assert sent("GET", "/v1/tickets?due_from=2026-02-01&due_until=2026-02-01", "").contains("\"id\":1,") && sent("GET", "/v1/tickets?due_from=2026-02-02", "") == "200 {\"items\":[],\"next\":null}"
+    }
+}
+
+test "what is wrong is refused, and nothing is written" {
+    provide { Fresh } {
+        emptied()
+        for (from, to, wrong) in [
+            ("\"No light\"", "\" \"", "\"title\":\"required\""), ("\"No light\"", "7", "\"title\":\"type\""), ("No light", "x".repeat(121), "\"title\":\"max\""), ("No light", "a\\u0000", "\"title\":\"type\""),
+            ("ana@shop.test", "ana", "\"email\":\"format\""), ("11144477735", "11144477734", "\"cpf\":\"format\""), ("2026-02-01", "2026-02-30", "\"due_on\":\"format\""),
+            ("\"cpf\"", "\"priority\":\"huge\",\"cpf\"", "\"priority\":\"type\""), ("\"cpf\"", "\"hours\":81,\"cpf\"", "\"hours\":\"max\""), ("\"cpf\"", "\"hours\":0,\"cpf\"", "\"hours\":\"min\""), ("\"cpf\"", "\"hours\":\"3\",\"cpf\"", "\"hours\":\"type\""),
+        ] { assert sent("POST", "/v1/tickets", GOOD.replace(from, to)) == "422 {\"error\":\"invalid_input\",\"fields\":{$wrong}}" }
+        // Every wrong field at once, in the order of the struct; none when there is no object to read.
+        assert sent("POST", "/v1/tickets", "{\"title\":null,\"hours\":2.5,\"unknown\":1}") == "422 {\"error\":\"invalid_input\",\"fields\":{\"title\":\"required\",\"email\":\"required\",\"hours\":\"type\"}}"
+        for body in ["", "[1]", "{"] { assert sent("POST", "/v1/tickets", body) == "422 {\"error\":\"invalid_input\",\"fields\":{}}" }
+        for (query, wrong) in [("status=lost", "\"status\":\"type\""), ("limit=0", "\"limit\":\"min\""), ("limit=x&after=-1", "\"after\":\"min\",\"limit\":\"type\""), ("due_from=2026-02-02&due_until=2026-02-01", "\"due_until\":\"check\""), ("stauts=open", "\"stauts\":\"unknown\"")] {
+            assert sent("GET", "/v1/tickets?$query", "") == "422 {\"error\":\"invalid_input\",\"fields\":{$wrong}}"
+        }
+        assert sent("POST", "/v1/tickets/1/close", "{}") == "422 {\"error\":\"invalid_input\",\"fields\":{\"reason\":\"required\"}}"
+        assert (try sql"SELECT count(*) FROM tickets".scalar<i64>()).ok() == .Some(0)
+    }
+}

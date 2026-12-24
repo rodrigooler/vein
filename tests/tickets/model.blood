@@ -1,0 +1,26 @@
+namespace app.model
+
+pub enum TicketPriority { Low, Normal, High }
+pub enum TicketStatus { Open, Closed }
+
+@derive(Input)
+pub struct NewTicket {
+    @Input(max: 120) title: str,
+    @Input(format: "email") email: str,
+    @Input(format: "cpf") cpf: Option<str>,
+    priority: TicketPriority = .Normal,
+    @Input(min: 1, max: 80) hours: i64 = 1,
+    due_on: Option<Date>,
+}
+
+@derive(Input) @Input(check: "due_until >= due_from")
+pub struct TicketPage {
+    status: Option<TicketStatus>,
+    due_from: Option<Date>,
+    due_until: Option<Date>,
+    @Input(min: 0) after: i64 = 0,
+    @Input(min: 1, max: 100) limit: i64 = 50,
+}
+
+@derive(Input)
+pub struct CloseTicket { reason: str }

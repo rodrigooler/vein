@@ -61,6 +61,30 @@ fn remove_key(id: i64) -> http.Response needs { sql.Db, Caller } fails { Stop } 
 - It may also need a service of yours with exactly one layer without parameters: vein provides that layer.
 - Write a value of one struct of yours after the path, on every route or on none. `declared_route(req)` then gives `authenticate` `.Some(("/v1/api-keys/{id}", Access { ... }))`. Refuse on `.None`.
 
+**Checked inputs**: a struct in `model.blood` with `@derive(Input)`, written like a table. A `//@route` or `//@public` function that takes one runs only when every field is right.
+
+```blood
+@derive(Input) @Input(check: "due_until >= due_from")
+pub struct NewNote {
+    @Input(max: 80) title: str,
+    @Input(format: "email") email: Option<str>,   // calls fn is_email(v: str) -> bool, yours or of a ready part
+    priority: NotePriority = .Normal,             // an enum of this file, also one of a table
+    @Input(min: 1, max: 80) hours: i64 = 1,       // the value when the client sends none
+    due_from: Option<Date>,
+    due_until: Option<Date>,
+}
+```
+
+```blood
+//@route POST /v1/notes
+fn add_note(input: NewNote) -> http.Response needs { sql.Db } fails { Stop } { ... }
+```
+
+- The body of POST, PUT and PATCH, the query of GET and DELETE. The types and limits are those of tables: a `str` that is not `Option` may not be blank, has at most 200 bytes unless `max`, and never holds a NUL; `_cents` is never negative; a table as type is its `<name>_id`, a number that nobody looked up. No lists and no structs inside: read those from the `http.Request`, which the function may take too.
+- A refusal is 422 `{"error": "invalid_input", "fields": {"title": "max", "email": "format"}}`: every wrong field with the first rule it breaks. `required` (absent, null or blank), `type` (also a value that the enum lacks, or a NUL), `min`, `max`, `format` (also a date that does not exist), `check` (under its first field, only when every field alone is right), `unknown` (a query parameter that is no field; an unknown field of a body is ignored). `fields` is empty when the body is no JSON object.
+- Another shape or status: write `fn invalid_input(wrong: Vec<(str, str)>) -> http.Response` yourself, with the pairs of field and rule.
+- From elsewhere, such as a webhook: `new_note_of(value)` takes a `std.json.Value` and gives `Result<NewNote, Vec<(str, str)>>`.
+
 A HTTP call: need `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`, then `provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { (try http.Client.get(url)).ok() }`. Never inside a transaction: it would hold a connection.
 In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-api-key", "k")] }.answer()`.
 

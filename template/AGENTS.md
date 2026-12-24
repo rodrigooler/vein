@@ -4,7 +4,7 @@ A REST API in Blood (pre-alpha). You write tables, business rules and what must 
 
 | You write | Holds |
 |---|---|
-| `model.blood` | tables, actions, roles |
+| `model.blood` | tables, actions, roles, the checked inputs of your own routes |
 | `rules/<table>.blood` | business rules, only the ones you need |
 | `scenarios_tests.blood` | what must happen, over the real API and PostgreSQL |
 | your own routes, `migrations/*.sql`, `authenticate` | only what tables and rules cannot say: [llms/api.md](llms/api.md), By hand |

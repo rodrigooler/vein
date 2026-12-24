@@ -1,0 +1,55 @@
+namespace app
+
+// Hand-written routes with checked inputs.
+//@use kit
+
+@derive(sql.Row)
+struct Ticket { id: i64, title: str, email: str, cpf: Option<str>, priority: str, hours: i64, due_on: Option<str>, status: str, reason: Option<str>, created_at: str }
+
+fn ticket_columns() -> sql.Query { sql.frag("id, title, email, cpf, priority, hours, due_on::text AS due_on, status, reason, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at") }
+
+fn ticket_json(t: Ticket) -> std.json.Value {
+    obj([
+        ("id", int(t.id)), ("title", text(t.title)), ("email", text(t.email)), ("cpf", maybe(t.cpf)), ("priority", text(t.priority)), ("hours", int(t.hours)),
+        ("due_on", maybe(t.due_on)), ("status", text(t.status)), ("reason", maybe(t.reason)), ("created_at", text(t.created_at)),
+    ])
+}
+
+fn is_cpf(v: str) -> bool {
+    if v.len() != 11 || !made_of(v, "0123456789") || v.replace(v[0..1], "").is_empty() { return false }
+    cpf_digit(v, 9) == v.byte(9).to_i64() - 48 && cpf_digit(v, 10) == v.byte(10).to_i64() - 48
+}
+
+fn cpf_digit(v: str, count: u64) -> i64 {
+    let sum = 0
+    for i in 0..count { sum = sum + (v.byte(i).to_i64() - 48) * (count + 1 - i).to_i64() }
+    let rest = sum % 11
+    if rest < 2 { 0 } else { 11 - rest }
+}
+
+//@public POST /v1/tickets
+fn add_ticket(t: NewTicket) -> http.Response needs { sql.Db } fails { Stop } {
+    let made = stored(try sql"INSERT INTO tickets (title, email, cpf, priority, hours, due_on) VALUES (${t.title}, ${t.email}, ${t.cpf}, ${sql.bind(t.priority)}, ${t.hours}, ${t.due_on}::text::date) RETURNING ${ticket_columns()}".returning_one<Ticket>())?
+    reply(201, ticket_json(made))
+}
+
+//@public GET /v1/tickets
+fn list_tickets(q: TicketPage) -> http.Response needs { sql.Db } fails { Stop } {
+    let found = stored(try sql"SELECT ${ticket_columns()} FROM tickets WHERE id > ${q.after} AND (${sql.bind(q.status)}::text IS NULL OR status = ${sql.bind(q.status)}) AND (${q.due_from}::text IS NULL OR due_on >= ${q.due_from}::text::date) AND (${q.due_until}::text IS NULL OR due_on <= ${q.due_until}::text::date) ORDER BY id LIMIT ${q.limit + 1}".query_as<Ticket>())?
+    let (rows, more) = page_of(found, q.limit)
+    let items: Vec<std.json.Value> = []
+    for row in rows { items.push(ticket_json(row)) }
+    reply(200, obj([("items", json_list(items)), ("next", if more { int(rows[rows.len() - 1].id) } else { .Null })]))
+}
+
+//@public GET /v1/tickets/{id}
+fn get_ticket(id: i64) -> http.Response needs { sql.Db } fails { Stop } {
+    let found = stored(try sql"SELECT ${ticket_columns()} FROM tickets WHERE id = $id".query_opt<Ticket>())?
+    reply(200, ticket_json(found ?? fail Stop { status: 404, code: "not_found" }))
+}
+
+//@public POST /v1/tickets/{id}/close
+fn close_ticket(id: i64, input: CloseTicket) -> http.Response needs { sql.Db } fails { Stop } {
+    let closed = stored(try sql"UPDATE tickets SET status = 'closed', reason = ${input.reason} WHERE id = $id AND status = 'open' RETURNING ${ticket_columns()}".returning_opt<Ticket>())?
+    reply(200, ticket_json(closed ?? fail conflict("not_open")))
+}
