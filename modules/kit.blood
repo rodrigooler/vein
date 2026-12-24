@@ -413,10 +413,23 @@ pub service Web {
     fn post(url: str, headers: Vec<(str, str)>, body: str) -> Option<Fetched>
 }
 
-/// Cleartext and private addresses are for the local provider mock only.
+/// Cleartext and private addresses: a provider mock in development, and the servers of your own network in INTERNAL_URLS.
+fn is_internal(url: str) -> bool needs { std.sys.Env } {
+    if is_dev() { return true }
+    for own in (std.sys.Env.var("INTERNAL_URLS") ?? "").split(",") {
+        if !own.trim().is_empty() && url.starts_with("${own.trim()}/") { return true }
+    }
+    false
+}
+
+test "in production only the servers of INTERNAL_URLS are internal" {
+    let env = (try std.sys.EnvMap.from([("APP_ENV", "production"), ("INTERNAL_URLS", " http://10.0.0.5:8090, ")])).ok() ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env) } { assert is_internal("http://10.0.0.5:8090/read") && !is_internal("http://10.0.0.5:80901/read") && !is_internal("http://10.0.0.6:8090/read") && !is_internal("/read") }
+}
+
 pub layer WebOutside: Web needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    fn get(url: str, headers: Vec<(str, str)>) -> Option<Fetched> { fetched(url, headers, .None, is_dev(), 15000) }
-    fn post(url: str, headers: Vec<(str, str)>, body: str) -> Option<Fetched> { fetched(url, headers, .Some(body.clone()), is_dev(), 15000) }
+    fn get(url: str, headers: Vec<(str, str)>) -> Option<Fetched> { fetched(url, headers, .None, is_internal(url), 15000) }
+    fn post(url: str, headers: Vec<(str, str)>, body: str) -> Option<Fetched> { fetched(url, headers, .Some(body.clone()), is_internal(url), 15000) }
 }
 
 fn fetched(url: str, headers: Vec<(str, str)>, body: Option<str>, local: bool, limit_ms: u64) -> Option<Fetched> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
