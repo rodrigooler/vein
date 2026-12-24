@@ -1887,15 +1887,16 @@ def declared_routes(files, once=(), inputs=()):
             if not line.lstrip().startswith("//@") or line.startswith("//@use"):
                 continue
             at = f"{path}:{i + 1}"
-            m = re.fullmatch(r"//@(route|public)\s+(GET|POST|PUT|PATCH|DELETE)\s+((?:/(?:[\w.~-]+|\{[a-z]\w*\}))+/?|/)(?:\s+(\S.*))?", line.strip())
-            need(m, f"{at}: write //@route GET /v1/orders/{{id}} (//@public for a route that asks nobody who they are), then what authenticate should know of it, such as Access {{ role: \"clerk\" }}")
+            m = re.fullmatch(r"//@(route|public)\s+(GET|POST|PUT|PATCH|DELETE)\s+((?:/(?:[\w.~-]+|\{[a-z]\w*\}))+/?|/)(?:\s+(2\d\d))?(?:\s+(\S.*))?", line.strip())
+            need(m, f"{at}: write //@route GET /v1/orders/{{id}} (//@public for a route that asks nobody who they are), then the status of its answer if that is not 200, then what authenticate should know of it, such as Access {{ role: \"clerk\" }}")
             below = next((x for x in lines[i + 1:] if not re.match(r"\s*(//|@)", x)), "")
             fn = re.match(r"(?:pub\s+)?fn\s+(\w+)\s*\(", below)
             need(fn, f"{at}: put the line right above the function that answers it")
             f, name, verb = functions["", fn[1]], fn[1], m[2].lower()
             params, returns, fails = head_of(f["head"])
             named = re.findall(r"\{(\w+)\}", m[3])
-            need(returns, f"{f['at']}: {name} answers a route, so it returns http.Response or a type with std.Json")
+            need(returns or fails in ([], [refused]), f"{f['at']}: {name} answers a route: it returns http.Response or a type with std.Json, or nothing for 204 when it fails only with what refusal takes")
+            need(not m[4] or returns and returns != "http.Response" and m[4] != "204", f"{at}: {name} sets its own status: a status after the path is for a function that returns a type with std.Json, and nothing returned is 204")
             need(not set(named) - {p for p, _ in params}, f"{at}: {name} has no parameter {', '.join(sorted(set(named) - {p for p, _ in params}))}")
             attrs, rest = f'@http.{verb}(path: "{m[3]}")', [(p, t) for p, t in params if p not in named]
             # An input of the model is read from the request here, so that a refusal can name its fields.
@@ -1917,7 +1918,7 @@ def declared_routes(files, once=(), inputs=()):
             wrong = [n for n in needs if n not in ("sql.Db", "Caller", *once, *HOST)]
             need(not wrong, f"{f['at']}: the layers that {name} needs also need {', '.join(wrong)}: provide them inside the function")
             need(m[1] == "route" or "Caller" not in needs, f"{at}: a public route has no Caller")
-            found.append({"at": at, "name": name, "public": m[1] == "public", "verb": m[2], "path": m[3], "attrs": attrs, "params": params, "asked": asked, "sent": sent, "returns": returns, "fails": fails, "needs": needs, "provided": provided, "says": m[4]})
+            found.append({"at": at, "name": name, "public": m[1] == "public", "verb": m[2], "path": m[3], "attrs": attrs, "params": params, "asked": asked, "sent": sent, "returns": returns, "fails": fails, "needs": needs, "provided": provided, "status": m[4], "says": m[5]})
     routes, blood = [], ""
     for S, public in (("AppRoutes", False), ("OpenRoutes", True)):
         mine = [r for r in found if r["public"] == public]
@@ -1926,13 +1927,15 @@ def declared_routes(files, once=(), inputs=()):
         service = layer = ""
         for i, r in enumerate(mine):
             method = f"{r['name']}_{i}" if any(o["name"] == r["name"] for o in mine[:i]) else r["name"]
-            call, caught = f"{r['name']}({', '.join(p for p, _ in r['params'])})", r["fails"] == [refused] and r["returns"] == "http.Response"
-            head = f"fn {method}({', '.join(f'{p}: {t}' for p, t in r['asked'])}) -> {'http.Response' if r['sent'] else r['returns']}" + f" fails {{ {', '.join(r['fails'])} }}" * bool(r["fails"] and not caught)
-            body = f"let done = try {call}; match done {{ .Ok(answer) => answer, .Err(why) => refusal(why) }}" if caught else call + "?" * bool(r["fails"])
+            call, caught = f"{r['name']}({', '.join(p for p, _ in r['params'])})", bool(refused) and r["fails"] == [refused]
+            # The answer is made here when pkg/http cannot: its status, its refusal, or no body.
+            typed = r["returns"] != "http.Response" and (caught or r["sent"] or r["status"] or not r["returns"])
+            answer = lambda value: value if not typed else f"http.Response.json({r['status'] or 200}, {value})" if r["returns"] else "http.Response.empty(204)"
+            head = f"fn {method}({', '.join(f'{p}: {t}' for p, t in r['asked'])}) -> {'http.Response' if typed else r['returns']}" + f" fails {{ {', '.join(r['fails'])} }}" * bool(r["fails"] and not caught)
+            body = f"let done = try {call}; match done {{ .Ok({'answer' if r['returns'] else '_'}) => {answer('answer')}, .Err(why) => refusal(why) }}" if caught else answer(call + "?" * bool(r["fails"])) if r["returns"] else f"{call}; http.Response.empty(204)"
             if r["sent"]:
                 (p, t), req = r["sent"], next(p for p, t in r["asked"] if t == "http.Request")
                 read = f"query_{snake(t)}({req})" if r["verb"] in ("GET", "DELETE") else f"{snake(t)}_of(input_body({req}))"
-                body = body if r["returns"] == "http.Response" else f"http.Response.json(200, {body})"
                 body = f"match {read} {{ .Err(wrong) => invalid_input(wrong), .Ok({p}) => {{ {body} }} }}"
             body = f"provide {{ {', '.join(r['provided'])} }} {{ {body} }}" if r["provided"] else body
             service += f"    {r['attrs']}\n    {head}\n"
@@ -3191,9 +3194,21 @@ fn refusal(why: Stop) -> http.Response {
     for wrong in (line.replace("GET", "GOT"), line.replace("@route", "@rout"), line.replace("{id}", "{no}"), line.replace("/v1", "v1"), line + "\n\nconst A: i64 = 1", line.replace("Access { ", "").replace(" }", ""),
                   line + "\n//@route GET /v1/y/{id}", line + "\n" + line.replace('"a"', '"b"').replace("GET", "GET", 1), line + "\n" + line.replace("/x/", "/y/").replace("Access", "Other")):
         assert refused(base, {**hooked, "x.blood": write % wrong}), f"accepted: {wrong}"
-    for before, after in (("needs { sql.Db, Clip }", "needs { Lost }"), ("layer ClipLive: Clip needs { std.sys.Clock }", "layer ClipLive: Clip needs { Lost }"), ("-> http.Response needs", "needs"),
+    for before, after in (("needs { sql.Db, Clip }", "needs { Lost }"), ("layer ClipLive: Clip needs { std.sys.Clock }", "layer ClipLive: Clip needs { Lost }"),
                           ("layer ClipLive", "layer ClipLate: Clip { }\nlayer ClipLive")):
         assert before in write and refused(base, {**hooked, "x.blood": (write % line).replace(before, after, 1)}), f"accepted: {after}"
+    # The status of the answer, and the refusal of a function that returns its own type or nothing.
+    typed = lambda line, gives: run(base, {**hooked, "x.blood": (write % line).replace(" -> http.Response needs", gives + " needs")})["gen/app.blood"]
+    made = typed(line.replace(" Access", " 201 Access"), " -> X")
+    assert "fn x(id: i64, req: http.Request) -> http.Response\n" in made and ".Ok(answer) => http.Response.json(201, answer), .Err(why) => refusal(why)" in made and 'Access { role: "a" }))' in made
+    assert ".Ok(answer) => http.Response.json(200, answer)," in typed(line, " -> X") and ".Ok(_) => http.Response.empty(204)," in typed(line, "")
+    for wrong, gives in ((line.replace(" Access", " 201 Access"), " -> http.Response"), (line.replace(" Access", " 204 Access"), " -> X"), (line.replace(" Access", " 201 Access"), ""), (line.replace(" Access", " 404 Access"), " -> X")):
+        try:
+            typed(wrong, gives)
+        except SpecError:
+            continue
+        raise AssertionError(f"accepted: {wrong}{gives}")
+    assert refused(base, {**hooked, "x.blood": (write % line).replace("fn refusal", "fn refused").replace(" -> http.Response needs", " needs")}), "nothing says what its refusal answers"
     assert refused(base, {**hooked, "x.blood": (write % line.replace("@route", "@public")).replace("sql.Db", "Caller")}), "a public route asks who calls"
     assert refused(base, {"x.blood": write % line}), "a route that asks who calls, and nothing says who"
     jobs = run(base, {"jobs.blood": "pub fn job_send_mail(args: Vec<str>) -> u8 needs { sql.Db, sql.pg.Pg } {\n}\npub fn background() needs { std.sys.Stdio } {\n}"})["gen/main.blood"]

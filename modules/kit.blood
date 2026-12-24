@@ -33,6 +33,27 @@ fn answer(move done: Result<http.Response, Stop>) -> http.Response {
 /// A failed statement: 500. Its text stays out of the answer.
 fn stored<T>(move done: Result<T, sql.Error>) -> T fails { Stop } { done.ok() ?? fail broken_db() }
 
+/// The rows of a statement, RETURNING included.
+fn rows_of<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { Stop } { stored(try q.query_as<T>())? }
+
+fn maybe_row<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { Stop } { stored(try q.query_opt<T>())? }
+
+/// 404 not_found when there is none.
+fn row_of<T: sql.Row>(q: sql.Query) -> T needs { sql.Db } fails { Stop } { maybe_row<T>(q)? ?? fail Stop { status: 404, code: "not_found" } }
+
+/// How many rows an INSERT, UPDATE or DELETE touched.
+fn changed(q: sql.Query) -> i64 needs { sql.Db } fails { Stop } { stored(try q.exec())? }
+
+/// The columns of a row struct, for SELECT and RETURNING. By name, for its str fields: _at is a time in UTC as browsers write it, _on a date.
+fn cols<T: sql.Row>() -> sql.Query {
+    let out: Vec<sql.Query> = []
+    for name in T.columns() {
+        let one = sql.ident(name)
+        out.push(if name.ends_with("_at") { sql"to_char($one AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS $one" } else if name.ends_with("_on") { sql"$one::text AS $one" } else { one })
+    }
+    sql.join_queries(out, ", ")
+}
+
 fn broken_db() -> Stop { Stop { status: 500, code: "internal_error" } }
 
 fn bad_request() -> Stop { Stop { status: 400, code: "invalid_request" } }
@@ -250,6 +271,19 @@ test "a page drops the row that only tells of the next one" {
     let (page, more) = page_of(three, 2)
     let (last, none) = page_of(two, 2)
     assert page.len() == 2 && page[1] == 8 && more && last.len() == 2 && !none
+}
+
+/// The page as an answer, {"items": [...], "next": id}: read limit + 1 rows, ordered by that id.
+fn page_by<T>(move rows: Vec<T>, limit: i64, id: T -> i64) -> Page<T> {
+    let (items, more) = page_of(rows, limit)
+    let next: Option<i64> = if more && !items.is_empty() { .Some(id(items[items.len() - 1])) } else { .None }
+    Page { items, next }
+}
+
+test "next is the last id of a page that another follows" {
+    let three: Vec<i64> = [7, 8, 9]
+    let two: Vec<i64> = [7, 8]
+    assert page_by(three, 2) { n => n } == Page { items: [7, 8], next: .Some(8) } && page_by(two, 2) { n => n }.next.is_none()
 }
 
 fn method_name(req: http.Request) -> str {

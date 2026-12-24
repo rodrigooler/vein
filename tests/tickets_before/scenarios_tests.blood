@@ -23,6 +23,7 @@ test "a ticket is made, read, listed and closed once" {
         let open = sent("GET", "/v1/tickets?status=open", "")
         assert open.contains("\"id\":2,") && !open.contains("\"id\":1,")
         assert sent("GET", "/v1/tickets?due_from=2026-02-01&due_until=2026-02-01", "").contains("\"id\":1,") && sent("GET", "/v1/tickets?due_from=2026-02-02", "") == "200 {\"items\":[],\"next\":null}"
+        assert sent("DELETE", "/v1/tickets/2", "") == "204 " && sent("DELETE", "/v1/tickets/2", "") == "404 {\"error\":\"not_found\"}"
     }
 }
 

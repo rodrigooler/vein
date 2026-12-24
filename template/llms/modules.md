@@ -25,11 +25,30 @@ fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.
 }
 ```
 
+A route over a table of your own, with a checked input (`TicketPage` is an `Input` of `model.blood`: [api.md](api.md)):
+
+```blood
+@derive(sql.Row, std.Json)
+struct Ticket { id: i64, title: str, due_on: Option<str>, created_at: str }
+
+//@public GET /v1/tickets
+fn list_tickets(q: TicketPage) -> Page<Ticket> needs { sql.Db } fails { Stop } {
+    let which = sql.where_all([sql"id > ${q.after}", sql.opt(q.status) { v => sql"status = ${sql.bind(v)}" }])   // an absent filter is no condition
+    page_by(rows_of<Ticket>(sql"SELECT ${cols<Ticket>()} FROM tickets $which ORDER BY id LIMIT ${q.limit + 1}")?, q.limit) { t => t.id }
+}
+
+//@public GET /v1/tickets/{id}
+fn get_ticket(id: i64) -> Ticket needs { sql.Db } fails { Stop } { row_of(sql"SELECT ${cols<Ticket>()} FROM tickets WHERE id = $id")? }
+```
+
 | | |
 |---|---|
 | Refuse | `fail Stop { status: 409, code: "taken" }`, or `bad_request()` 400, `wrong(code)` 400, `forbidden()` 403, `conflict(code)` 409, `broken_db()` 500. The body is `{"error": code}`; replace `failure(status, code)` for another form |
-| Database | `stored(try sql"...".exec())?`: a failed statement is a 500 that says nothing about it |
-| Write JSON | `obj([("id", text(id)), ("n", int(1)), ("on", yes_no(true)), ("note", maybe(note))])`, `json_list(values)`, `text_list(strs)`, then `reply(200, value)` |
+| Rows | `rows_of<T>(sql"...")?`; `row_of<T>(sql"...")?`, 404 `not_found` when there is none; `maybe_row<T>(sql"...")? ?? fail conflict("not_open")`; `changed(sql"...")?`, how many rows a write touched. SELECT and RETURNING alike |
+| Columns | `${cols<T>()}`: the fields of a row struct, in SELECT and RETURNING. The name says the type: `_at` is a `timestamptz` read as `"2026-01-31T12:00:00.000Z"`, `_on` a `date` read as `"2026-01-31"`, both `str` in the struct |
+| Pages | `page_by(rows, limit) { r => r.id }` over `limit + 1` rows: `{"items": [...], "next": id or null}`, a `Page<T>` |
+| Other statements | `stored(try sql"...".scalar<i64>())?`: a failed statement is a 500 that says nothing about it |
+| Write JSON | return a struct with `std.Json`. For a shape that no struct has: `obj([("id", text(id)), ("n", int(1)), ("on", yes_no(true)), ("note", maybe(note))])`, `json_list(values)`, `text_list(strs)`, then `reply(200, value)` |
 | Read a body | `need_json_type(req)?`, `json_object(req, code)?`, then `read_str`, `bounded_text(body, key, max)`, `int_up_to(body, key, max)`, `list_of`, `value_of`, `keys_of`; `is_email(s)` |
 | Read a query | `query_value(req, "status")`, `page_limit(req, 50, 100)`, `id_cursor(req, "cursor")?`. Select `limit + 1` rows, then `let (rows, more) = page_of(rows, limit)` |
 | Limit | `at_most(key, times, window_ms)?`, or `Limits.hit` and `Limits.undo` to give an attempt back. Per process |

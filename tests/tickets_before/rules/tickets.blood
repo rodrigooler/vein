@@ -92,3 +92,9 @@ fn close_ticket(id: i64, req: http.Request) -> http.Response needs { sql.Db } fa
     let closed = stored(try sql"UPDATE tickets SET status = 'closed', reason = $reason WHERE id = $id AND status = 'open' RETURNING ${ticket_columns()}".returning_opt<Ticket>())?
     reply(200, ticket_json(closed ?? fail conflict("not_open")))
 }
+
+//@public DELETE /v1/tickets/{id}
+fn drop_ticket(id: i64) -> http.Response needs { sql.Db } fails { Stop } {
+    if stored(try sql"DELETE FROM tickets WHERE id = $id".exec())? == 0 { fail Stop { status: 404, code: "not_found" } }
+    http.Response.empty(204)
+}

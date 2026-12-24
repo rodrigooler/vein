@@ -56,6 +56,7 @@ fn remove_key(id: i64) -> http.Response needs { sql.Db, Caller } fails { Stop } 
 ```
 
 - Parameters: the `{parts}` of the path by name, at most one `http.Request`, at most one struct (the body; the query of a GET or DELETE).
+- Return `http.Response`, or a type of yours with `@derive(std.Json)`: vein answers it as JSON with 200, or with the status after the path, `//@route POST /v1/notes 201 Access { ... }`. With no return type the answer is 204 without a body.
 - With `refusal`, a handler that `fails { Stop }` and nothing else answers with it. Any other error needs `std.Json`, as in a service.
 - `refusal` also gives you one transaction: `let made = provide { Transaction(Stop { status: 503, code: "try_again" }) } { ... }`. A failure that leaves the block undoes everything it wrote; the `Stop` is the answer when the transaction cannot start or end. Never one inside another, no `fork` and no HTTP call inside.
 - It may also need a service of yours with exactly one layer without parameters: vein provides that layer.
@@ -76,8 +77,8 @@ pub struct NewNote {
 ```
 
 ```blood
-//@route POST /v1/notes
-fn add_note(input: NewNote) -> http.Response needs { sql.Db } fails { Stop } { ... }
+//@route POST /v1/notes 201
+fn add_note(input: NewNote) -> Note needs { sql.Db } fails { Stop } { ... }
 ```
 
 - The body of POST, PUT and PATCH, the query of GET and DELETE. The types and limits are those of tables: a `str` that is not `Option` may not be blank, has at most 200 bytes unless `max`, and never holds a NUL; `_cents` is never negative; a table as type is its `<name>_id`, a number that nobody looked up. No lists and no structs inside: read those from the `http.Request`, which the function may take too.
