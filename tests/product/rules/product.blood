@@ -1,7 +1,9 @@
 namespace app
 
 // An app of ready parts: what it switches on, what it replaces, and routes of its own.
-//@use access
+//@use totp team keys webhooks idempotency turnstile
+
+const KEY_BRAND: str = "shop"
 
 //@route POST /v1/hello Access { kind: "Hello", roles: "", scopes: "none", public: true }
 fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.sys.Env } fails { Stop } {
@@ -11,8 +13,26 @@ fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.
     reply(200, obj([("hello", text(name)), ("limit", int(page_limit(req, 50, 100) ?? fail bad_request()))]))
 }
 
-//@route GET /v1/me Access { kind: "Me", roles: ROLES, scopes: "none" }
-fn me() -> http.Response needs { sql.Db, Caller } fails { Stop } {
-    let mine = stored(try sql"SELECT count(*)::bigint FROM accounts".scalar<i64>())?
-    reply(200, obj([("actor", text(Caller.principal().actor)), ("accounts", int(mine))]))
+//@route POST /v1/notes Access { kind: "AddNote", roles: "owner admin apiKey", scopes: "write" }
+fn add_note(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let id = match first_time(req, "/v1/notes")? { .Ok(id) => id, .Err(answered) => return answered }
+    once_done(id, try write_note(req))?
+}
+
+fn write_note(req: http.Request) -> (u16, std.json.Value) needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let words = bounded_text(json_object(req, "invalid_request")?, "text", 200) ?? fail wrong("text_required")
+    let id = short_id("note_") ?? fail broken_db()
+    provide { Transaction(broken_db()) } {
+        let _ = stored(try sql"INSERT INTO notes (id, owner, words) VALUES ($id, ${Caller.principal().owner}, $words)".exec())?
+        audit("note.add", "note:$id", member("text", text(words)))?
+        let _ = queue_event("evt_$id", "note.added", member("id", text(id)), "")?
+    }
+    (201u16, member("id", text(id)))
+}
+
+//@route GET /v1/notes Access { kind: "ListNotes", roles: "$ROLES apiKey", scopes: "read" }
+fn list_notes() -> http.Response needs { sql.Db } fails { Stop } {
+    // No condition: the policy of the table shows an account only its own.
+    let all = stored(try sql"SELECT coalesce(string_agg(words, ' ' ORDER BY words), '') FROM notes".scalar<str>())?
+    reply(200, member("notes", text(all)))
 }

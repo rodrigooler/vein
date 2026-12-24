@@ -1,21 +1,174 @@
 namespace app
 
-fn sent(path: str, body: str) -> str needs { TestWorld } {
-    let got = TestCall { method: "POST", path: path.clone(), body: body.clone() }.answer()
+const PASSWORD: str = "correct horse battery"
+
+fn sent(path: str, body: str, by: Vec<(str, str)>) -> str needs { TestWorld } {
+    let got = TestCall { method: "POST", path: path.clone(), body: body.clone(), headers: by.clone() }.answer()
     "${got.status} ${got.body}"
 }
 
-fn seen(path: str) -> str needs { TestWorld } {
-    let got = TestCall { method: "GET", path: path.clone(), body: "" }.answer()
+fn seen(path: str, by: Vec<(str, str)>) -> str needs { TestWorld } {
+    let got = TestCall { method: "GET", path: path.clone(), headers: by.clone() }.answer()
     "${got.status} ${got.body}"
+}
+
+fn count(query: sql.Query) -> i64 needs { TestWorld } { (try query.scalar<i64>()).ok() ?? -1 }
+
+/// An account and its owner -> the headers of the owner's browser.
+fn signed_up(email: str) -> Vec<(str, str)> needs { TestWorld } {
+    provide { std.sys.Random.Live } { assert ((try new_account("Shop of $email", email, "Ana", password_hash(PASSWORD))).ok() ?? .None).is_some() }
+    browser_of(email)
+}
+
+fn browser_of(email: str) -> Vec<(str, str)> needs { TestWorld } {
+    let token = "vns_${sha_hex(email)}"
+    assert (try sql"INSERT INTO user_sessions (user_id, account_id, token_hash, expires_at) SELECT id, account_id, ${sha_hex(token)}, now() + interval '1 hour' FROM users WHERE email = $email".exec()).ok() == .Some(1)
+    [("cookie", "a=b; __Host-session=$token"), ("x-csrf-token", csrf_of(token))]
+}
+
+fn field(answer: str, name: str) -> str { read_str(json_of(answer[4..]) ?? .Null, name) ?? "" }
+
+/// Gives the newest token of a table a value the test knows, as only the e-mail holds the real one.
+fn known_token(table: str, token: str) needs { TestWorld } {
+    assert (try sql"UPDATE ${sql.frag(table)} SET token_hash = ${sha_hex(token)} WHERE id = (SELECT max(id) FROM ${sql.frag(table)})".exec()).ok() == .Some(1)
 }
 
 test "a body is checked and a refusal has one form" {
     provide { Fresh } {
-        assert sent("/v1/hello?limit=7", "{\"name\":\" Ana \"}") == "200 {\"hello\":\"Ana\",\"limit\":7}"
-        assert sent("/v1/hello", "{\"name\":\"\"}") == "400 {\"error\":\"name_required\"}"
-        assert sent("/v1/hello", "[1]") == "400 {\"error\":\"invalid_request\"}"
-        assert sent("/v1/hello?limit=0", "{\"name\":\"Ana\"}") == "400 {\"error\":\"invalid_request\"}"
-        assert seen("/v1/me") == "401 {\"error\":\"unauthorized\"}"
+        assert sent("/v1/hello?limit=7", "{\"name\":\" Ana \"}", []) == "200 {\"hello\":\"Ana\",\"limit\":7}"
+        assert sent("/v1/hello", "{\"name\":\"\"}", []) == "400 {\"error\":\"name_required\"}"
+        assert sent("/v1/hello", "[1]", []) == "400 {\"error\":\"invalid_request\"}"
+        assert sent("/v1/hello?limit=0", "{\"name\":\"Ana\"}", []) == "400 {\"error\":\"invalid_request\"}"
     }
+}
+
+test "a person signs in, and out for good" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        let login = "{\"email\":\"Ana@shop.test\",\"password\":\"$PASSWORD\",\"turnstile_token\":\"t\"}"
+        assert sent("/v1/auth/login", login, []).starts_with("200 {\"user\":{\"id\":\"usr_") && count(sql"SELECT count(*) FROM user_sessions") == 2
+        assert sent("/v1/auth/login", login.replace("turnstile_token", "x"), []) == "400 {\"error\":\"turnstile_failed\"}"
+        let refused = "401 {\"error\":\"invalid_credentials\"}"
+        assert sent("/v1/auth/login", login.replace("horse", "house"), []) == refused && sent("/v1/auth/login", login.replace("Ana@", "eve@"), []) == refused
+        assert seen("/v1/auth/session", []) == "401 {\"error\":\"unauthorized\"}" && seen("/v1/auth/session", ana).contains("\"role\":\"owner\"")
+        assert sent("/v1/notes", "{\"text\":\"x\"}", [ana[0].clone()]) == "403 {\"error\":\"csrf_failed\"}"
+        assert sent("/v1/auth/logout", "", ana).starts_with("204") && seen("/v1/auth/session", ana).starts_with("401")
+    }
+}
+
+test "a new password uses its link once and ends the sessions" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        assert sent("/v1/auth/password/forgot", "{\"email\":\"ana@shop.test\",\"turnstile_token\":\"t\"}", []).starts_with("202") && sent("/v1/auth/password/forgot", "{\"email\":\"eve@shop.test\",\"turnstile_token\":\"t\"}", []).starts_with("202")
+        assert count(sql"SELECT count(*) FROM email_outbox WHERE template = 'password_reset' AND payload_enc LIKE 'v1:%'") == 1
+        let token = "vnr_${"a".repeat(64)}"
+        known_token("password_reset_tokens", token)
+        let reset = "{\"token\":\"$token\",\"password\":\"another long password\"}"
+        assert sent("/v1/auth/password/reset", reset.replace("another long password", "short"), []) == "400 {\"error\":\"weak_password\"}"
+        assert sent("/v1/auth/password/reset", reset, []).starts_with("204") && sent("/v1/auth/password/reset", reset, []) == "400 {\"error\":\"reset_token_invalid\"}"
+        assert seen("/v1/auth/session", ana).starts_with("401")
+        assert sent("/v1/auth/login", "{\"email\":\"ana@shop.test\",\"password\":\"$PASSWORD\",\"turnstile_token\":\"t\"}", []).starts_with("401") && sent("/v1/auth/login", "{\"email\":\"ana@shop.test\",\"password\":\"another long password\",\"turnstile_token\":\"t\"}", []).starts_with("200")
+    }
+}
+
+test "a second factor stands between the password and the session" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        let secret = field(sent("/v1/auth/2fa/enroll", "", ana), "secret")
+        let code = totp_at(secret, wall_ms() / 30000) ?? ""
+        assert sent("/v1/auth/2fa/enroll", "{\"code\":\"${if code == "000000" { "111111" } else { "000000" }}\"}", ana) == "401 {\"error\":\"invalid_code\"}"
+        let done = sent("/v1/auth/2fa/enroll", "{\"code\":\"$code\"}", ana)
+        let codes = list_of(json_of(done[4..]) ?? .Null, "recovery_codes")
+        assert codes.len() == 10
+        let recovery = codes[0].as_str() ?? ""
+        let login = "{\"email\":\"ana@shop.test\",\"password\":\"$PASSWORD\",\"turnstile_token\":\"t\"}"
+        let first = sent("/v1/auth/login", login, [])
+        assert first.contains("\"two_factor_required\":true") && count(sql"SELECT count(*) FROM user_sessions") == 1
+        let body = "{\"challenge\":\"${field(first, "challenge")}\",\"recovery_code\":\"$recovery\"}"
+        assert sent("/v1/auth/login/2fa", body, []).starts_with("200") && sent("/v1/auth/login/2fa", body, []) == "401 {\"error\":\"invalid_challenge\"}"
+        let again = "{\"challenge\":\"${field(sent("/v1/auth/login", login, []), "challenge")}\",\"recovery_code\":\"$recovery\"}"
+        assert sent("/v1/auth/login/2fa", again, []) == "401 {\"error\":\"invalid_code\"}" && sent("/v1/auth/login/2fa", again.replace("\"recovery_code\":\"$recovery\"", "\"code\":\"$code\""), []) == "401 {\"error\":\"invalid_code\"}"
+    }
+}
+
+test "an invite brings a person in once, and never above who sent it" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        assert sent("/v1/team/invites", "{\"email\":\"bia@shop.test\",\"role\":\"king\"}", ana).starts_with("400") && sent("/v1/team/invites", "{\"email\":\"bia@shop.test\",\"role\":\"admin\"}", ana).starts_with("201")
+        assert count(sql"SELECT count(*) FROM email_outbox WHERE template = 'invite'") == 1
+        let token = "vni_${"b".repeat(64)}"
+        known_token("team_invites", token)
+        let accept = "{\"token\":\"$token\",\"password\":\"$PASSWORD\",\"name\":\"Bia\"}"
+        assert sent("/v1/team/invites/accept", accept, []).starts_with("201") && sent("/v1/team/invites/accept", accept, []) == "400 {\"error\":\"invite_token_invalid\"}"
+        let bia = browser_of("bia@shop.test")
+        assert sent("/v1/team/invites", "{\"email\":\"leo@shop.test\",\"role\":\"owner\"}", bia) == "403 {\"error\":\"forbidden\"}"
+        let owner = (try sql"SELECT public_id FROM users WHERE email = 'ana@shop.test'".scalar<str>()).ok() ?? ""
+        let drop = TestCall { method: "DELETE", path: "/v1/team/members/$owner", headers: ana }.answer()
+        assert "${drop.status} ${drop.body}" == "409 {\"error\":\"last_owner_required\"}"
+        assert seen("/v1/team/members", signed_up("eve@other.test")).contains("eve@other.test") && !seen("/v1/team/members", browser_of_again("eve@other.test")).contains("shop.test\",\"name")
+    }
+}
+
+fn browser_of_again(email: str) -> Vec<(str, str)> {
+    let token = "vns_${sha_hex(email)}"
+    [("cookie", "__Host-session=$token")]
+}
+
+test "a key does what its scopes, quota and life allow, in its own account" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        let made = sent("/v1/api-keys", "{\"name\":\"till\",\"scopes\":[\"read\"],\"daily_quota\":2}", ana)
+        let key = value_of(json_of(made[4..]) ?? .Null, "key")
+        let secret = read_str(key, "secret") ?? ""
+        assert made.starts_with("201") && secret.starts_with("shop_live_") && count(sql"SELECT count(*) FROM account_api_keys WHERE key_hash = ${sha_hex(secret)}") == 1
+        let till: Vec<(str, str)> = [("x-api-key", secret)]
+        assert sent("/v1/notes", "{\"text\":\"mine\"}", ana).starts_with("201") && sent("/v1/notes", "{\"text\":\"theirs\"}", signed_up("eve@other.test")).starts_with("201")
+        assert seen("/v1/notes", till) == "200 {\"notes\":\"mine\"}"
+        assert sent("/v1/notes", "{\"text\":\"x\"}", till) == "403 {\"error\":\"scope_missing\"}" && seen("/v1/team/members", till) == "403 {\"error\":\"forbidden\"}"
+        assert seen("/v1/notes", till).starts_with("200") && seen("/v1/notes", till) == "429 {\"error\":\"quota_exceeded\"}"
+        let gone = TestCall { method: "DELETE", path: "/v1/api-keys/${read_str(key, "id") ?? ""}", headers: ana }.answer()
+        assert gone.status == 204 && seen("/v1/notes", till) == "401 {\"error\":\"unauthorized\"}"
+    }
+}
+
+test "a retry with the same key gets the first answer" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        assert (try sql"TRUNCATE notes".exec()).is_ok()
+        let once = TestCall { method: "POST", path: "/v1/notes", body: "{\"text\":\"one\"}", key: "k1", headers: ana }
+        let first = once.answer()
+        assert first.status == 201 && once.answer().body == first.body && count(sql"SELECT count(*) FROM notes") == 1
+        assert TestCall { body: "{\"text\":\"two\"}", ..once.clone() }.answer().body == "{\"error\":\"idempotency_key_reused\"}"
+        assert TestCall { key: "k2", ..once }.times(5).contains("1x201") && count(sql"SELECT count(*) FROM notes") == 2
+    }
+}
+
+test "an event waits, signed and sealed, for each address of its account" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        let eve = signed_up("eve@other.test")
+        assert sent("/v1/webhooks", "{\"url\":\"https://hooks.shop.test/x\"}", ana) == "400 {\"error\":\"url_must_be_https_on_an_allowed_host\"}"
+        assert (try sql"INSERT INTO webhook_endpoints (public_id, owner, url, secret) SELECT 'whk_ana', 'account:' || a.public_id, 'https://hooks.shop.test/x', 's' FROM accounts a JOIN users u ON u.account_id = a.id WHERE u.email = 'ana@shop.test'".exec()).ok() == .Some(1)
+        assert sent("/v1/notes", "{\"text\":\"one\"}", ana).starts_with("201") && sent("/v1/notes", "{\"text\":\"two\"}", eve).starts_with("201")
+        assert count(sql"SELECT count(*) FROM webhook_deliveries WHERE status = 'pending' AND event_type = 'note.added' AND payload_enc LIKE 'v1:%'") == 1
+        assert sent("/v1/webhooks/whk_ana/test", "", eve) == "404 {\"error\":\"not_found\"}" && sent("/v1/webhooks/whk_ana/test", "", ana).starts_with("202")
+        assert seen("/v1/webhooks/deliveries", ana).contains("webhook.test") && seen("/v1/webhooks/deliveries", eve) == "200 {\"deliveries\":[]}"
+    }
+}
+
+test "the audit trail is whole, private, and shows a changed row" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        assert sent("/v1/notes", "{\"text\":\"one\"}", ana).starts_with("201") && sent("/v1/notes", "{\"text\":\"two\"}", ana).starts_with("201")
+        assert seen("/v1/audit?action=note", ana).contains("\"action\":\"note.add\"") && seen("/v1/audit?action=note", signed_up("eve@other.test")) == "200 {\"events\":[],\"next\":null}"
+        assert breaks() == 0 && (try sql"UPDATE audit_log SET actor = 'x' WHERE seq = 1".exec()).is_err()
+        assert (try sql"ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_change".exec()).is_ok() && (try sql"UPDATE audit_log SET actor = 'x' WHERE seq = 1 AND action = 'note.add'".exec()).ok() == .Some(1)
+        assert breaks() == 1 && (try sql"ALTER TABLE audit_log ENABLE TRIGGER audit_log_no_change".exec()).is_ok()
+    }
+}
+
+fn breaks() -> i64 needs { TestWorld } {
+    let keys = audit_keys() ?? return -1
+    let walk = (try verify_chains(chain_keys(keys), json_list([]))).ok() ?? return -1
+    walk.breaks.len().to_i64()
 }
