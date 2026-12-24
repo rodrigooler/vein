@@ -1,0 +1,325 @@
+namespace app
+//@use audit
+
+// API keys of an account: scopes, a list of networks, limits by minute and by day, an end, rotation, and test keys apart from live ones.
+// The raw secret exists only in the answer that creates it.
+
+//@default
+/// The start of every key: vn_live_... and vn_test_...
+const KEY_BRAND: str = "vn"
+
+//@default
+/// The words that scopes: of a route line may name.
+const ALL_SCOPES: str = "read write webhooks audit"
+
+//@default
+/// What an admin may grant and touch; an owner may all.
+const ADMIN_SCOPES: str = "read write webhooks audit"
+
+//@default
+/// Where the day of a daily quota starts.
+const QUOTA_ZONE: str = "UTC"
+
+//@default
+/// The scopes that a request needs: each word of its route line.
+fn needed_scopes(_req: http.Request, route: Access) -> Vec<str> {
+    if route.scopes == "none" || route.scopes == "console_only" { [] } else { route.scopes.split(" ") }
+}
+
+//@default
+/// The code of a 422 for what a test key may not ask of a route with sandbox: true.
+fn test_refusal(_req: http.Request, _route: Access) -> Option<str> { .None }
+
+@derive(sql.Row)
+struct KeyRow { owner: str, key_id: str, key_prefix: str, environment: str, scopes: str, allowlist: str, per_minute: i64, refused: bool }
+
+@derive(sql.Row)
+struct Usage { consumed: bool, retry_after: i64 }
+
+fn by_key(key: str) -> Result<Option<Who>, http.Response> needs { sql.Db } {
+    if !key.starts_with("${KEY_BRAND}_live_") && !key.starts_with("${KEY_BRAND}_test_") { return .Ok(.None) }
+    let hash = sha_hex(key)
+    let found = try sql"SELECT owner, key_id, key_prefix, environment, coalesce(array_to_string(scopes, ' '), '?') AS scopes, coalesce(array_to_string(allowlist, ' '), '') AS allowlist, per_minute_limit::bigint AS per_minute, revoked OR expired AS refused FROM account_key_auth_v2($hash)".query_opt<KeyRow>()
+    let known = found.ok() ?? return .Err(failure(503, "auth_unavailable"))
+    let row = known ?? return .Ok(.None)
+    if row.refused { return .Ok(.None) }
+    for scope in row.scopes.split(" ") {
+        if !scope.is_empty() && !has_word(ALL_SCOPES, scope) { return .Err(failure(503, "auth_unavailable")) }
+    }
+    .Ok(.Some(Who { owner: row.owner.clone(), key: .Some(row), ..nobody("", "api_key:${hash[0..16]}") }))
+}
+
+fn admit_key(req: http.Request, route: Access, row: KeyRow) -> Option<http.Response> needs { sql.Db, Limits, std.sys.Clock, std.sys.Stdio } {
+    let testing = row.environment == "test"
+    if !ip_allowed(row.allowlist, caller_ip(req)) { return refuse_key(req, row, "ip_not_allowed", failure(403, "ip_not_allowed")) }
+    // Test keys count apart, with fixed limits, and never touch the quota of a live key.
+    let wait = if testing { Limits.hit("minute:test:${row.key_id}", 30, 60000, now_ms()) } else { Limits.hit("minute:${row.key_id}", row.per_minute, 60000, now_ms()) }
+    if wait > 0 { return refuse_key(req, row, "rate_limited", too_many(wait, "rate_limited")) }
+    for scope in needed_scopes(req, route) { if !has_word(row.scopes, scope) { return refuse_key(req, row, "scope_missing", failure(403, "scope_missing")) } }
+    if test_refusal(req, route) is .Some(code) { if testing { return refuse_key(req, row, code, failure(422, code)) } }
+    if route.public { return .None }
+    let quota: Option<i64> = if testing { .Some(500) } else { .None }
+    let used = provide { DbAs(tenant(row.owner)) } { consume(row.key_id, quota) }
+    let known = used.ok() ?? return .Some(failure(503, "db_unavailable"))
+    let usage = known ?? return .Some(failure(401, "unauthorized"))
+    if usage.consumed { return .None }
+    refuse_key(req, row, "quota_exceeded", too_many(std.num.max(usage.retry_after, 1), "quota_exceeded"))
+}
+
+/// Names the key by its public prefix, never the secret or its hash.
+fn refuse_key(req: http.Request, row: KeyRow, reason: str, move answer: http.Response) -> Option<http.Response> needs { std.sys.Stdio } {
+    log_line("warn", "api_key_refused", request_id_of(req), [("reason", text(reason)), ("key_prefix", text(row.key_prefix)), ("account_id", text(account_of(row.owner)))])
+    .Some(answer)
+}
+
+/// One atomic row update serializes concurrent requests; no row means the key is gone.
+fn consume(key_id: str, quota: Option<i64>) -> Result<Option<Usage>, sql.Error> needs { sql.Db } {
+    try sql"WITH attempt AS ( UPDATE account_api_keys SET usage_day = (now() AT TIME ZONE ${QUOTA_ZONE}::text)::date, usage_count = CASE WHEN usage_day = (now() AT TIME ZONE ${QUOTA_ZONE}::text)::date THEN usage_count + 1 ELSE 1 END, last_used_at = CASE WHEN last_used_at IS NULL OR last_used_at < date_trunc('minute', now()) THEN now() ELSE last_used_at END WHERE public_id = ${key_id} AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND (usage_day IS DISTINCT FROM (now() AT TIME ZONE ${QUOTA_ZONE}::text)::date OR usage_count < COALESCE(${quota}::integer, daily_quota)) RETURNING usage_count, daily_quota, true AS consumed, ceil(extract(epoch from ( ((now() AT TIME ZONE ${QUOTA_ZONE}::text)::date + 1)::timestamp AT TIME ZONE ${QUOTA_ZONE}::text - now())))::integer AS retry_after ), existing AS ( SELECT usage_count, daily_quota, false AS consumed, ceil(extract(epoch from ( ((now() AT TIME ZONE ${QUOTA_ZONE}::text)::date + 1)::timestamp AT TIME ZONE ${QUOTA_ZONE}::text - now())))::integer AS retry_after FROM account_api_keys WHERE public_id = ${key_id} AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND NOT EXISTS (SELECT 1 FROM attempt) ) SELECT consumed, retry_after::bigint AS retry_after FROM attempt UNION ALL SELECT consumed, retry_after::bigint AS retry_after FROM existing".query_opt<Usage>()
+}
+
+// ---- the routes
+
+@derive(sql.Row)
+struct HeldKey {
+    row_id: i64, id: str, prefix: str, environment: str, name: str, scopes: str, allowlist: str, daily_quota: i64, per_minute: i64,
+    created_at: str, last_used_at: Option<str>, expires_at: Option<str>, revoked_at: Option<str>, rotated: bool, expired: bool,
+}
+
+struct KeyPlace { live: bool, created_at: str, row_id: i64 }
+
+/// What a body asks for. A limit or date that was not sent is None; the *_sent flags tell null from absent.
+struct KeyAsk {
+    name: str, environment: Option<str>, scopes: Option<str>, allowlist_sent: bool, allowlist: Option<str>, daily_quota: Option<i64>, per_minute: Option<i64>, limits_sent: bool,
+    expires_sent: bool, expires_at: Option<str>, rotation_of: Option<str>, rotation_expires_at: Option<str>,
+}
+
+fn key_columns() -> sql.Query {
+    sql.frag("id::bigint AS row_id, public_id AS id, key_prefix AS prefix, environment, name, coalesce(array_to_string(scopes, ' '), '') AS scopes, coalesce(array_to_string(allowlist, ' '), '') AS allowlist, daily_quota::bigint AS daily_quota, per_minute_limit::bigint AS per_minute, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at, to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS last_used_at, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS expires_at, to_char(revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS revoked_at, rotated_at IS NOT NULL AS rotated, coalesce(expires_at <= now(), false) AS expired")
+}
+
+fn key_db<T>(move done: Result<T, sql.Error>, event: str) -> T needs { Caller, std.sys.Stdio } fails { Stop } {
+    if done.is_err() { log_line("error", event, Caller.principal().request_id, []) }
+    done.ok() ?? fail Stop { status: 500, code: "key_store_failed" }
+}
+
+fn no_rotation() -> Stop { Stop { status: 404, code: "rotation_key_not_found" } }
+
+//@route GET /v1/api-keys Access { kind: "ApiKeyList", roles: "owner admin", scopes: "console_only" }
+fn list_keys(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let limit = page_limit(req, 50, 50) ?? fail bad_request()
+    let after = sql.frag("")
+    if query_value(req, "cursor") is .Some(raw) {
+        let place = key_place(raw) ?? fail bad_request()
+        after = sql"WHERE (revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())) < ${place.live} OR ((revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())) = ${place.live} AND (created_at, id) < (${place.created_at}::text::timestamptz, ${place.row_id}::bigint))"
+    }
+    let rows = key_db(try sql"SELECT ${key_columns()} FROM account_api_keys $after ORDER BY (revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())) DESC, account_api_keys.created_at DESC, account_api_keys.id DESC LIMIT ${limit + 1}".query_as<HeldKey>(), "api_key_list_failed")?
+    let keys: Vec<std.json.Value> = []
+    let next: std.json.Value = .Null
+    for i in 0..rows.len() {
+        if i.to_i64() == limit {
+            let last = rows[i - 1].clone()
+            let place = obj([("live", yes_no(last.revoked_at.is_none() && !last.expired)), ("createdAt", text(last.created_at)), ("rowId", int(last.row_id))])
+            next = text(std.enc.base64_str(place.encode(), .UrlNoPad))
+            break
+        }
+        if known_scopes(rows[i].scopes) { keys.push(key_json(rows[i], .None)) }
+    }
+    reply(200, obj([("keys", json_list(keys)), ("next_cursor", next)]))
+}
+
+fn key_place(raw: str) -> Option<KeyPlace> {
+    let bytes = (try std.enc.base64_decode_vec(raw, .UrlNoPad)).ok() ?? return .None
+    let value = json_of((try std.text.from_utf8_slice(bytes)).ok() ?? return .None) ?? return .None
+    let live = value_of(value, "live").as_bool() ?? return .None
+    let created_at = read_str(value, "createdAt") ?? return .None
+    if (iso_of(created_at) ?? return .None) != created_at { return .None }
+    let row_id = whole(value_of(value, "rowId"), 9007199254740991) ?? return .None
+    .Some(KeyPlace { live, created_at, row_id })
+}
+
+fn known_scopes(scopes: str) -> bool {
+    if scopes.is_empty() { return false }
+    for one in scopes.split(" ") { if !has_word(ALL_SCOPES, one) { return false } }
+    true
+}
+
+/// An owner grants every scope, an admin those of ADMIN_SCOPES.
+fn may_grant(role: str, scopes: str) -> bool {
+    if role != "admin" { return true }
+    for one in scopes.split(" ") { if !has_word(ADMIN_SCOPES, one) { return false } }
+    true
+}
+
+//@route POST /v1/api-keys Access { kind: "ApiKeyCreate", roles: "owner admin", scopes: "console_only" }
+fn create_key(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    need_json_type(req)?
+    let ask = new_key_ask(json_object(req, "invalid_request")?, wall_ms())?
+    let role = Caller.principal().role
+    let scopes = ask.scopes ?? fail bad_request()
+    let forbidden = Stop { status: 403, code: "forbidden" }
+    if !may_grant(role, scopes) { fail forbidden }
+    let made = provide { Transaction(broken_db()) } {
+        // One creation at a time per account, or two would pass the cap together.
+        let _ = key_db(try sql"SELECT 1::bigint FROM pg_advisory_xact_lock(app_account_id())".scalar<i64>(), "api_key_lock_failed")?
+        let environment = ask.environment.clone() ?? "live"
+        if ask.rotation_of is .Some(old_id) {
+            let old = held_key(old_id)? ?? fail no_rotation()
+            if old.expired { fail conflict("key_expired") }
+            if !may_grant(role, old.scopes) { fail forbidden }
+            if ask.environment is .Some(asked) { if asked != old.environment { fail wrong("rotation_environment_mismatch") } }
+            environment = old.environment.clone()
+            let rotated = key_db(try sql"UPDATE account_api_keys SET expires_at = LEAST(COALESCE(expires_at, 'infinity'::timestamptz), ${ask.rotation_expires_at}::text::timestamptz), rotated_at = now(), updated_at = now() WHERE public_id = $old_id AND revoked_at IS NULL AND rotated_at IS NULL AND (expires_at IS NULL OR expires_at > now())".exec(), "api_key_rotation_failed")?
+            if rotated == 0 { fail no_rotation() }
+        }
+        let testing = environment == "test"
+        if testing && ask.limits_sent { fail wrong("sandbox_limits_immutable") }
+        let active = key_db(try sql"SELECT count(*)::bigint FROM account_api_keys WHERE environment = $environment AND revoked_at IS NULL AND public_id IS DISTINCT FROM ${ask.rotation_of}::text AND (expires_at IS NULL OR expires_at > now())".scalar<i64>(), "api_key_live_count_failed")?
+        if active >= (if testing { 10 } else { 50 }) { fail conflict("live_key_limit") }
+        let bytes = (try std.sys.Random.bytes(32)).ok() ?? fail Stop { status: 500, code: "key_store_failed" }
+        let secret = "${KEY_BRAND}_${environment}_${std.enc.hex_str(bytes)}"
+        let id = short_id("key_") ?? fail Stop { status: 500, code: "key_store_failed" }
+        let prefix = secret[0..KEY_BRAND.len() + 10].clone()
+        let daily = if testing { 500 } else { ask.daily_quota ?? 10000 }
+        let minute = if testing { 30 } else { ask.per_minute ?? 60 }
+        let row = key_db(try sql"INSERT INTO account_api_keys (public_id, account_id, key_hash, key_prefix, environment, name, scopes, allowlist, daily_quota, per_minute_limit, expires_at) SELECT $id, app_account_id(), ${sha_hex(secret)}, $prefix, $environment, ${ask.name}, string_to_array($scopes::text, ' '), string_to_array(${ask.allowlist}::text, ' '), $daily, $minute, ${ask.expires_at}::text::timestamptz WHERE EXISTS (SELECT 1 FROM accounts a WHERE a.id = app_account_id() AND a.status = 'approved' AND a.deleted_at IS NULL) RETURNING ${key_columns()}".returning_opt<HeldKey>(), "api_key_create_failed")?
+        let key = row ?? fail Stop { status: 500, code: "key_store_failed" }
+        let after = key_state(key)
+        if ask.rotation_of is .Some(old_id) { after.push(("rotation_of", text(old_id))) }
+        audit(if ask.rotation_of.is_some() { "api_key.rotated" } else { "api_key.created" }, "api_key:${key.id}", obj(after))?
+        key_json(key, .Some(secret))
+    }
+    reply(201, member("key", made))
+}
+
+//@route PATCH /v1/api-keys/{id} Access { kind: "ApiKeyUpdate", roles: "owner admin", scopes: "console_only" }
+fn update_key(id: str, req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    need_json_type(req)?
+    let ask = key_change(json_object(req, "invalid_request")?)?
+    let role = Caller.principal().role
+    let forbidden = Stop { status: 403, code: "forbidden" }
+    if ask.scopes is .Some(scopes) { if !may_grant(role, scopes) { fail forbidden } }
+    let missing = Stop { status: 404, code: "not_found" }
+    let saved = provide { Transaction(broken_db()) } {
+        let before = held_key(id)? ?? fail missing
+        if before.expired { fail conflict("key_expired") }
+        if before.rotated && ask.expires_sent { fail conflict("key_rotated") }
+        if before.environment == "test" && ask.limits_sent { fail wrong("sandbox_limits_immutable") }
+        if !may_grant(role, before.scopes) { fail forbidden }
+        let found = key_db(try sql"UPDATE account_api_keys SET scopes = COALESCE(string_to_array(${ask.scopes}::text, ' '), scopes), allowlist = CASE WHEN ${ask.allowlist_sent}::boolean THEN string_to_array(${ask.allowlist}::text, ' ') ELSE allowlist END, daily_quota = COALESCE(${ask.daily_quota}::bigint, daily_quota), per_minute_limit = COALESCE(${ask.per_minute}::bigint, per_minute_limit), expires_at = CASE WHEN ${ask.expires_sent}::boolean THEN ${ask.expires_at}::text::timestamptz ELSE expires_at END, updated_at = now() WHERE public_id = $id AND revoked_at IS NULL RETURNING ${key_columns()}".returning_opt<HeldKey>(), "api_key_update_failed")?
+        let after = found ?? fail missing
+        audit("api_key.updated", "api_key:$id", obj([("before", obj(key_state(before))), ("after", obj(key_state(after)))]))?
+        key_json(after, .None)
+    }
+    reply(200, member("key", saved))
+}
+
+//@route DELETE /v1/api-keys/{id} Access { kind: "ApiKeyRevoke", roles: "owner admin", scopes: "console_only" }
+fn revoke_key(id: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    provide { Transaction(broken_db()) } {
+        let found = key_db(try sql"UPDATE account_api_keys SET revoked_at = now(), updated_at = now() WHERE public_id = $id AND revoked_at IS NULL RETURNING ${key_columns()}".returning_opt<HeldKey>(), "api_key_revoke_failed")?
+        let row = found ?? fail Stop { status: 404, code: "not_found" }
+        audit("api_key.revoked", "api_key:$id", obj([("id", text(id)), ("prefix", text(row.prefix)), ("revoked", yes_no(true))]))?
+    }
+    http.Response.no_content()
+}
+
+/// A key that is not revoked. Row level security keeps the keys of others out.
+fn held_key(id: str) -> Option<HeldKey> needs { sql.Db, Caller, std.sys.Stdio } fails { Stop } {
+    let found = key_db(try sql"SELECT ${key_columns()} FROM account_api_keys WHERE public_id = $id AND revoked_at IS NULL".query_opt<HeldKey>(), "api_key_read_failed")?
+    let row = found ?? return .None
+    if known_scopes(row.scopes) { .Some(row) } else { .None }
+}
+
+fn words_or_null(words: str) -> std.json.Value { if words.is_empty() { .Null } else { text_list(words.split(" ")) } }
+
+fn key_json(key: HeldKey, secret: Option<str>) -> std.json.Value {
+    let testing = key.environment == "test"
+    let out: Vec<(str, std.json.Value)> = [("id", text(key.id)), ("prefix", text(key.prefix)), ("environment", text(key.environment)), ("name", text(key.name)), ("scopes", text_list(key.scopes.split(" "))), ("allowlist", words_or_null(key.allowlist)), ("daily_quota", int(if testing { 500 } else { key.daily_quota })), ("per_minute_limit", int(if testing { 30 } else { key.per_minute })), ("created_at", text(key.created_at)), ("last_used_at", maybe(key.last_used_at)), ("expires_at", maybe(key.expires_at)), ("revoked_at", maybe(key.revoked_at))]
+    if secret is .Some(raw) { out.push(("secret", text(raw))) }
+    obj(out)
+}
+
+/// The key as the audit chain seals it: never its secret or hash.
+fn key_state(key: HeldKey) -> Vec<(str, std.json.Value)> {
+    [("id", text(key.id)), ("prefix", text(key.prefix)), ("environment", text(key.environment)), ("name", text(key.name)), ("scopes", text_list(key.scopes.split(" "))), ("allowlist", words_or_null(key.allowlist)), ("daily_quota", int(key.daily_quota)), ("per_minute_limit", int(key.per_minute)), ("expires_at", maybe(key.expires_at)), ("revoked", yes_no(key.revoked_at.is_some()))]
+}
+
+fn new_key_ask(body: std.json.Value, now: i64) -> KeyAsk fails { Stop } {
+    let ask = asked_fields(body, "name scopes allowlist daily_quota per_minute_limit expires_at rotation_of rotation_expires_at environment", true)?
+    ask.name = bounded_text(body, "name", 80) ?? fail bad_request()
+    if ask.scopes.is_none() { fail bad_request() }
+    if body.get_view("environment") is .Some(sent) {
+        let name = sent.as_str() ?? fail bad_request()
+        if name != "live" && name != "test" { fail bad_request() }
+        ask.environment = .Some(name)
+    }
+    if ask.expires_at is .Some(at) { if (ms_of(at) ?? 0) <= now { fail bad_request() } }
+    if has_value(body, "rotation_of") {
+        let old = read_str(body, "rotation_of") ?? fail bad_request()
+        let rest = (try old.strip_prefix("key_")).ok() ?? fail bad_request()
+        if rest.is_empty() || !made_of(rest, "abcdefghijklmnopqrstuvwxyz0123456789") { fail bad_request() }
+        ask.rotation_of = .Some(old)
+        ask.rotation_expires_at = .Some(iso_at(now + 86400000))
+    }
+    if has_value(body, "rotation_expires_at") {
+        let at = iso_of(read_str(body, "rotation_expires_at") ?? "") ?? fail bad_request()
+        let left = (ms_of(at) ?? 0) - now
+        if ask.rotation_of.is_none() || left <= 0 || left > 2592000000 { fail bad_request() }
+        ask.rotation_expires_at = .Some(at)
+    }
+    ask
+}
+
+fn key_change(body: std.json.Value) -> KeyAsk fails { Stop } {
+    if body.len() == 0 { fail bad_request() }
+    asked_fields(body, "scopes allowlist daily_quota per_minute_limit expires_at", false)?
+}
+
+fn has_value(body: std.json.Value, key: str) -> bool { !(value_of(body, key) is .Null) }
+
+/// The fields a new key and a change share. A null limit means the default, only for a new key.
+fn asked_fields(body: std.json.Value, allowed: str, creating: bool) -> KeyAsk fails { Stop } {
+    for name in keys_of(body) { if !is_one_of(allowed, name) { fail bad_request() } }
+    let ask = KeyAsk { name: "", environment: .None, scopes: .None, allowlist_sent: body.get_view("allowlist").is_some(), allowlist: .None, daily_quota: .None, per_minute: .None, limits_sent: false, expires_sent: body.get_view("expires_at").is_some(), expires_at: .None, rotation_of: .None, rotation_expires_at: .None }
+    if body.get_view("scopes").is_some() {
+        let kept: Vec<str> = []
+        for one in list_of(body, "scopes") {
+            let scope = one.as_str() ?? fail bad_request()
+            if !is_one_of(ALL_SCOPES, scope) { fail bad_request() }
+            if !has_word(std.text.join(kept, " "), scope) { kept.push(scope) }
+        }
+        if kept.is_empty() { fail bad_request() }
+        ask.scopes = .Some(std.text.join(kept, " "))
+    }
+    if has_value(body, "allowlist") {
+        if !value_of(body, "allowlist").is_array() { fail bad_request() }
+        let blocks: Vec<str> = []
+        for one in list_of(body, "allowlist") {
+            let raw = one.as_str() ?? fail bad_request()
+            if block_of(raw).is_none() { fail bad_request() }
+            blocks.push(raw.trim())
+        }
+        if blocks.len() > 100 { fail bad_request() }
+        if !blocks.is_empty() { ask.allowlist = .Some(std.text.join(blocks, " ")) }
+    }
+    ask.limits_sent = body.get_view("daily_quota").is_some() || body.get_view("per_minute_limit").is_some()
+    ask.daily_quota = int_up_to(body, "daily_quota", 2147483647)
+    ask.per_minute = int_up_to(body, "per_minute_limit", 2147483647)
+    if ask.daily_quota.is_none() && refused_limit(body, "daily_quota", creating) { fail bad_request() }
+    if ask.per_minute.is_none() && refused_limit(body, "per_minute_limit", creating) { fail bad_request() }
+    if has_value(body, "expires_at") { ask.expires_at = .Some(iso_of(read_str(body, "expires_at") ?? "") ?? fail bad_request()) }
+    ask
+}
+
+fn refused_limit(body: std.json.Value, key: str, creating: bool) -> bool { body.get_view(key).is_some() && (has_value(body, key) || !creating) }
+
+test "a new key takes defaults and refuses what it does not know" {
+    let now = 1798000000000
+    let one = ALL_SCOPES.split(" ")[0]
+    let plain = new_key_ask(std.json.Value.parse("{\"name\":\" a \",\"scopes\":[\"$one\",\"$one\"],\"daily_quota\":null,\"expires_at\":\"9999-12-31\"}")?, now)?
+    assert plain.name == "a" && plain.scopes == .Some("$one") && plain.limits_sent && plain.expires_at == .Some("9999-12-31T00:00:00.000Z")
+    for bad in ["{\"name\":\"a\",\"scopes\":[]}", "{\"name\":\"a\",\"scopes\":[\"$one $one\"]}", "{\"name\":\"a\",\"scopes\":[\"$one\"],\"x\":1}", "{\"name\":\"a\",\"scopes\":[\"$one\"],\"expires_at\":\"2020-01-01T00:00:00Z\"}", "{\"name\":\"a\",\"scopes\":[\"$one\"],\"allowlist\":[\"10.0.0.0/33\"]}", "{\"name\":\"a\",\"scopes\":[\"$one\"],\"rotation_expires_at\":\"2099-01-01T00:00:00Z\"}"] {
+        assert (try new_key_ask(std.json.Value.parse(bad)?, now)).is_err()
+    }
+    assert (try key_change(std.json.Value.parse("{\"daily_quota\":null}")?)).is_err()
+}
