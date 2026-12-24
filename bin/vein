@@ -2248,8 +2248,8 @@ def plan(spec, lock, files):
     jobs = {name[4:].replace("_", "-"): (name, f) for (owner, name), f in functions.items() if not owner and name.startswith("job_")}
     background = functions.get(("", "background"))
     for name, f in [*jobs.values(), *[("background", background)] * bool(background)]:
-        wrong = [n for n in needs_of(f["head"]) if n not in ("sql.Db", *shared_state, *HOST)]
-        need(not wrong, f"{f['at']}: {name} needs {', '.join(wrong)}: only sql.Db, std.tasks.Tasks, your Once services and std.sys.{HOST_NAMES} come from vein, provide the others inside")
+        wrong = [n for n in needs_of(f["head"]) if n not in ("sql.Db", "sql.pg.Pg", *shared_state, *HOST)]
+        need(not wrong, f"{f['at']}: {name} needs {', '.join(wrong)}: only sql.Db, sql.pg.Pg, std.tasks.Tasks, your Once services and std.sys.{HOST_NAMES} come from vein, provide the others inside")
         need(not f["fails"], f"{f['at']}: {name} has nobody to fail to: handle the error inside")
         if name != "background":
             need(re.match(r"\s*_?\w+\s*:\s*Vec<str>\s*,?\s*\)\s*->\s*u8\b", f["head"]), f"{f['at']}: write fn {name}(args: Vec<str>) -> u8, the exit code")
@@ -2721,7 +2721,7 @@ pub struct Company { name: str }
     assert '!= "off"' in mine["gen/main.blood"]
     sized = run(base, {"limits.blood": "const MAX_BODY: u64 = 2000000"})["gen/main.blood"]
     assert "max_body: MAX_BODY" in sized and "MAX_BODY" not in mine["gen/main.blood"] and "MAX_BODY" not in run(base, {"limits_tests.blood": "const MAX_BODY: u64 = 1"})["gen/main.blood"]
-    jobs = run(base, {"jobs.blood": "pub fn job_send_mail(args: Vec<str>) -> u8 needs { sql.Db } {\n}\npub fn background() needs { std.sys.Stdio } {\n}"})["gen/main.blood"]
+    jobs = run(base, {"jobs.blood": "pub fn job_send_mail(args: Vec<str>) -> u8 needs { sql.Db, sql.pg.Pg } {\n}\npub fn background() needs { std.sys.Stdio } {\n}"})["gen/main.blood"]
     assert '"send-mail" => job_send_mail(rest),' in jobs and "fork { vein_background(pool) }" in jobs and "background" not in mine["gen/main.blood"]
     for text in ("pub fn job_x() -> u8 {\n}", "pub fn job_x(args: Vec<str>) -> u8 fails { E } {\n}", "pub fn background() needs { Caller } {\n}"):
         assert refused(base, {"jobs.blood": text}), text
