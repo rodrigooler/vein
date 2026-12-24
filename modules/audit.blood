@@ -1,0 +1,348 @@
+namespace app
+//@use access
+
+// What was done, by whom, in a chain of hashes for each account: a row changed or removed later shows.
+
+struct AuditKeys { pseudonym: str, chain: str }
+
+@derive(sql.Row)
+struct AuditHead { seq: i64, hash: str, created_at: str }
+
+/// Appends to the caller's hash chain. Call it inside the transaction of the change it records: no row, no change.
+fn audit(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+    let who = Caller.principal()
+    let keys = audit_keys() ?? fail audit_down()
+    let _ = (try sql"SET LOCAL lock_timeout = '5s'".exec()).ok() ?? fail audit_down()
+    let _ = (try sql"SELECT 1::bigint FROM (SELECT pg_advisory_xact_lock(hashtextextended(${"audit_log:${who.owner}"}, 0))) AS locked".scalar<i64>()).ok() ?? fail audit_down()
+    let head = (try sql"SELECT coalesce(max(seq), 0)::bigint AS seq, coalesce((SELECT hash FROM audit_log WHERE owner = ${who.owner} ORDER BY seq DESC LIMIT 1), '') AS hash, to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at FROM audit_log WHERE owner = ${who.owner}".query_opt<AuditHead>()).ok() ?? fail audit_down()
+    let last = head ?? fail audit_down()
+    let seq = last.seq + 1
+    let previous: Option<str> = if last.hash.is_empty() { .None } else { .Some(last.hash.clone()) }
+    let ip_hash: Option<str> = if who.ip.is_empty() { .None } else { .Some(mac_hex(keys.pseudonym, "${who.owner}\0ip:${who.ip}")) }
+    let after_hash: Option<str> = if after.is_null() { .None } else { .Some(mac_hex(keys.pseudonym, "${who.owner}\0${canonical(after)}")) }
+    let request_id: Option<str> = if who.request_id.is_empty() { .None } else { .Some(who.request_id.clone()) }
+    let key_id = key_name(keys.chain)
+    let hash = row_hash(keys.chain, ChainLine { owner: who.owner.clone(), seq, actor: who.actor.clone(), action: action.clone(), resource: resource.clone(), ip_hash: ip_hash.clone(), request_id: request_id.clone(), after_hash: after_hash.clone(), prev_hash: previous.clone(), key_id: key_id.clone(), hash: "", created_at: last.created_at.clone() })
+    let written = try sql"INSERT INTO audit_log (owner, seq, actor, action, resource, ip_hash, request_id, after_hash, prev_hash, key_id, hash, created_at) VALUES (${who.owner}, $seq, ${who.actor}, $action, $resource, $ip_hash, $request_id, $after_hash, $previous, $key_id, $hash, ${last.created_at}::text::timestamptz)".exec()
+    let _ = written.ok() ?? fail audit_down()
+}
+
+/// A person or a contact is named by an owner-scoped HMAC, never in clear.
+fn audit_ref(kind: str, value: str) -> str needs { Caller, std.sys.Env } fails { Stop } {
+    let keys = audit_keys() ?? fail audit_down()
+    "$kind:${mac_hex(keys.pseudonym, "${Caller.principal().owner}\0$value")}"
+}
+
+fn audit_down() -> Stop { Stop { status: 503, code: "audit_unavailable" } }
+
+/// Only development and test may fall back to the published keys.
+fn audit_keys() -> Option<AuditKeys> needs { std.sys.Env } {
+    let pseudonym = usable_key("AUDIT_PSEUDONYM_KEY", "local-dev-only-audit-pseudonym-key-0123456789") ?? return .None
+    let chain = usable_key("AUDIT_CHAIN_KEY", "local-dev-only-audit-chain-key-0123456789abcd") ?? return .None
+    if pseudonym == chain { return .None }
+    .Some(AuditKeys { pseudonym, chain })
+}
+
+fn usable_key(name: str, published: str) -> Option<str> needs { std.sys.Env } {
+    let own = (std.sys.Env.var(name) ?? "").trim()
+    if own.len() >= 32 && own != published { return .Some(own) }
+    if is_dev() { .Some(published.clone()) } else { .None }
+}
+
+fn quoted(value: str) -> str { text(value).encode() }
+
+fn or_null(value: Option<str>) -> str { if value is .Some(found) { quoted(found) } else { "null" } }
+
+/// JSON with the keys of every object sorted, so the same value always hashes the same.
+fn canonical(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, .. } => {
+            let names: Vec<str> = []
+            for i in 0..keys.len() { names.push(keys[i].clone()) }
+            names.sort()
+            let parts: Vec<str> = []
+            for name in names { if value.get_view(name) is .Some(inner) { parts.push("${quoted(name)}:${canonical(inner)}") } }
+            "{${std.text.join(parts, ",")}}"
+        },
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(canonical(items[i])) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        _ => value.encode(),
+    }
+}
+
+test "canonical json sorts every level" {
+    let value = std.json.Value.parse("{\"b\":[{\"d\":1,\"c\":\"\u{e9}\\n\"}],\"a\":null}")?
+    assert canonical(value) == "{\"a\":null,\"b\":[{\"c\":\"\u{e9}\\n\",\"d\":1}]}"
+}
+
+/// One audit row on its own, before the data leaves: no row, no data.
+fn reveal(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+    provide { Transaction(audit_down()) } { audit(action, resource, after)? }
+}
+
+//@default
+/// What a job of the chain needs besides its keys.
+fn audit_ready() -> bool needs { std.sys.Env, std.sys.Stdio } { true }
+
+// ---- the check of the chains
+
+/// One row of audit_log, as its hash seals it.
+@derive(sql.Row)
+struct ChainLine { owner: str, seq: i64, actor: str, action: str, resource: str, ip_hash: Option<str>, request_id: Option<str>, after_hash: Option<str>, prev_hash: Option<str>, key_id: str, hash: str, created_at: str }
+
+@derive(sql.Row)
+struct Kept { seq: i64, hash: str }
+
+/// Where the walk of one chain is: first is the row the retention purge kept, last the one just read.
+struct Walk { rows: i64, owners: i64, breaks: Vec<std.json.Value>, owner: str, first: Option<Kept>, last: Option<Kept> }
+
+/// An array in a fixed order: no doubt about the order of keys, and null keeps an absent field apart from "".
+fn row_hash(chain: str, line: ChainLine) -> str {
+    let sealed: Vec<str> = [or_null(line.prev_hash), quoted(line.owner), "${line.seq}", quoted(line.actor), quoted(line.action), quoted(line.resource), or_null(line.ip_hash), or_null(line.request_id), or_null(line.after_hash), quoted(line.key_id), quoted(line.created_at)]
+    mac_hex(chain, "[${std.text.join(sealed, ",")}]")
+}
+
+fn key_name(chain: str) -> str {
+    let hash = sha_hex(chain)
+    hash[0..16].clone()
+}
+
+/// AUDIT_CHAIN_KEYS_RETIRED keeps the rows of a rotated key verifiable.
+fn chain_keys(keys: AuditKeys) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = [(key_name(keys.chain), keys.chain.clone())]
+    for one in (std.sys.Env.var("AUDIT_CHAIN_KEYS_RETIRED") ?? "").split(",") {
+        let key = one.trim()
+        if key.len() >= 32 { out.push((key_name(key), key.clone())) }
+    }
+    out
+}
+
+fn new_walk() -> Walk { Walk { rows: 0, owners: 0, breaks: [], owner: "", first: .None, last: .None } }
+
+/// Rows below the kept one are skipped here: the check of the checkpoints names them.
+fn walk_line(mut walk: Walk, keys: Vec<(str, str)>, line: ChainLine) {
+    if walk.first is .Some(first) { if line.seq < first.seq { return } }
+    let wrong = link_break(keys, walk, line)
+    if wrong is .Some(reason) { walk.breaks.push(obj([("owner", text(line.owner)), ("seq", int(line.seq)), ("reason", text(reason))])) }
+    walk.rows = walk.rows + 1
+    if walk.last.is_none() { walk.owners = walk.owners + 1 }
+    walk.last = .Some(Kept { seq: line.seq, hash: line.hash.clone() })
+}
+
+fn link_break(keys: Vec<(str, str)>, walk: Walk, line: ChainLine) -> Option<str> {
+    let secret = ""
+    for (id, key) in keys { if id == line.key_id { secret = key.clone() } }
+    if secret.is_empty() { return .Some("unknown_key") }
+    if row_hash(secret, line) != line.hash { return .Some("hash_mismatch") }
+    if walk.last is .Some(last) {
+        if line.seq != last.seq + 1 { return .Some("seq_gap") }
+        let previous = line.prev_hash.clone() ?? ""
+        return if previous == last.hash { .None } else { .Some("prev_hash_mismatch") }
+    }
+    if walk.first is .Some(first) { return if line.seq == first.seq && line.hash == first.hash { .None } else { .Some("checkpoint_mismatch") } }
+    if line.seq != 1 { .Some("seq_gap") } else if line.prev_hash.is_some() { .Some("prev_hash_mismatch") } else { .None }
+}
+
+fn chain_columns() -> sql.Query { sql.frag("owner AS owner, seq::bigint AS seq, actor AS actor, action AS action, resource AS resource, ip_hash AS ip_hash, request_id AS request_id, after_hash AS after_hash, prev_hash AS prev_hash, key_id AS key_id, hash AS hash, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at") }
+
+fn checkpoint(owner: str) -> Option<Kept> needs { sql.Db } fails { Stop } {
+    stored(try sql"SELECT seq::bigint AS seq, hash AS hash FROM audit_checkpoints WHERE owner = $owner ORDER BY seq DESC LIMIT 1".query_opt<Kept>())?
+}
+
+/// Walks the chain of every tenant and names each broken row: audit-verify [--anchors <file of audit-anchor>]. Exit code 1 on a break, 2 when it could not check.
+pub fn job_audit_verify(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !audit_ready() { return 2 }
+    let anchors = json_list([])
+    for i in 0..args.len() {
+        if args[i] != "--anchors" { continue }
+        if i + 1 == args.len() { return unchecked("--anchors needs a file") }
+        let raw = (try std.sys.Fs.read_text(args[i + 1])).ok() ?? return unchecked("anchors: anchors_must_be_an_array")
+        anchors = json_of(raw) ?? return unchecked("anchors: anchors_must_be_an_array")
+        if anchor_error(anchors) is .Some(reason) { return unchecked("anchors: $reason") }
+        break
+    }
+    let keys = audit_keys() ?? return unchecked("AUDIT_PSEUDONYM_KEY and AUDIT_CHAIN_KEY (32 characters or more, different) are required")
+    let done = (try verify_chains(chain_keys(keys), anchors)).ok() ?? return unchecked("database")
+    let whole = done.breaks.is_empty()
+    say(obj([("rows", int(done.rows)), ("owners", int(done.owners)), ("breaks", json_list(done.breaks)), ("ok", yes_no(whole))]))
+    if whole { 0 } else { 1 }
+}
+
+fn unchecked(why: str) -> u8 needs { std.sys.Stdio } {
+    log_line("error", "audit_verify_failed", "", [("detail", text(why))])
+    2
+}
+
+fn anchor_error(raw: std.json.Value) -> Option<str> {
+    if !raw.is_array() { return .Some("anchors_must_be_an_array") }
+    for item in list_of(member("all", raw.clone()), "all") { if read_str(item, "owner").is_none() || read_str(item, "hash").is_none() || whole_number(item, "seq").is_none() { return .Some("anchor_malformed") } }
+    .None
+}
+
+fn whole_number(raw: std.json.Value, name: str) -> Option<i64> { (try std.num.parse_i64((raw.get_view(name) ?? return .None).encode())).ok() }
+
+fn verify_chains(keys: Vec<(str, str)>, anchors: std.json.Value) -> Walk needs { sql.Db } fails { Stop } {
+    let walk = new_walk()
+    let owner = ""
+    let seq: i64 = 0
+    while true {
+        let page = stored(try sql"SELECT ${chain_columns()} FROM audit_log WHERE (owner, seq) > ($owner, $seq) ORDER BY owner, seq LIMIT 1000".query_as<ChainLine>())?
+        for line in page {
+            if line.owner != walk.owner {
+                walk.owner = line.owner.clone()
+                walk.first = checkpoint(line.owner)?
+                walk.last = .None
+            }
+            walk_line(mut walk, keys, line)
+        }
+        if page.len() < 1000 { break }
+        owner = page[999].owner.clone()
+        seq = page[999].seq
+    }
+    let given = anchors.encode()
+    // A purge leaves exactly the checkpoint row and nothing below it. An anchor below it may be missing only past the 5 years no purge can shorten.
+    let others = stored(try sql"SELECT json_build_object('all', coalesce(json_agg(json_build_object('owner', owner, 'seq', seq, 'reason', reason) ORDER BY part, n), '[]'))::text FROM (WITH c AS (SELECT DISTINCT ON (owner) owner, seq FROM audit_checkpoints ORDER BY owner, seq DESC) SELECT 1 AS part, row_number() OVER (ORDER BY c.owner) AS n, c.owner, c.seq, 'checkpoint_mismatch' AS reason FROM c WHERE NOT EXISTS (SELECT 1 FROM audit_log l WHERE l.owner = c.owner AND l.seq = c.seq) OR EXISTS (SELECT 1 FROM audit_log l WHERE l.owner = c.owner AND l.seq < c.seq) UNION ALL SELECT 2, a.n, a.one->>'owner', (a.one->>'seq')::bigint, CASE WHEN l.hash IS NULL THEN 'anchor_missing' ELSE 'anchor_mismatch' END FROM jsonb_array_elements($given::text::jsonb) WITH ORDINALITY AS a(one, n) LEFT JOIN c ON c.owner = a.one->>'owner' LEFT JOIN audit_log l ON l.owner = a.one->>'owner' AND l.seq = (a.one->>'seq')::bigint WHERE l.hash IS DISTINCT FROM a.one->>'hash' AND NOT coalesce((a.one->>'seq')::bigint < c.seq AND CASE WHEN a.one->>'at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$$' THEN (a.one->>'at')::timestamptz < now() - interval '5 years' END, false)) found".scalar<str>())?
+    for item in list_of(json_of(others) ?? .Null, "all") { walk.breaks.push(item.clone()) }
+    walk
+}
+
+/// The newest row of each chain, to keep outside the database: audit-anchor [<file>].
+pub fn job_audit_anchor(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !audit_ready() || audit_keys().is_none() { return 1 }
+    let heads = (try sql"SELECT coalesce(json_agg(json_build_object('owner', owner, 'seq', seq, 'hash', hash, 'at', at) ORDER BY owner), '[]')::text FROM (SELECT DISTINCT ON (owner) owner, seq, hash, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS at FROM audit_log ORDER BY owner, seq DESC) h".scalar<str>()).ok() ?? { log_line("error", "audit_anchor_failed", "", []); return 1 }
+    let all = json_of(heads) ?? .Null
+    if args.is_empty() { say(all); return 0 }
+    if (try std.sys.Fs.write(args[0], std.bytes.of_str(all.encode()))).is_err() { log_line("error", "audit_anchor_failed", "", []); return 1 }
+    0
+}
+
+fn test_line(seq: i64, previous: Option<str>) -> ChainLine {
+    let line = ChainLine { owner: "o", seq, actor: "a", action: "x", resource: "r", ip_hash: .None, request_id: .None, after_hash: .None, prev_hash: previous.clone(), key_id: "k", hash: "", created_at: "2026-01-01T00:00:00.000Z" }
+    line.hash = row_hash("secret", line)
+    line
+}
+
+test "each way a chain breaks is named" {
+    let keys: Vec<(str, str)> = [("k", "secret")]
+    let walk = new_walk()
+    let one = test_line(1, .None)
+    let two = test_line(2, .Some(one.hash.clone()))
+    assert link_break(keys, walk, one).is_none() && link_break(keys, walk, two) == .Some("seq_gap") && link_break([], walk, one) == .Some("unknown_key")
+    walk_line(mut walk, keys, one)
+    assert link_break(keys, walk, two).is_none() && link_break(keys, walk, test_line(2, .Some("z"))) == .Some("prev_hash_mismatch") && link_break(keys, walk, test_line(4, .None)) == .Some("seq_gap")
+    two.actor = "b"
+    assert link_break(keys, walk, two) == .Some("hash_mismatch")
+    let kept = Walk { rows: 0, owners: 0, breaks: [], owner: "o", first: .Some(Kept { seq: 2, hash: "other" }), last: .None }
+    assert link_break(keys, kept, test_line(2, .Some("z"))) == .Some("checkpoint_mismatch")
+}
+
+// ---- the routes
+
+@derive(sql.Row)
+struct AuditRow { seq: i64, at: str, actor: str, action: str, resource: str, ip_hash: Option<str>, request_id: Option<str>, after_hash: Option<str>, prev_hash: Option<str>, key_id: str, hash: str }
+
+//@default
+const AUDIT_READERS: str = "owner admin"
+
+//@default
+const AUDIT_SCOPES: str = "audit"
+
+//@default
+/// The zone of the days in from and to: Z, or an offset such as -03:00.
+const DAY_ZONE: str = "Z"
+
+const LOWER: str = "abcdefghijklmnopqrstuvwxyz0123456789_"
+
+/// The conditions of action, actor, from and to. The last day counts whole.
+fn audit_filter(req: http.Request) -> sql.Query fails { Stop } {
+    let out = sql"owner = current_setting('app.tenant_id')"
+    if query_value(req, "action") is .Some(action) {
+        if action.is_empty() || action.len() > 64 || !made_of(action, "${LOWER}.") { fail wrong("invalid_action") }
+        out = sql"$out AND (action = $action OR starts_with(action, ${"$action."}))"
+    }
+    if query_value(req, "actor") is .Some(actor) {
+        if actor.is_empty() || actor.len() > 128 || !made_of(std.text.lower(actor), "${LOWER}:.@+-") { fail wrong("invalid_actor") }
+        out = sql"$out AND actor = $actor"
+    }
+    let from = day_start(req, "from")?
+    let to = day_start(req, "to")?
+    if from is .Some(first) {
+        if to is .Some(last) { if last < first { fail wrong_days() } }
+        out = sql"$out AND created_at >= $first::text::timestamptz"
+    }
+    if to is .Some(last) { out = sql"$out AND created_at < $last::text::timestamptz + interval '24 hours'" }
+    out
+}
+
+fn wrong_days() -> Stop { wrong("from_and_to_must_be_yyyy_mm_dd") }
+
+fn day_start(req: http.Request, name: str) -> Option<str> fails { Stop } {
+    let day = query_value(req, name) ?? return .None
+    if day.len() != 10 || day < "1900" || day >= "9999" { fail wrong_days() }
+    .Some(iso_of("${day}T00:00:00$DAY_ZONE") ?? fail wrong_days())
+}
+
+// shortcut: filters walk the tenant's chain by seq, index created_at past a few million rows.
+fn audit_page(move filter: sql.Query, limit: i64) -> Vec<AuditRow> needs { sql.Db } fails { Stop } {
+    stored(try sql"SELECT seq::bigint AS seq, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS at, actor, action, resource, ip_hash, request_id, after_hash, prev_hash, key_id, hash FROM audit_log WHERE $filter ORDER BY audit_log.seq DESC LIMIT ${limit + 1}".query_as<AuditRow>())?
+}
+
+//@route GET /v1/audit Access { kind: "ListAudit", roles: AUDIT_READERS, scopes: AUDIT_SCOPES }
+fn list_audit(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+    let before = query_value(req, "before")
+    let older = sql.frag("")
+    if before is .Some(raw) {
+        // 15 digits stay below what a browser holds exactly.
+        if raw.is_empty() || raw.len() > 15 || raw.starts_with("0") || !made_of(raw, "0123456789") { fail wrong("invalid_cursor") }
+        let seq = (try std.num.parse_i64(raw)).ok() ?? fail wrong("invalid_cursor")
+        older = sql" AND seq < $seq"
+    }
+    let limit = page_limit(req, 50, 100) ?? fail wrong("invalid_limit")
+    let filter = audit_filter(req)?
+    let rows = audit_page(sql"$filter$older", limit)?
+    let events: Vec<std.json.Value> = []
+    let next: std.json.Value = .Null
+    for i in 0..rows.len() {
+        if i.to_i64() == limit { next = text("${rows[i - 1].seq}"); break }
+        let row = rows[i].clone()
+        events.push(obj([("seq", int(row.seq)), ("at", text(row.at)), ("actor", text(row.actor)), ("action", text(row.action)), ("resource", text(row.resource)), ("ip_hash", maybe(row.ip_hash)), ("request_id", maybe(row.request_id)), ("after_hash", maybe(row.after_hash)), ("prev_hash", maybe(row.prev_hash)), ("key_id", text(row.key_id)), ("hash", text(row.hash))]))
+    }
+    reveal("audit.read", "audit:${before ?? "head"}", .Null)?
+    reply(200, obj([("events", json_list(events)), ("next", next)]))
+}
+
+//@route GET /v1/audit/export.csv Access { kind: "ExportAudit", roles: AUDIT_READERS, scopes: AUDIT_SCOPES }
+fn export_audit(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+    let rows = audit_page(audit_filter(req)?, 10000)?
+    let lines: Vec<str> = ["seq,at,actor,action,resource,ip_hash,request_id,after_hash,prev_hash,key_id,hash"]
+    for i in 0..std.num.min(rows.len(), 10000u64) {
+        let row = rows[i].clone()
+        let cells: Vec<str> = []
+        for cell in ["${row.seq}", row.at.clone(), row.actor.clone(), row.action.clone(), row.resource.clone(), row.ip_hash ?? "", row.request_id ?? "", row.after_hash ?? "", row.prev_hash ?? "", row.key_id.clone(), row.hash.clone()] { cells.push(csv_cell(cell)) }
+        lines.push(std.text.join(cells, ","))
+    }
+    let csv = std.text.join(lines, "\r\n")
+    reveal("audit.export", "audit:export", text(csv))?
+    http.Response.text(200u16, csv).with_content_type("text/csv; charset=utf-8").with_header("x-truncated", if rows.len() > 10000 { "true" } else { "false" })
+}
+
+/// A spreadsheet runs a cell that starts like a formula, also after a semicolon: a quote mark in front stops it.
+fn csv_cell(value: str) -> str {
+    let risky = false
+    let fresh = true
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if fresh && (c == 61u8 || c == 43u8 || c == 45u8 || c == 64u8 || c == 9u8 || c == 13u8) { risky = true }
+        fresh = c == 59u8 || (fresh && (c == 32u8 || c == 10u8 || c == 11u8 || c == 12u8))
+    }
+    let safe = if risky { "'$value" } else { value.clone() }
+    if !safe.contains("\"") && !safe.contains(",") && !safe.contains(";") && !safe.contains("\n") && !safe.contains("\r") { return safe }
+    "\"${std.text.replace(safe, "\"", "\"\"")}\""
+}
+
+test "a formula never reaches a spreadsheet" {
+    assert csv_cell("=1+1") == "'=1+1" && csv_cell("a; @x") == "\"'a; @x\"" && csv_cell("a-b") == "a-b" && csv_cell("say \"x\"") == "\"say \"\"x\"\"\""
+}
