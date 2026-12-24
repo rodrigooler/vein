@@ -111,6 +111,8 @@ fn master_keys() -> Vec<(str, Vec<u8>)> needs { std.sys.Env } {
         for i in 0..keys.len() {
             let bytes = (try std.enc.base64_decode_vec(read_str(all, keys[i]) ?? "", .UrlNoPad)).ok() ?? return []
             if bytes.len() != 32 { return [] }
+            // The published key is no secret: outside development it opens and seals nothing.
+            if !is_dev() && (keys[i] == "dev" || sha_hex(read_str(all, keys[i]) ?? "") == sha_hex("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE")) { return [] }
             out.push((keys[i].clone(), bytes))
         }
     }
@@ -137,7 +139,7 @@ fn log_field(event: str, owner: str, column: str, cause: str) needs { std.sys.St
 /// 32 bytes in base64url. Only development and test may fall back to the published one.
 fn blind_index_key() -> Option<Vec<u8>> needs { std.sys.Env } {
     let own = std.sys.Env.var("FIELD_BLIND_INDEX_KEY") ?? ""
-    if own.is_empty() && !is_dev() { return .None }
+    if !is_dev() && (own.is_empty() || own == "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI") { return .None }
     let raw = if own.is_empty() { "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI" } else { own }
     let bytes = (try std.enc.base64_decode_vec(raw, .UrlNoPad)).ok() ?? return .None
     if bytes.len() == 32 { .Some(bytes) } else { .None }

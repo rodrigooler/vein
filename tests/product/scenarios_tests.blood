@@ -172,3 +172,45 @@ fn breaks() -> i64 needs { TestWorld } {
     let walk = (try verify_chains(chain_keys(keys), json_list([]))).ok() ?? return -1
     walk.breaks.len().to_i64()
 }
+
+/// The environment of the run with these variables on top.
+fn env_with(set: Vec<(str, str)>) -> std.sys.EnvMap needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = std.sys.Env.vars().filter { v => !(set.any { s => s.0 == v.0 }) }
+    for one in set { vars.push(one.clone()) }
+    (try std.sys.EnvMap.from(vars)).ok() ?? std.sys.EnvMap.empty()
+}
+
+/// A note in production with these keys -> whether it, or a data key, was written.
+fn production_writes(by: Vec<(str, str)>, id: str, master: str, blind: str) -> bool needs { TestWorld } {
+    let env = env_with([("APP_ENV", "production"), ("FIELD_ENCRYPTION_MASTER_KEYS", "{\"$id\":\"$master\"}"), ("FIELD_ENCRYPTION_ACTIVE_KEY_ID", id.clone()), ("FIELD_BLIND_INDEX_KEY", blind.clone()), ("AUDIT_CHAIN_KEY", "scene-own-audit-chain-key-0123456789abcd"), ("AUDIT_PSEUDONYM_KEY", "scene-own-audit-pseudonym-key-0123456789")])
+    provide { std.sys.Env.Fixed(move env) } {
+        let status = sent("/v1/notes", "{\"text\":\"x\"}", by)
+        status.starts_with("201") || count(sql"SELECT (SELECT count(*) FROM notes) + (SELECT count(*) FROM tenant_data_keys)") != 0
+    }
+}
+
+test "production writes nothing under a published field key" {
+    provide { Fresh } {
+        let ana = signed_up("ana@shop.test")
+        assert (try sql"TRUNCATE notes".exec()).is_ok()
+        let own = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"
+        let master = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+        let blind = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+        assert !production_writes(ana, "dev", master, own)
+        assert !production_writes(ana, "k1", master, own)
+        // The same bytes, spelled another way.
+        assert !production_writes(ana, "k1", "${master[0..42]}F", own)
+        assert !production_writes(ana, "k1", own, blind)
+        assert !production_writes(ana, "k1", own, "${blind[0..42]}J")
+        assert production_writes(ana, "k1", own, own)
+    }
+}
+
+test "a padded APP_ENV does not switch the captcha off" {
+    provide { Fresh } {
+        let env = env_with([("APP_ENV", "test "), ("TURNSTILE_SECRET_KEY", "")])
+        provide { std.sys.Env.Fixed(move env) } {
+            assert sent("/v1/auth/login", "{\"email\":\"ana@shop.test\",\"password\":\"$PASSWORD\",\"turnstile_token\":\"t\"}", []).starts_with("503")
+        }
+    }
+}

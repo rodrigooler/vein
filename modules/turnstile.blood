@@ -15,7 +15,7 @@ fn need_human(body: std.json.Value, action: str) needs { Caller, Web, std.sys.En
     if token.is_empty() || token.char_count() > 2048 { fail bot(action, "client_code:missing-input-response") }
     let secret = trimmed_env("TURNSTILE_SECRET_KEY")
     let base = if is_set("TURNSTILE_BASE_URL") { trimmed_env("TURNSTILE_BASE_URL") } else { "https://challenges.cloudflare.com" }
-    if secret.is_empty() && trimmed_env("APP_ENV") == "test" {
+    if secret.is_empty() && (std.sys.Env.var("APP_ENV") ?? "") == "test" {
         if TURNSTILE_TEST_URL.is_empty() { return }
         secret = "1x0000000000000000000000000000000AA"
         if !is_set("TURNSTILE_BASE_URL") { base = "$TURNSTILE_TEST_URL" }
