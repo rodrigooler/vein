@@ -41,6 +41,25 @@ pub layer ApiKeysLive: ApiKeys needs { sql.Db, Caller } {
 }
 ```
 
+**Routes, shorter**: a line right above a function makes it a route, and vein writes the service and the layer. `//@route` asks who calls, `//@public` does not; one function may have several lines.
+
+```blood
+struct Access { roles: str = "any" }   // yours: what authenticate must know of a route
+struct Stop { status: u16, code: str }
+fn refusal(why: Stop) -> http.Response { http.Response.error_json(why.status, why.code, "") }
+
+//@route DELETE /v1/api-keys/{id} Access { roles: "admin" }
+fn remove_key(id: i64) -> http.Response needs { sql.Db, Caller } fails { Stop } {
+    if db(try sql"DELETE FROM api_keys WHERE id = $id".exec()).ok() == .Some(0) { fail Stop { status: 404, code: "not_found" } }
+    http.Response.empty(204)
+}
+```
+
+- Parameters: the `{parts}` of the path by name, at most one `http.Request`, at most one struct (the body; the query of a GET or DELETE).
+- With `refusal`, a handler that `fails { Stop }` and nothing else answers with it. Any other error needs `std.Json`, as in a service.
+- It may also need a service of yours with exactly one layer without parameters: vein provides that layer.
+- Write a value of one struct of yours after the path, on every route or on none. `declared_route(req)` then gives `authenticate` `.Some(("/v1/api-keys/{id}", Access { ... }))`. Refuse on `.None`.
+
 A HTTP call: need `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`, then `provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { (try http.Client.get(url)).ok() }`. Never inside a transaction: it would hold a connection.
 In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-api-key", "k")] }.answer()`.
 

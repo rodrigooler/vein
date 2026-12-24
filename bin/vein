@@ -816,6 +816,19 @@ pub layer ApiLive%param%: Api needs { %services% } {
 %handlers%}
 '''
 
+DECLARED = '''
+/// The path of the route that answers, as its line writes it, and what the line says of it. None: refuse, no line names this path. HEAD is the route of GET.
+pub fn declared_route(req: http.Request) -> Option<(str, %type%)> {
+    let verb = match req.method() { .Get => "GET", .Head => "GET", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE", _ => return .None }
+    let at: Vec<str> = []
+    for part in std.text.from_utf8_lossy(req.path()).split("/") { if !part.is_empty() { at.push(part.clone()) } }
+    match "$verb ${at.len()}" {
+%arms%        _ => {},
+    }
+    .None
+}
+'''
+
 HAS_KEY = '''
 /// Compares digests in constant time, so neither the key nor its length leaks.
 fn has_key(got: Option<str>, key: str) -> bool {
@@ -1592,6 +1605,112 @@ def own_routes(files, once=()):
     return routes
 
 
+def split_top(text):
+    """Splits at the commas that are inside no bracket."""
+    out, depth = [""], 0
+    for c in text:
+        depth += (c in "(<[{") - (c in ")>]}")
+        if c == "," and not depth:
+            out.append("")
+        else:
+            out[-1] += c
+    return [x.strip() for x in out if x.strip()]
+
+
+def head_of(head):
+    """-> ([(name, type) of each parameter], the type it returns or "", what it fails with)."""
+    depth, end = 1, 0
+    while depth and end < len(head):
+        depth += (head[end] == "(") - (head[end] == ")")
+        end += 1
+    returns = re.match(r"\s*->\s*(.*?)\s*(?:\b(?:needs|fails)\s*\{|\{\s*$)", head[end:], re.S)
+    fails = re.search(r"\bfails\s*\{([^}]*)\}", head[end:])
+    return [tuple(x.strip() for x in p.split(":", 1)) for p in split_top(head[:end - 1]) if ":" in p], returns[1] if returns else "", split_top(fails[1]) if fails else []
+
+
+def declared_routes(files, once=()):
+    """The functions under a "//@route" or "//@public" line -> (routes like own_routes gives, the Blood of their services and layers)."""
+    functions, layers, found = app_functions(files), {}, []
+    for text in files.values():
+        for m in re.finditer(r"\blayer\s+(\w+)\s*:\s*(\w+)\s*(?:needs\s*\{[^}]*\}\s*)?\{", re.sub(r"//.*", "", text)):
+            layers.setdefault(m[2], []).append((m[1], needs_of(m[0])))
+    refusal = head_of(functions.get(("", "refusal"), {"head": ""})["head"])
+    refused = refusal[0][0][1] if len(refusal[0]) == 1 and refusal[1] == "http.Response" else None
+    for path, text in files.items():
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            if not line.lstrip().startswith("//@"):
+                continue
+            at = f"{path}:{i + 1}"
+            m = re.fullmatch(r"//@(route|public)\s+(GET|POST|PUT|PATCH|DELETE)\s+((?:/(?:[\w.~-]+|\{[a-z]\w*\}))+/?|/)(?:\s+(\S.*))?", line.strip())
+            need(m, f"{at}: write //@route GET /v1/orders/{{id}} (//@public for a route that asks nobody who they are), then what authenticate should know of it, such as Access {{ role: \"clerk\" }}")
+            below = next((x for x in lines[i + 1:] if not re.match(r"\s*(//|@)", x)), "")
+            fn = re.match(r"(?:pub\s+)?fn\s+(\w+)\s*\(", below)
+            need(fn, f"{at}: put the line right above the function that answers it")
+            f, name, verb = functions["", fn[1]], fn[1], m[2].lower()
+            params, returns, fails = head_of(f["head"])
+            named = re.findall(r"\{(\w+)\}", m[3])
+            need(returns, f"{f['at']}: {name} answers a route, so it returns http.Response or a type with std.Json")
+            need(not set(named) - {p for p, _ in params}, f"{at}: {name} has no parameter {', '.join(sorted(set(named) - {p for p, _ in params}))}")
+            attrs, rest = f'@http.{verb}(path: "{m[3]}")', [(p, t) for p, t in params if p not in named]
+            for p, t in rest:
+                attrs += f" @http.request({p})" if t == "http.Request" else f" @http.{'query_struct' if verb in ('get', 'delete') else 'body'}({p})"
+            need(len(rest) - sum(t == "http.Request" for _, t in rest) < 2, f"{f['at']}: {name} takes the parts of its path, one http.Request and one struct, the body (the query of a GET or DELETE)")
+            needs, provided = [], []
+            for n in needs_of(f["head"]):
+                if n in ("sql.Db", "Caller", *once, *HOST):
+                    needs.append(n)
+                    continue
+                need(len(layers.get(n, [])) == 1, f"{f['at']}: {name} needs {n}: vein provides sql.Db, Caller, std.tasks.Tasks, std.sys.{HOST_NAMES}, and a service of yours that has exactly one layer without parameters")
+                provided.append(layers[n][0][0])
+                needs += layers[n][0][1]
+            wrong = [n for n in needs if n not in ("sql.Db", "Caller", *once, *HOST)]
+            need(not wrong, f"{f['at']}: the layers that {name} needs also need {', '.join(wrong)}: provide them inside the function")
+            need(m[1] == "route" or "Caller" not in needs, f"{at}: a public route has no Caller")
+            found.append({"at": at, "name": name, "public": m[1] == "public", "verb": m[2], "path": m[3], "attrs": attrs, "params": params, "returns": returns, "fails": fails, "needs": needs, "provided": provided, "says": m[4]})
+    routes, blood = [], ""
+    for S, public in (("AppRoutes", False), ("OpenRoutes", True)):
+        mine = [r for r in found if r["public"] == public]
+        if not mine:
+            continue
+        service = layer = ""
+        for i, r in enumerate(mine):
+            method = f"{r['name']}_{i}" if any(o["name"] == r["name"] for o in mine[:i]) else r["name"]
+            call, caught = f"{r['name']}({', '.join(p for p, _ in r['params'])})", r["fails"] == [refused] and r["returns"] == "http.Response"
+            head = f"fn {method}({', '.join(f'{p}: {t}' for p, t in r['params'])}) -> {r['returns']}" + f" fails {{ {', '.join(r['fails'])} }}" * bool(r["fails"] and not caught)
+            body = f"let done = try {call}; match done {{ .Ok(answer) => answer, .Err(why) => refusal(why) }}" if caught else call + "?" * bool(r["fails"])
+            body = f"provide {{ {', '.join(r['provided'])} }} {{ {body} }}" if r["provided"] else body
+            service += f"    {r['attrs']}\n    {head}\n"
+            layer += f"    {head} {{ {body} }}\n"
+        needs = sorted({n for r in mine for n in r["needs"]}, key=lambda n: (n not in ("sql.Db", "Caller"), n))
+        kind = "Public" if public else "Live"
+        asks = f" needs {{ {', '.join(needs)} }}" * bool(needs)
+        blood += f"\n@derive(http.Api)\npub service {S} {{\n{service}}}\n\npub layer {S}{kind}: {S}{asks} {{\n{layer}}}\n"
+        routes.append({"at": mine[0]["at"], "S": S, "layer": S + kind, "public": public, "needs": needs})
+    return routes, blood + said_of_routes(found)
+
+
+def said_of_routes(found):
+    """The lookup from a method and a path to what the line of its route says, for authenticate. Nothing when no line says anything."""
+    said = [r for r in found if r["says"]]
+    if not said:
+        return ""
+    silent = [r["at"] for r in found if not r["says"]]
+    need(not silent, f"{', '.join(silent[:3])}: other routes say {said[0]['says'].split('{')[0].strip()} {{ ... }}: say it here too, or authenticate cannot know this route")
+    types = {re.match(r"([A-Z]\w*)\s*\{.*\}$", r["says"]) and r["says"].split("{")[0].strip() for r in said}
+    need(len(types) == 1 and None not in types, f"{said[0]['at']}: after the path every route writes a value of one struct of yours, such as Access {{ role: \"clerk\" }}")
+    # A fixed part wins over a parameter, as in the router.
+    groups, seen = {}, {}
+    for r in sorted(said, key=lambda r: [x.startswith("{") for x in r["path"].split("/") if x]):
+        parts = [x for x in r["path"].split("/") if x]
+        shape = (r["verb"], *("{}" if x.startswith("{") else x for x in parts))
+        need(seen.setdefault(shape, r["says"]) == r["says"], f"{r['at']}: two routes on one path say different things")
+        test = " && ".join(f'at[{i}] == "{x}"' for i, x in enumerate(parts) if not x.startswith("{")) or "true"
+        groups.setdefault((r["verb"], len(parts)), {}).setdefault(shape, f'            if {test} {{ return .Some(("{r["path"]}", {r["says"]})) }}\n')
+    arms = "".join(f'        "{verb} {n}" => {{\n{"".join(ifs.values())}        }},\n' for (verb, n), ifs in sorted(groups.items()))
+    return fill(DECLARED, type=types.pop(), arms=arms)
+
+
 def app_layers(files):
     """The layers that the app wrote for the whole server: XOnce, state that every request shares, and AppAround, which sees every request and answer."""
     once, around = [], None
@@ -2177,9 +2296,11 @@ def plan(spec, lock, files):
     once, around = app_layers(production)
     shared_state = [o["S"] for o in once]
     hook, own = app_functions(production).get(("", "authenticate")), own_routes(production, shared_state)
+    declared, declared_blood = declared_routes(production, shared_state)
+    own += declared
     resources, roles = parse(spec, where, tables_needed=not (own or scripts), hook=bool(hook))
     for route in own:
-        need(route["public"] or hook or roles, f"{route['at']}: {route['layer']} needs a caller, and nothing says who that is: write authenticate (llms/api.md), or rename it to {route['S']}Public to answer anyone")
+        need(route["public"] or hook or roles, f"{route['at']}: {route['layer']} needs a caller, and nothing says who that is: write authenticate (llms/api.md), or answer anyone with {'//@public' if route in declared else 'a layer named ' + route['S'] + 'Public'}")
         need(not (route["public"] and "Caller" in route["needs"]), f"{route['at']}: {route['layer']} answers anyone, so it has no Caller")
     users = [users_table(roles)] if roles else []
     # vein.lock is in git and gen/ is not: gen/ may come from another branch, so only the lock says whether it was edited.
@@ -2223,7 +2344,7 @@ def plan(spec, lock, files):
         APP, param="(key: str)" * auth, services=", ".join(["sql.Db"] * bool(roles or hook or "sql.Db" in asked) + [r["S"] for r in shared] + [S for S in shared_state if S in asked] + system),
         mounts="".join(f'    @http.mount(path: "{path}")\n    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response\n' for name, path, S, _ in mounts),
         handlers="".join(f'    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response {{\n{body}    }}\n' for name, _, S, body in mounts),
-    ) + HAS_KEY * auth + HOOK * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources for f in r["fields"])
+    ) + declared_blood + HAS_KEY * auth + HOOK * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources for f in r["fields"])
     layers_in_tests = layers + '("test-key")' * auth
     sections = samples = ""
     if roles:
@@ -2721,6 +2842,32 @@ pub struct Company { name: str }
     assert '!= "off"' in mine["gen/main.blood"]
     sized = run(base, {"limits.blood": "const MAX_BODY: u64 = 2000000"})["gen/main.blood"]
     assert "max_body: MAX_BODY" in sized and "MAX_BODY" not in mine["gen/main.blood"] and "MAX_BODY" not in run(base, {"limits_tests.blood": "const MAX_BODY: u64 = 1"})["gen/main.blood"]
+    # A line above a function makes it a route.
+    line = '//@route GET /v1/x/{id} Access { role: "a" }'
+    write = """
+%s
+/// Says x.
+fn x(id: i64, req: http.Request) -> http.Response needs { sql.Db, Clip } fails { Stop } {
+}
+layer ClipLive: Clip needs { std.sys.Clock } { }
+fn refusal(why: Stop) -> http.Response {
+}
+"""
+    routed = run(base, {**hooked, "x.blood": write % line})["gen/app.blood"]
+    assert '@http.get(path: "/v1/x/{id}") @http.request(req)\n    fn x(id: i64, req: http.Request) -> http.Response\n' in routed and "layer AppRoutesLive: AppRoutes needs { sql.Db, std.sys.Clock } {" in routed
+    assert "provide { ClipLive } { let done = try x(id, req); match" in routed and 'return .Some(("/v1/x/{id}", Access { role: "a" }))' in routed
+    assert "declared_route" not in run(base, {**hooked, "x.blood": write % line.split(" Access")[0]})["gen/app.blood"] and "AppRoutes" not in run(base, {**hooked, "x_tests.blood": write % line})["gen/app.blood"]
+    assert "http.Response fails { Stop } { provide { ClipLive } { x(id, req)? } }" in run(base, {**hooked, "x.blood": (write % line).replace("fn refusal", "fn refused")})["gen/app.blood"]
+    assert run(base, {**hooked, "x.blood": write % (line + "\n" + line.replace("{id}", "{id}/"))})["gen/app.blood"].count("return .Some((") == 1, "one path twice in the lookup"
+    assert "layer OpenRoutesPublic: OpenRoutes needs" in run(base, {**hooked, "x.blood": write % line.replace("@route", "@public")})["gen/app.blood"]
+    for wrong in (line.replace("GET", "GOT"), line.replace("@route", "@rout"), line.replace("{id}", "{no}"), line.replace("/v1", "v1"), line + "\n\nconst A: i64 = 1", line.replace("Access { ", "").replace(" }", ""),
+                  line + "\n//@route GET /v1/y/{id}", line + "\n" + line.replace('"a"', '"b"').replace("GET", "GET", 1), line + "\n" + line.replace("/x/", "/y/").replace("Access", "Other")):
+        assert refused(base, {**hooked, "x.blood": write % wrong}), f"accepted: {wrong}"
+    for before, after in (("needs { sql.Db, Clip }", "needs { Lost }"), ("layer ClipLive: Clip needs { std.sys.Clock }", "layer ClipLive: Clip needs { Lost }"), ("-> http.Response needs", "needs"),
+                          ("layer ClipLive", "layer ClipLate: Clip { }\nlayer ClipLive")):
+        assert before in write and refused(base, {**hooked, "x.blood": (write % line).replace(before, after, 1)}), f"accepted: {after}"
+    assert refused(base, {**hooked, "x.blood": (write % line.replace("@route", "@public")).replace("sql.Db", "Caller")}), "a public route asks who calls"
+    assert refused(base, {"x.blood": write % line}), "a route that asks who calls, and nothing says who"
     jobs = run(base, {"jobs.blood": "pub fn job_send_mail(args: Vec<str>) -> u8 needs { sql.Db, sql.pg.Pg } {\n}\npub fn background() needs { std.sys.Stdio } {\n}"})["gen/main.blood"]
     assert '"send-mail" => job_send_mail(rest),' in jobs and "fork { vein_background(pool) }" in jobs and "background" not in mine["gen/main.blood"]
     for text in ("pub fn job_x() -> u8 {\n}", "pub fn job_x(args: Vec<str>) -> u8 fails { E } {\n}", "pub fn background() needs { Caller } {\n}"):

@@ -93,3 +93,17 @@ test "the app around the app names every request and stops a large one" {
         assert get("/nowhere").status() == 404
     }
 }
+
+test "a function with a route line answers it, and authenticate reads the line" {
+    provide { Fresh } {
+        let (ana, _) = accounts()
+        assert get("/v1/notes/3").status() == 401 && get("/v1/notes/about").answer().body == "for anyone"
+        assert get("/v1/notes/3").by(ana).answer().body == "note 3 of 1 at /v1/notes/{id}"
+        assert get("/v1/notes/10").by(ana).answer().body.contains("no_such_note") && get("/v1/notes/10").by(ana).status() == 404
+        // The key of ana has no scope "newest".
+        for path in ["/v1/notes/newest", "/v1/notes/last"] { assert get(path.clone()).by(ana).answer().body.contains("scope_missing") }
+        assert get("/v1/notes/newest").by([("cookie", "session=cookie-ana")]).answer().body == "newest at /v1/notes/newest"
+        let put = TestCall { method: "PUT", path: "/v1/notes/4/text", body: "{\"text\":\"hi\"}", headers: ana.clone() }
+        assert put.answer().body == "{\"text\":\"hi 8 stamped\"}"
+    }
+}

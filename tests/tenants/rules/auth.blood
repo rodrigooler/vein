@@ -17,6 +17,10 @@ fn by_key(req: http.Request, key: str) -> Result<Principal, http.Response> needs
     let found = try sql"SELECT account_id AS id, scopes AS detail FROM api_keys WHERE key_hash = ${digest(key)}".query_opt<Credential>()
     let row = found.ok() ?? return .Err(http.Response.error_json(503, "auth_unavailable", "try again"))
     let known = row ?? return .Err(http.Response.error_json(401, "unauthorized", "unknown key"))
+    // The line above each function in notes.blood says which scope it needs.
+    if declared_route(req) is .Some(route) {
+        if !known.detail.contains(route.1.scope) { return .Err(http.Response.error_json(403, "scope_missing", route.1.scope)) }
+    }
     if !is_read(req) && !known.detail.contains("write") { return .Err(http.Response.error_json(403, "forbidden", "the key only reads")) }
     .Ok(account(req, known.id, known.detail))
 }

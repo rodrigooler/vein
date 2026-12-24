@@ -1,0 +1,39 @@
+namespace app
+
+/// What a route asks of the key that calls it.
+pub struct Access { scope: str = "" }
+
+pub struct Stop { status: u16, code: str }
+
+/// The answer to a handler that fails with Stop.
+fn refusal(why: Stop) -> http.Response { http.Response.error_json(why.status, why.code, "refused") }
+
+/// Made by a layer of the app, so a handler only names it.
+service Stamp { fn mark() -> str }
+
+layer StampLive: Stamp needs { std.sys.Clock } { fn mark() -> str { if std.sys.Clock.now() > 0 { "stamped" } else { "" } } }
+
+@derive(std.Json)
+pub struct NoteText { text: str }
+
+//@route GET /v1/notes/{id} Access {}
+fn read_note(id: i64, req: http.Request) -> http.Response needs { Caller } fails { Stop } {
+    if id > 9 { fail Stop { status: 404, code: "no_such_note" } }
+    http.Response.text(200, "note $id of ${Caller.id()} at ${route_named(req)}")
+}
+
+//@route GET /v1/notes/newest Access { scope: "newest" }
+//@route GET /v1/notes/last Access { scope: "newest" }
+/// Two paths, one answer. The fixed part wins over {id}.
+fn newest_note(req: http.Request) -> str { "newest at ${route_named(req)}" }
+
+//@route PUT /v1/notes/{id}/text Access { scope: "write" }
+fn write_note(id: i64, input: NoteText) -> NoteText needs { Stamp, sql.Db } fails { Refused } {
+    let twice = db(try sql"SELECT ${id}::bigint * 2".scalar<i64>())?
+    NoteText { text: "${input.text} $twice ${Stamp.mark()}" }
+}
+
+//@public GET /v1/notes/about Access {}
+fn about_notes() -> http.Response { http.Response.text(200, "for anyone") }
+
+fn route_named(req: http.Request) -> str { if declared_route(req) is .Some(route) { route.0.clone() } else { "nowhere" } }
