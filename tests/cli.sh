@@ -213,6 +213,36 @@ with_db() { ( DATABASE_URL="$(pgboxdb url "$db")"; export DATABASE_URL; "$@" ); 
 want 0 "1 7" with_db ./job say-id one
 want 1 "0 7" with_db ./job say-id
 want 1 "no job nope: this app has say-id" with_db ./job nope
+# A route that does two things at once.
+cat >twice.blood <<'EOF'
+namespace app
+
+@derive(http.Api)
+@http.api(prefix: "/v1/twice")
+pub service Twice {
+    @http.get(path: "/{n}")
+    fn both(n: i64) -> str fails { Refused }
+}
+
+fn doubled(n: i64) -> i64 { n * 2 }
+
+fn both_of(n: i64) -> str needs { sql.Db, std.tasks.Tasks } fails { Refused } {
+    let beside: i64 = 0
+    let id = scope {
+        let task = fork { doubled(n) }
+        let found = try sql"SELECT id FROM idempotency_keys".scalar<i64>()
+        beside = std.tasks.Task.join_ok(move task)
+        found
+    }
+    "$beside ${db(id)?}"
+}
+
+pub layer TwicePublic: Twice needs { sql.Db, std.tasks.Tasks } {
+    fn both(n: i64) -> str fails { Refused } { both_of(n)? }
+}
+EOF
+printf 'namespace app\n\ntest "twice" {\n    provide { Fresh } { assert TestCall { method: "GET", path: "/v1/twice/4" }.answer().body == "8 7" }\n}\n' >twice_tests.blood
+want 0 "vein check: ok (2 scenarios over HTTP" "$vein" check
 # A slow query holds only its own request: one at a time, 8 of 0.5 s take 4 s.
 sed 's/SELECT id FROM idempotency_keys/SELECT id FROM beside, pg_sleep(0.5)/' hello.blood >hello.tmp && mv hello.tmp hello.blood
 want 0 "" "$vein" dev stop

@@ -1285,13 +1285,13 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
             let limits = http.OffloadOptions { max_in_flight: http.ServeOptions {}.max_conns }
             let workers = http.WorkerPool.new(http.WorkerConfig { offload: limits, workers: std.num.min<u64>(%workers%, http.WorkerPool.max_workers()) })?
             defer workers.release()
-            let routes = provide { %layers%, Api.App%wrap% } { http.compile_app()? }
+            let routes = provide { %fixed_env%%layers%, Api.App%wrap% } { http.compile_app()? }
             scope {
 %background%                provide { VeinWorker(pool, routes%key_arg%%env_arg%), http.SseHub.None } {
                     let running = fork { workers.run() }
                     defer std.tasks.Task.join_ok<()>(move running)
                     defer workers.close()
-                    provide { VeinDoor(pool, routes%key_arg%), http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(workers) } {
+                    provide { VeinDoor(pool, routes%key_arg%%env_arg%), http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(workers) } {
                         http.serve_exchange_on(listener, http.ServeOptions {%config%})%served%
                     }
                 }
@@ -1301,7 +1301,7 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
 }
 
 /// Accepts, reads and writes for every connection on one thread, and hands each request to a worker: no query or password hash holds the others.
-layer VeinDoor(pool: sql.pg.Pool, routes: http.Router%key_param%): http.Exchange%fn_needs% {
+layer VeinDoor(pool: sql.pg.Pool, routes: http.Router%key_param%%env_param%): http.Exchange%needs% {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 0
         for method in [http.Method.Get, .Post, .Put, .Delete, .Patch, .Options, .Head, .Trace, .Connect, .Query] {
@@ -1311,7 +1311,7 @@ layer VeinDoor(pool: sql.pg.Pool, routes: http.Router%key_param%): http.Exchange
     }
     // Only a path that no pattern accepts, such as /a%00, is answered here: the app still sees it.
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        http.Outcome.Reply(vein_answer(pool, routes, mut req%key_arg%))
+        http.Outcome.Reply(%with_env%)
     }
 }
 
@@ -1561,9 +1561,9 @@ def attach_rules(resources, files):
                  f"pub fn {r['P']}.before_{a['action']}(old: {r['P']}{', input: ' + a['P'] if a['fields'] else ''}) needs {{ sql.Db }} fails {{ Refused }} {{\n}}")
 
 
-# What a request may use of the host: the services that the tasks of the tests can share, and Env, which they copy.
+# What a request may use of the host: the services that the tasks of the tests can share, and Env, which they copy. Tasks is for fork and par_map.
 HOST_NAMES = "Clock Dns Env Fs Net Poll Process Random Stdio TlsRoots"
-HOST = ["std.sys." + n for n in HOST_NAMES.split()]
+HOST = ["std.tasks.Tasks", *("std.sys." + n for n in HOST_NAMES.split())]
 
 
 def needs_of(head):
@@ -1587,7 +1587,7 @@ def own_routes(files, once=()):
             need(len(found) == 1, f"{at}: write one layer for {S}: {S}Live asks who the caller is, {S}Public answers anyone")
             kind, needs = found[0]
             wrong = [n for n in needs if n not in ("sql.Db", "Caller", *once, *HOST)]
-            need(not wrong, f"{at}: {S}{kind} needs {', '.join(wrong)}: only sql.Db, Caller and std.sys.{HOST_NAMES} come from vein, provide the others inside")
+            need(not wrong, f"{at}: {S}{kind} needs {', '.join(wrong)}: only sql.Db, Caller, std.tasks.Tasks and std.sys.{HOST_NAMES} come from vein, provide the others inside")
             routes.append({"at": at, "S": S, "layer": S + kind, "public": kind == "Public", "needs": needs})
     return routes
 
@@ -1601,7 +1601,7 @@ def app_layers(files):
             at, needs = f"{path}:{text.count(chr(10), 0, m.start()) + 1}", needs_of(m[0])
             if m[1]:
                 wrong = [n for n in needs if n not in ("sql.Db", *HOST)]
-                need(not wrong, f"{at}: {m[1]}Once needs {', '.join(wrong)}: only sql.Db and std.sys.{HOST_NAMES} come from vein, provide the others inside")
+                need(not wrong, f"{at}: {m[1]}Once needs {', '.join(wrong)}: only sql.Db, std.tasks.Tasks and std.sys.{HOST_NAMES} come from vein, provide the others inside")
                 once.append({"S": m[1], "needs": needs})
             else:
                 need(not around, f"{at}: AppAround is written twice")
@@ -1610,7 +1610,7 @@ def app_layers(files):
         known = ("http.App", "sql.Db", *(o["S"] for o in once), *HOST)
         wrong = [n for n in around["needs"] if n not in known]
         need("http.App" in around["needs"], f"{around['at']}: AppAround needs http.App, the app that it wraps")
-        need(not wrong, f"{around['at']}: AppAround needs {', '.join(wrong)}: only http.App, sql.Db, your Once services and std.sys.{HOST_NAMES} come from vein")
+        need(not wrong, f"{around['at']}: AppAround needs {', '.join(wrong)}: only http.App, sql.Db, your Once services, std.tasks.Tasks and std.sys.{HOST_NAMES} come from vein")
     return once, around
 
 
@@ -2213,7 +2213,7 @@ def plan(spec, lock, files):
     mounts = [(r["table"], r["path"], r["S"], handler(r)) for r in users + resources] + [("own_" + snake(o["S"]), "/", o["S"], own_handler(o)) for o in own]
     asked = [n for needs in [o["needs"] for o in own] + [needs_of(hook["head"]) if hook else []] for n in needs]
     wrong = [n for n in asked if n not in ("sql.Db", "Caller", *shared_state, *HOST)]
-    need(not wrong, f"authenticate needs {', '.join(wrong)}: only sql.Db and std.sys.{HOST_NAMES} come from vein, provide the others inside")
+    need(not wrong, f"authenticate needs {', '.join(wrong)}: only sql.Db, std.tasks.Tasks and std.sys.{HOST_NAMES} come from vein, provide the others inside")
     system = sorted({n for n in asked if n in HOST})
     # What scene_send provides: a Once layer and AppAround use the host too, outside ApiLive.
     outside = sorted({n for x in once + [around] * bool(around) for n in x["needs"] if n in HOST} | set(system))
@@ -2248,7 +2248,7 @@ def plan(spec, lock, files):
     jobs = {name[4:].replace("_", "-"): (name, f) for (owner, name), f in functions.items() if not owner and name.startswith("job_")}
     background = functions.get(("", "background"))
     for name, f in [*jobs.values(), *[("background", background)] * bool(background)]:
-        wrong = [n for n in needs_of(f["head"]) if n not in ("sql.Db", "std.tasks.Tasks", *shared_state, *HOST)]
+        wrong = [n for n in needs_of(f["head"]) if n not in ("sql.Db", *shared_state, *HOST)]
         need(not wrong, f"{f['at']}: {name} needs {', '.join(wrong)}: only sql.Db, std.tasks.Tasks, your Once services and std.sys.{HOST_NAMES} come from vein, provide the others inside")
         need(not f["fails"], f"{f['at']}: {name} has nobody to fail to: handle the error inside")
         if name != "background":
@@ -2258,7 +2258,7 @@ def plan(spec, lock, files):
     # A worker cannot share Env: each request gets a copy of the variables.
     env, one = "std.sys.Env" in outside, f"vein_answer(pool, routes, mut req{', key' * auth})"
     out["gen/main.blood"] = HEAD + fill(
-        MAIN, with_env=f"provide {{ std.sys.Env.Fixed(vars.clone()) }} {{ {one} }}" if env else one, env_param=", vars: std.sys.EnvMap" * env, env_arg=", std.sys.Env.snapshot()" * env, config=" config: http.Config { max_body: MAX_BODY } " * says("MAX_BODY"), workers="WORKERS" if says("WORKERS") else "sql.pg.DEFAULT_MAX_SIZE", layers=per_request + "(key)" * auth, wrap=wrap, key_arg=", key" * auth, key_param=", key: str" * auth,
+        MAIN, fixed_env="std.sys.Env.Fixed(std.sys.Env.snapshot()), " * env, with_env=f"provide {{ std.sys.Env.Fixed(vars.clone()) }} {{ {one} }}" if env else one, env_param=", vars: std.sys.EnvMap" * env, env_arg=", std.sys.Env.snapshot()" * env, config=" config: http.Config { max_body: MAX_BODY } " * says("MAX_BODY"), workers="WORKERS" if says("WORKERS") else "sql.pg.DEFAULT_MAX_SIZE", layers=per_request + "(key)" * auth, wrap=wrap, key_arg=", key" * auth, key_param=", key: str" * auth,
         once="".join(f", {S}Once" for S in shared_state), needs=f" needs {{ {', '.join(n for n in held if n != 'std.sys.Env')} }}", fn_needs=f" needs {{ {', '.join(held)} }}",
         jobs=fill(MAIN_JOBS, once="".join(f", {S}Once" for S in shared_state), names=", ".join(jobs), arms="".join(f'                    "{word}" => {name}(rest),\n' for word, (name, _) in jobs.items())) * bool(jobs),
         background=f"                let beside = fork {{ vein_background(pool{', std.sys.Env.snapshot()' * ('std.sys.Env' in apart)}) }}\n                defer std.tasks.Task.join_ok<()>(move beside)\n" * bool(background),
@@ -2534,7 +2534,7 @@ def world_file(resources, roles, layers, system=(), hook=False, files=False, gen
     env = "std.sys.Env" in system
     services = lambda *more: ", ".join(dict.fromkeys([*more, *NET.split(", "), *(n for n in system if n != "std.sys.Env")]))
     tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources)
-    return HEAD + fill(WORLD, wrap=wrap, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * files), world=services("std.sys.Stdio", *["std.sys.Env"] * env), live=services("std.sys.Env", *["std.sys.Stdio"] * files), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
+    return HEAD + fill(WORLD, wrap=wrap, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * files), world=services("std.sys.Stdio", *["std.sys.Env"] * env).replace(", std.tasks.Tasks", ""), live=services("std.sys.Env", *["std.sys.Stdio"] * files), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
                        user=", user: i64 = 0" * (not hook), turn=SCENE_TRY if files else SCENE_TURN, migrate=SCENE_FILES * files + "        let _ = sql.migrate(migrations())?\n" * generated,
                        empty=f'        let _ = sql"TRUNCATE {", ".join(tables)} RESTART IDENTITY CASCADE".exec()?\n' * bool(tables),
                        users="".join(f"        let _ = scene_user(UserRole.{pascal(role)})?\n" for role in roles)) + WORLD_USERS * bool(roles) + WORLD_HOOK * hook + fill(WORLD_ENV, net=services()) * env + "".join(world_row(r, roles) for r in resources)
