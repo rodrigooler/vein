@@ -1,0 +1,226 @@
+namespace app
+//@use audit fields
+
+// The addresses a client wants its events at. queue_event writes one row for each in your transaction; the job webhooks-deliver signs and sends them.
+// WEBHOOK_ALLOWED_HOSTS lists the hosts, or is * for any public one.
+
+//@default
+/// t=<seconds>,v1=<hmac-sha256 of "seconds.body" with the secret of the address>
+const SIGNATURE_HEADER: str = "webhook-signature"
+
+//@default
+/// What a key needs to add an address; the other routes need webhooks.
+const WEBHOOK_SCOPES: str = "webhooks"
+
+//@default
+/// The person or thing an event is about, kept as a keyed digest so that its rows can be found and erased.
+fn event_subject(_data: std.json.Value) -> Option<str> { .None }
+
+@derive(sql.Row)
+struct WebhookRow { id: str, url: str, created_at: str }
+
+@derive(sql.Row)
+struct DeliveryRow { event_id: str, kind: str, endpoint: str, status: str, attempts: i64, last_error: Option<str>, created_at: str, delivered_at: Option<str>, next_at: Option<str> }
+
+fn webhook_down() -> Stop { Stop { status: 500, code: "internal_error" } }
+
+//@route POST /v1/webhooks Access { kind: "CreateWebhook", roles: "owner admin apiKey", scopes: WEBHOOK_SCOPES, sandbox: true }
+fn create_webhook(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let who = Caller.principal()
+    let body = json_object(req, "body_must_be_object")?
+    let url = allowed_url(read_str(body, "url") ?? "", std.sys.Env.var("WEBHOOK_ALLOWED_HOSTS") ?? "") ?? fail wrong("url_must_be_https_on_an_allowed_host")
+    let id = short_id("whk_") ?? fail webhook_down()
+    let secret = new_token("whsec_") ?? fail webhook_down()
+    provide { Transaction(broken_db()) } {
+        let sealed = seal_field(field_key(who.owner)?, "webhook_endpoints.secret", id, secret)?
+        let _ = stored(try sql"INSERT INTO webhook_endpoints (public_id, owner, environment, url, secret_enc) VALUES ($id, ${who.owner}, ${who.environment}, $url, $sealed)".exec())?
+        audit("webhook.create", "webhook:$id", obj([("id", text(id)), ("url", text(url))]))?
+    }
+    // Shown once: a receiver checks the signature with it.
+    reply(201, obj([("id", text(id)), ("url", text(url)), ("secret", text(secret))]))
+}
+
+//@route GET /v1/webhooks Access { kind: "ListWebhooks", roles: "owner admin apiKey", scopes: "webhooks", sandbox: true }
+fn list_webhooks() -> http.Response needs { sql.Db, Caller } fails { Stop } {
+    let who = Caller.principal()
+    let rows = stored(try sql"SELECT public_id AS id, url, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at FROM webhook_endpoints WHERE owner = ${who.owner} AND environment = ${who.environment} AND deleted_at IS NULL ORDER BY webhook_endpoints.id DESC".query_as<WebhookRow>())?
+    let out: Vec<std.json.Value> = []
+    for row in rows { out.push(obj([("id", text(row.id)), ("url", text(row.url)), ("created_at", text(row.created_at))])) }
+    reply(200, obj([("webhooks", json_list(out))]))
+}
+
+//@route GET /v1/webhooks/deliveries Access { kind: "ListWebhookDeliveries", roles: "owner admin apiKey", scopes: "webhooks", sandbox: true }
+/// Those of a removed endpoint stay listed: they explain events that never arrived.
+fn list_deliveries() -> http.Response needs { sql.Db, Caller } fails { Stop } {
+    let who = Caller.principal()
+    let rows = stored(try sql"SELECT d.event_id, d.event_type AS kind, e.public_id AS endpoint, d.status, d.attempts::bigint AS attempts, d.last_error, to_char(d.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at, to_char(d.delivered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS delivered_at, CASE WHEN d.status = 'pending' THEN to_char(d.next_attempt_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') END AS next_at FROM webhook_deliveries d JOIN webhook_endpoints e ON e.id = d.endpoint_id WHERE d.owner = ${who.owner} AND e.environment = ${who.environment} ORDER BY d.id DESC LIMIT 200".query_as<DeliveryRow>())?
+    let out: Vec<std.json.Value> = []
+    for row in rows {
+        out.push(obj([("event_id", text(row.event_id)), ("type", text(row.kind)), ("endpoint_id", text(row.endpoint)), ("status", text(row.status)), ("attempts", int(row.attempts)), ("last_error", maybe(row.last_error)), ("created_at", text(row.created_at)), ("delivered_at", maybe(row.delivered_at)), ("next_attempt_at", maybe(row.next_at))]))
+    }
+    reply(200, obj([("deliveries", json_list(out))]))
+}
+
+//@route POST /v1/webhooks/{id}/test Access { kind: "TestWebhook", roles: "owner admin apiKey", scopes: "webhooks", sandbox: true }
+/// Queued like any event, so the job signs it and checks the host again.
+fn test_webhook(id: str) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    at_most("webhook-test:${Caller.principal().owner}", 10, 60000)?
+    let event = short_id("evt_test_") ?? fail webhook_down()
+    provide { Transaction(broken_db()) } {
+        if queue_event(event, "webhook.test", obj([("webhook_id", text(id))]), id)? == 0 { fail Stop { status: 404, code: "not_found" } }
+        audit("webhook.test", "webhook:$id", .Null)?
+    }
+    reply(202, obj([("event_id", text(event))]))
+}
+
+/// One delivery for the endpoint, if it lives, or for each of the environment when it is empty. Call it inside the transaction of what it announces.
+fn queue_event(event: str, kind: str, data: std.json.Value, endpoint: str) -> i64 needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let who = Caller.principal()
+    let sandbox = who.environment == "test"
+    let members: Vec<(str, std.json.Value)> = [("id", text(event)), ("type", text(kind)), ("data", data.clone())]
+    if sandbox { members.push(("sandbox", yes_no(true))) }
+    let about: Option<str> = if event_subject(data) is .Some(value) { .Some(blind_index(value)?) } else { .None }
+    let payload = seal_field(field_key(who.owner)?, "webhook_deliveries.payload", event, obj(members).encode())?
+    stored(try sql"INSERT INTO webhook_deliveries (event_id, owner, endpoint_id, event_type, payload_enc, subject_document_bidx, request_id, sandbox) SELECT $event, ${who.owner}, e.id, $kind, $payload, $about, nullif(${who.request_id}, ''), $sandbox FROM webhook_endpoints e WHERE e.owner = ${who.owner} AND e.environment = ${who.environment} AND e.deleted_at IS NULL AND ($endpoint = '' OR e.public_id = $endpoint) ON CONFLICT (event_id, endpoint_id) DO NOTHING".exec())?
+}
+
+//@route DELETE /v1/webhooks/{id} Access { kind: "DeleteWebhook", roles: "owner admin apiKey", scopes: "webhooks", sandbox: true }
+fn remove_webhook(id: str) -> http.Response needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+    let who = Caller.principal()
+    provide { Transaction(broken_db()) } {
+        let gone = stored(try sql"UPDATE webhook_endpoints SET deleted_at = now() WHERE public_id = $id AND owner = ${who.owner} AND environment = ${who.environment} AND deleted_at IS NULL".exec())?
+        if gone == 0 { fail Stop { status: 404, code: "not_found" } }
+        let _ = stored(try sql"UPDATE webhook_deliveries SET status = 'failed', last_error = 'endpoint_deleted' WHERE status = 'pending' AND endpoint_id = (SELECT id FROM webhook_endpoints WHERE public_id = $id)".exec())?
+        audit("webhook.delete", "webhook:$id", .Null)?
+    }
+    http.Response.no_content()
+}
+
+/// SSRF guard: https on a host the operator listed, rebuilt from its parts the way a browser writes it.
+// shortcut: refuses what a browser repairs before the path (https:host, %2e or an accent in the host), relax it when a client needs one.
+fn allowed_url(raw: str, hosts: str) -> Option<str> {
+    let clean = std.text.replace(std.text.replace(std.text.replace(raw.trim(), "\t", ""), "\n", ""), "\r", "")
+    if clean.len() < 9 { return .None }
+    for i in 0u64..8 { if std.text.lower(std.text.from_scalar(clean.byte(i).to_u32())) != "https://"[i..i + 1] { return .None } }
+    let end = 8u64
+    while end < clean.len() && !is_one_byte("/\\?#", clean.byte(end)) { end = end + 1 }
+    let authority = std.text.lower(clean[8..end])
+    let colon = (try std.text.find(authority, ":")).ok() ?? authority.len()
+    let host = authority[0..colon].clone()
+    if colon + 1 < authority.len() {
+        let port = authority[colon + 1..authority.len()].clone()
+        if !made_of(port, "0123456789") || (try std.num.parse_i64(port)).ok() != .Some(443) { return .None }
+    }
+    let listed = false
+    for one in hosts.split(",") { if !host.is_empty() && (std.text.lower(one.trim()) == host || (one.trim() == "*" && made_of(host, "abcdefghijklmnopqrstuvwxyz0123456789.-"))) { listed = true } }
+    if !listed { return .None }
+    let hash = (try std.text.find_from(clean, "#", end)).ok() ?? clean.len()
+    let asked = (try std.text.find_from(clean, "?", end)).ok() ?? hash
+    let path_end = std.num.min(asked, hash)
+    let path = clean[end..path_end].clone()
+    let out = "https://$host${web_path(std.text.replace(path, "\\", "/"))}"
+    if path_end < hash { out.push("?${web_escaped(clean[path_end + 1..hash], " \"#<>'")}") }
+    if hash < clean.len() { out.push("#${web_escaped(clean[hash + 1..clean.len()], " \"<>`")}") }
+    .Some(out)
+}
+
+/// A path without its dot segments.
+fn web_path(path: str) -> str {
+    let kept: Vec<str> = []
+    let parts: Vec<str> = []
+    for part in path.split("/") { parts.push(part.clone()) }
+    for i in 1u64..parts.len() {
+        let word = std.text.replace(std.text.lower(parts[i]), "%2e", ".")
+        let last = i + 1 == parts.len()
+        if word == ".." { let _ = (try kept.pop()).ok() } else if word != "." { kept.push(web_escaped(parts[i], " \"#<>?^`{}")); continue }
+        if last { kept.push("") }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+test "a webhook goes only to a listed host" {
+    let hosts = "hooks.example.com, Other.example.com"
+    assert allowed_url(" HTTPS://Hooks.Example.com:443/a/../b c?q='é#x`", hosts) == .Some("https://hooks.example.com/b%20c?q=%27%C3%A9#x%60")
+    assert allowed_url("https://other.example.com", hosts) == .Some("https://other.example.com/")
+    for bad in ["", "https://", "http://hooks.example.com/", "https://hooks.example.com:8443/", "https://u@hooks.example.com/", "https://hooks.example.com@evil.com/", "https://evil.com/hooks.example.com", "https://hooks.example.com.evil.com/", "https://evil.com\\@hooks.example.com/", "https://hooks.example.com:443@evil.com/"] { assert allowed_url(bad, hosts).is_none() }
+    assert allowed_url("https://hooks.example.com/", "").is_none() && allowed_url("https://any.example.org/x", "*").is_some() && allowed_url("https://a@b/", "*").is_none()
+}
+
+// ---- the job
+
+@derive(sql.Row)
+struct DueHook { id: i64, owner: str, endpoint: str, url: str, secret: str, secret_enc: str, payload_enc: str, event_id: str, attempts: i64, request_id: str }
+
+struct HookCall { id: i64, attempts: i64, url: str, signature: str, body: str, request_id: str }
+
+/// Sends due webhooks. Run it every minute; overlapping runs are safe, a claimed row is leased for 5 minutes.
+/// DATABASE_URL is a login that sees every account, as for every job.
+pub fn job_webhooks_deliver(args: Vec<str>) -> u8 needs { sql.Db, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    if !keys_ready() { return 1 }
+    let _ = args
+    let claimed = try sql"UPDATE webhook_deliveries d SET next_attempt_at = now() + interval '5 minutes' FROM webhook_endpoints e WHERE d.id IN (SELECT d2.id FROM webhook_deliveries d2 JOIN webhook_endpoints e2 ON e2.id = d2.endpoint_id AND e2.deleted_at IS NULL WHERE d2.status = 'pending' AND d2.next_attempt_at <= now() ORDER BY d2.next_attempt_at LIMIT 100 FOR UPDATE OF d2 SKIP LOCKED) AND e.id = d.endpoint_id RETURNING d.id AS id, d.owner AS owner, e.public_id AS endpoint, e.url AS url, coalesce(e.secret, '') AS secret, coalesce(e.secret_enc, '') AS secret_enc, coalesce(d.payload_enc, '') AS payload_enc, d.event_id AS event_id, d.attempts::bigint AS attempts, coalesce(d.request_id, '') AS request_id".query_as<DueHook>()
+    let due = claimed.ok() ?? { log_line("error", "webhook_claim_failed", "", []); return 1 }
+    let hosts = std.sys.Env.var("WEBHOOK_ALLOWED_HOSTS") ?? ""
+    let calls: Vec<HookCall> = []
+    let wrong = false
+    for row in due {
+        match hook_call(row) {
+            .Ok(call) => calls.push(call),
+            .Err(reason) => { if !hook_done(row.id, row.attempts, .Some(reason)) { wrong = true } },
+        }
+    }
+    // Ten at a time: a hundred slow receivers end before the lease does.
+    let local = is_dev()
+    let ends = std.tasks.par_map_dynamic(calls, 1, { call => send_hook(call, hosts, local) })
+    let sent: i64 = 0
+    for i in 0..calls.len() {
+        if ends[i].is_none() { sent = sent + 1 }
+        if !hook_done(calls[i].id, calls[i].attempts, ends[i]) { wrong = true }
+    }
+    say(obj([("delivered", int(sent)), ("failed", int(calls.len().to_i64() - sent))]))
+    if wrong { 1 } else { 0 }
+}
+
+fn hook_call(row: DueHook) -> Result<HookCall, str> needs { sql.Db, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let body = open_field(row.owner, "webhook_deliveries.payload", row.event_id, row.payload_enc) ?? {
+        log_line("error", "webhook_payload_decrypt_failed", row.request_id, [owner_ref(row.owner)])
+        return .Err("decrypt_failed")
+    }
+    let secret = if row.secret_enc.is_empty() { row.secret.clone() } else {
+        open_field(row.owner, "webhook_endpoints.secret", row.endpoint, row.secret_enc) ?? {
+            log_line("error", "webhook_secret_decrypt_failed", row.request_id, [owner_ref(row.owner)])
+            return .Err("decrypt_failed")
+        }
+    }
+    if secret.is_empty() {
+        log_line("error", "webhook_secret_missing", row.request_id, [owner_ref(row.owner)])
+        return .Err("secret_missing")
+    }
+    let at = wall_ms() / 1000
+    .Ok(HookCall { id: row.id, attempts: row.attempts, url: row.url.clone(), signature: hook_signature(secret, at, body), body, request_id: row.request_id.clone() })
+}
+
+/// Stripe-style, so a receiver refuses a replay older than a few minutes.
+fn hook_signature(secret: str, at: i64, body: str) -> str { "t=$at,v1=${mac_hex(secret, "$at.$body")}" }
+
+/// None: delivered. A receiver drops a repeated event id: a timeout after delivery means a resend.
+fn send_hook(call: HookCall, hosts: str, local: bool) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    // The list may have shrunk since the endpoint was created.
+    let url = allowed_url(call.url, hosts) ?? return .Some("host_not_allowed")
+    let headers: Vec<(str, str)> = [("$SIGNATURE_HEADER", call.signature.clone())]
+    if !call.request_id.is_empty() { headers.push(("x-request-id", call.request_id.clone())) }
+    let got = fetched(url, headers, .Some(call.body.clone()), local, 10000) ?? return .Some("network_error")
+    if got.status >= 200 && got.status < 300 { .None } else { .Some("http_${got.status}") }
+}
+
+fn hook_done(id: i64, before: i64, error: Option<str>) -> bool needs { sql.Db, std.sys.Random, std.sys.Stdio } {
+    let wait = retry_after(before)
+    let status = if error.is_none() { "delivered" } else if wait.is_none() { "failed" } else { "pending" }
+    let kept = try sql"UPDATE webhook_deliveries SET attempts = attempts + 1, status = $status, last_error = coalesce($error::text, last_error), delivered_at = CASE WHEN $status = 'delivered' THEN now() ELSE delivered_at END, next_attempt_at = CASE WHEN $status = 'pending' THEN now() + make_interval(secs => ${wait ?? 0}::bigint) ELSE next_attempt_at END WHERE id = $id".exec()
+    if kept.is_err() { log_line("error", "webhook_result_not_saved", "", [("id", int(id))]) }
+    kept.is_ok()
+}
+
+test "a delivery is signed with its time" {
+    assert hook_signature("s", 5, "{}").starts_with("t=5,v1=")
+}
