@@ -1,0 +1,133 @@
+namespace app
+//@use kit
+
+// Who calls: an account, one of its people or a key of it, and what the line of a route asks of them.
+
+//@default
+/// The people of an account hold one of these. "owner" and "admin" manage the others; name the rest as you like.
+const ROLES: str = "owner admin member"
+
+//@default
+/// The roles that see only a refusal until their second factor is on, such as "owner admin".
+const TOTP_REQUIRED: str = ""
+
+pub struct Principal {
+    id: i64,
+    db: Vec<(str, str)>,
+    owner: str,
+    actor: str,
+    environment: str,
+    ip: str,
+    request_id: str,
+    route: str,
+    role: str,
+}
+
+/// What the line of a route asks. roles: who may call, apiKey included. scopes: what a key needs, console_only or none.
+struct Access { kind: str, roles: str, scopes: str, public: bool = false, unenrolled: bool = false, sandbox: bool = false }
+
+/// Who called. role is apiKey for everyone without a console session, csrf the token a session must echo.
+struct Who { owner: str, actor: str, role: str, csrf: str, enrolled: bool, key: Option<KeyRow> }
+
+//@default
+struct KeyRow { environment: str, key_prefix: str }
+
+//@default
+pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db, Limits, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let route = route_of(req).1
+    if route.public { return .Ok(principal(req, route.kind, "anonymous", "anonymous", "apiKey", "live", [])) }
+    let who = match identify(req) {
+        .Ok(found) => found,
+        .Err(refused) => return .Err(refused),
+    }
+    if admit(req, route, who) is .Some(refused) { return .Err(refused) }
+    .Ok(principal(req, route.kind, who.owner, who.actor, who.role, environment_of(who), tenant(who.owner)))
+}
+
+//@default
+/// A key wins over a session.
+fn identify(req: http.Request) -> Result<Who, http.Response> needs { sql.Db, std.sys.Env } {
+    let found = if presented_key(req) is .Some(key) { by_key(key) } else { by_session(req) }
+    match found {
+        .Ok(.Some(who)) => .Ok(who),
+        .Ok(.None) => .Err(failure(401, "unauthorized")),
+        .Err(refused) => .Err(refused),
+    }
+}
+
+//@default
+/// None: nobody has this key. The module keys answers it.
+fn by_key(_key: str) -> Result<Option<Who>, http.Response> needs { sql.Db } { .Ok(.None) }
+
+//@default
+/// None: no session. The module login answers it.
+fn by_session(_req: http.Request) -> Result<Option<Who>, http.Response> needs { sql.Db } { .Ok(.None) }
+
+//@default
+fn admit_key(_req: http.Request, _route: Access, _row: KeyRow) -> Option<http.Response> needs { sql.Db, Limits, std.sys.Clock, std.sys.Stdio } { .None }
+
+fn environment_of(who: Who) -> str { if who.key is .Some(row) { row.environment.clone() } else { "live" } }
+
+fn principal(req: http.Request, route: str, owner: str, actor: str, role: str, environment: str, move db: Vec<(str, str)>) -> Principal needs { std.sys.Env } {
+    Principal {
+        id: 0, db, owner: owner.clone(), actor: actor.clone(), environment: environment.clone(),
+        ip: caller_ip(req), request_id: request_id_of(req), route: route.clone(), role: role.clone(),
+    }
+}
+
+//@default
+fn caller_ip(req: http.Request) -> str needs { std.sys.Env } { client_ip(req) }
+
+//@default
+/// The id in the logs and the audit trail: what a proxy sent, when it looks like an id.
+fn request_id_of(req: http.Request) -> str {
+    let sent = req.header("x-request-id") ?? ""
+    if sent.len() <= 64 && made_of(std.text.lower(sent), "abcdefghijklmnopqrstuvwxyz0123456789-_") { sent } else { "" }
+}
+
+//@default
+/// The settings of every statement of a request: policies show the tenant role only the rows of app.tenant_id.
+fn tenant(owner: str) -> Vec<(str, str)> { [("role", "vein_tenant"), ("app.tenant_id", owner.clone())] }
+
+/// Every gate between a known caller and the route. None lets it through.
+fn admit(req: http.Request, route: Access, who: Who) -> Option<http.Response> needs { sql.Db, Limits, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let testing = environment_of(who) == "test"
+    let mutating = req.method() != http.Method.Get && req.method() != http.Method.Head && req.method() != http.Method.Options
+    if !who.csrf.is_empty() && mutating && !same_secret(req.header("x-csrf-token") ?? "", who.csrf) { return .Some(failure(403, "csrf_failed")) }
+    let must_enroll = !who.enrolled && has_word(TOTP_REQUIRED, who.role)
+    if must_enroll && route.kind != "NotFound" && !route.public && !route.unenrolled { return .Some(failure(403, "two_factor_required")) }
+    if testing && !route.sandbox {
+        if who.key is .Some(row) { log_line("warn", "sandbox_route_unavailable", request_id_of(req), [("route", text(route.kind)), ("key_prefix", text(row.key_prefix)), ("account_id", text(account_of(who.owner)))]) }
+        return .Some(failure(403, "sandbox_route_unavailable"))
+    }
+    if route.kind == "NotFound" { return .Some(failure(404, "not_found")) }
+    if !route.public && !has_word(route.roles, who.role) {
+        log_line("warn", "route_forbidden", request_id_of(req), [("route", text(route.kind)), ("actor", text(who.role))])
+        return .Some(failure(403, "forbidden"))
+    }
+    if who.key is .Some(row) { return admit_key(req, route, row) }
+    .None
+}
+
+fn nobody(owner: str, actor: str) -> Who { Who { owner: owner.clone(), actor: actor.clone(), role: "apiKey", csrf: "", enrolled: true, key: .None } }
+
+fn presented_key(req: http.Request) -> Option<str> {
+    let own = (req.header("x-api-key") ?? "").trim()
+    if !own.is_empty() { return .Some(own) }
+    let sent = (req.header("authorization") ?? "").trim()
+    if sent.is_empty() { return .None }
+    if sent.starts_with("Bearer ") || sent.starts_with("ApiKey ") { return .Some(sent[7..].trim()) }
+    .Some(sent)
+}
+
+//@default
+/// The path of the route as its line writes it, and what that line asks. A route of a table has no line: any person of the account.
+fn route_of(req: http.Request) -> (str, Access) { declared_route(req) ?? ("/*", Access { kind: "Other", roles: "${ROLES}", scopes: "console_only" }) }
+
+fn account_of(owner: str) -> str { if owner.starts_with("account:") { owner["account:".len()..].clone() } else { owner.clone() } }
+
+/// A user the request proved by a password or a token, acting for its account from the same address.
+fn as_user(owner: str, user_id: str) -> Principal needs { Caller } { Principal { owner: owner.clone(), actor: "user:$user_id", environment: "live", ..Caller.principal() } }
+
+/// Who a job acts for: no request, no account signed in.
+fn worker_caller(owner: str) -> Principal { Principal { id: 0, db: [], owner: owner.clone(), actor: "worker", environment: "live", ip: "", request_id: "", route: "", role: "" } }

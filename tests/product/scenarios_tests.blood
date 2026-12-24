@@ -5,11 +5,17 @@ fn sent(path: str, body: str) -> str needs { TestWorld } {
     "${got.status} ${got.body}"
 }
 
+fn seen(path: str) -> str needs { TestWorld } {
+    let got = TestCall { method: "GET", path: path.clone(), body: "" }.answer()
+    "${got.status} ${got.body}"
+}
+
 test "a body is checked and a refusal has one form" {
     provide { Fresh } {
         assert sent("/v1/hello?limit=7", "{\"name\":\" Ana \"}") == "200 {\"hello\":\"Ana\",\"limit\":7}"
         assert sent("/v1/hello", "{\"name\":\"\"}") == "400 {\"error\":\"name_required\"}"
         assert sent("/v1/hello", "[1]") == "400 {\"error\":\"invalid_request\"}"
         assert sent("/v1/hello?limit=0", "{\"name\":\"Ana\"}") == "400 {\"error\":\"invalid_request\"}"
+        assert seen("/v1/me") == "401 {\"error\":\"unauthorized\"}"
     }
 }
