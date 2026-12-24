@@ -1,0 +1,12 @@
+namespace app
+
+// An app of ready parts: what it switches on, what it replaces, and one route of its own.
+//@use kit
+
+//@public POST /v1/hello
+fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.sys.Env } fails { Stop } {
+    at_most("hello:${client_ip(req)}", 20, 60000)?
+    need_json_type(req)?
+    let name = bounded_text(json_object(req, "invalid_request")?, "name", 20) ?? fail wrong("name_required")
+    reply(200, obj([("hello", text(name)), ("limit", int(page_limit(req, 50, 100) ?? fail bad_request()))]))
+}

@@ -9,6 +9,8 @@ A REST API in Blood (pre-alpha). You write tables, business rules and what must 
 | `scenarios_tests.blood` | what must happen, over the real API and PostgreSQL |
 | your own routes, `migrations/*.sql`, `authenticate` | only what tables and rules cannot say: [llms/api.md](llms/api.md), By hand |
 
+Login, API keys, e-mail, webhooks, rate limits, audit and the like are ready parts that one line switches on: [llms/modules.md](llms/modules.md). Look there before you write one.
+
 Run `vein check` after each change: it generates, typechecks, sends every request of the tests to the real API on a throwaway PostgreSQL database, then starts the server. Done means it passes: checking again with a server of your own and curl finds nothing new.
 `gen/` is generated and not in git: read it, never edit it. Commit `vein.lock`, never edit it.
 

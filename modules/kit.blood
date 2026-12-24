@@ -1,0 +1,520 @@
+namespace app
+
+// JSON answers and refusals, checked bodies, rate limits, HTTP calls to the outside, client addresses.
+
+/// A refusal: its status, the code of the body {"error": code}, and the seconds to wait when it is a limit.
+pub struct Stop { status: u16, code: str, wait: i64 = 0 }
+
+//@default
+/// The body of every refusal. The code is for programs: never a sentence, never what the database said.
+fn failure(status: u16, code: str) -> http.Response { reply(status, member("error", text(code))) }
+
+fn reply(status: u16, body: std.json.Value) -> http.Response { reply_raw(status, body.encode()) }
+
+fn reply_raw(status: u16, move json: str) -> http.Response { http.Response.text(status, json).with_content_type("application/json;charset=utf-8") }
+
+fn too_many(wait: i64, code: str) -> http.Response { failure(429, code).with_header("retry-after", "$wait") }
+
+//@default
+fn refusal(why: Stop) -> http.Response { if why.wait > 0 { too_many(why.wait, why.code) } else { failure(why.status, why.code) } }
+
+fn at_most(key: str, times: i64, window_ms: i64) needs { Limits, std.sys.Clock } fails { Stop } {
+    let wait = Limits.hit(key, times, window_ms, now_ms())
+    if wait > 0 { fail Stop { status: 429, code: "rate_limited", wait } }
+}
+
+fn answer(move done: Result<http.Response, Stop>) -> http.Response {
+    match done {
+        .Ok(res) => res,
+        .Err(stop) => refusal(stop),
+    }
+}
+
+/// A failed statement: 500. Its text stays out of the answer.
+fn stored<T>(move done: Result<T, sql.Error>) -> T fails { Stop } { done.ok() ?? fail broken_db() }
+
+fn broken_db() -> Stop { Stop { status: 500, code: "internal_error" } }
+
+fn bad_request() -> Stop { Stop { status: 400, code: "invalid_request" } }
+
+fn forbidden() -> Stop { Stop { status: 403, code: "forbidden" } }
+
+fn conflict(code: str) -> Stop { Stop { status: 409, code: code.clone() } }
+
+fn wrong(code: str) -> Stop { Stop { status: 400, code: code.clone() } }
+
+// ---- JSON to write ----
+
+fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+fn int(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+fn maybe(value: Option<str>) -> std.json.Value { if value is .Some(found) { text(found) } else { .Null } }
+
+fn yes_no(value: bool) -> std.json.Value { .Bool { value } }
+
+fn member(name: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(name, value)
+    out.finish()
+}
+
+fn obj(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for pair in members { out.push(pair.0, pair.1.clone()) }
+    out.finish()
+}
+
+fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for item in items { std.buf.push(mut out, item.clone()) }
+    .List { items: out }
+}
+
+fn text_list(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items { out.push(text(item)) }
+    json_list(out)
+}
+
+// ---- what a request holds ----
+
+/// The body, or None when it is not JSON or holds an escaped NUL, which PostgreSQL refuses.
+fn body_json(req: http.Request) -> Option<std.json.Value> {
+    let body = (try std.text.from_utf8_slice(req.body_bytes())).ok() ?? return .None
+    if escapes_nul(body) { return .None }
+    (try std.json.Value.parse(body)).ok()
+}
+
+fn json_of(raw: str) -> Option<std.json.Value> { (try std.json.Value.parse(raw)).ok() }
+
+fn escapes_nul(body: str) -> bool {
+    let i = 0u64
+    while i < body.len() {
+        if body.byte(i) != 92u8 { i = i + 1; continue }
+        if body.matches_at(i + 1, "u0000") { return true }
+        i = i + 2
+    }
+    false
+}
+
+fn json_object(req: http.Request, code: str) -> std.json.Value fails { Stop } {
+    let body = body_json(req) ?? fail Stop { status: 400, code: code.clone() }
+    if !body.is_object() { fail Stop { status: 400, code: code.clone() } }
+    body
+}
+
+fn need_json_type(req: http.Request) fails { Stop } {
+    let kind = std.text.lower(req.header("content-type") ?? "")
+    if !kind.starts_with("application/json") { fail Stop { status: 415, code: "json_required" } }
+}
+
+/// The member, or null.
+fn value_of(from: std.json.Value, key: str) -> std.json.Value {
+    let found = from.get_view(key) ?? return .Null
+    found.to_owned()
+}
+
+fn keys_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+fn list_of(from: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = from.get_view(key) ?? return out
+    if found is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+fn read_str(from: std.json.Value, key: str) -> Option<str> {
+    let found = from.get_view(key) ?? return .None
+    found.as_str()
+}
+
+/// Trimmed text of 1 to max code points without NUL.
+fn bounded_text(from: std.json.Value, key: str, max: u64) -> Option<str> {
+    let raw = read_str(from, key) ?? return .None
+    let value = raw.trim()
+    if value.is_empty() || value.char_count() > max || value.contains("\0") { return .None }
+    .Some(value)
+}
+
+/// A whole number from 1 to max; 2.0 counts, as in JavaScript.
+fn int_up_to(from: std.json.Value, key: str, max: i64) -> Option<i64> {
+    let found = from.get_view(key) ?? return .None
+    let n = whole(found, max) ?? return .None
+    if n < 1 { return .None }
+    .Some(n)
+}
+
+/// A whole number from 0 to max.
+fn whole(value: std.json.Value, max: i64) -> Option<i64> {
+    let n = number(value) ?? return .None
+    if n < 0.0 || n > max.to_f64() || std.f64.trunc(n) != n { return .None }
+    .Some(n.to_i64())
+}
+
+fn number(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value } => (try std.num.parse_f64(value.text)).ok(),
+        _ => .None,
+    }
+}
+
+fn is_email(raw: str) -> bool {
+    let value = std.text.lower(raw)
+    let at = (try value.rfind("@")).ok() ?? return false
+    if value.len() > 254 || at < 1 || at > 64 { return false }
+    let local = value[0..at].clone()
+    let domain = value[at + 1..].clone()
+    for atom in local.split(".") { if atom.is_empty() || !only_bytes(atom, "!#$$%&'*+/=?^_`{|}~-") { return false } }
+    let labels = domain.split(".")
+    for label in labels { if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") || !only_bytes(label, "-") { return false } }
+    labels.len() >= 2
+}
+
+/// Lowercase letters, digits and these.
+fn only_bytes(value: str, others: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) { continue }
+        let known = false
+        for j in 0..others.len() { if others.byte(j) == b { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+/// The length JavaScript gives: a character outside the basic plane counts twice.
+fn js_len(value: str) -> u64 {
+    let n = value.char_count()
+    for i in 0..value.len() { if value.byte(i) >= 240u8 { n = n + 1 } }
+    n
+}
+
+fn made_of(value: str, letters: str) -> bool {
+    for i in 0..value.len() { if value.byte(i) > 127u8 || !letters.contains(value[i..i + 1]) { return false } }
+    true
+}
+
+fn has_word(words: str, word: str) -> bool {
+    for one in words.split(" ") { if one == word { return true } }
+    false
+}
+
+fn is_one_of(words: str, value: str) -> bool { !value.contains(" ") && has_word(words, value) }
+
+/// The first value of a query parameter, decoded.
+fn query_value(req: http.Request, name: str) -> Option<str> {
+    let raw = std.text.from_utf8_lossy(req.query())
+    for pair in raw.split("&") {
+        let parts = pair.splitn("=", 2)
+        if decoded(parts[0]) == name { return .Some(if parts.len() > 1 { decoded(parts[1]) } else { "" }) }
+    }
+    .None
+}
+
+fn decoded(raw: str) -> str {
+    let out = ""
+    if (try std.url.decode_component(raw, mut out)).is_err() { return raw.clone() }
+    out
+}
+
+/// limit in the query, a whole number from 1 to max, or the default when it is not there.
+fn page_limit(req: http.Request, default: i64, max: i64) -> Option<i64> {
+    let raw = query_value(req, "limit") ?? return .Some(default)
+    let n = whole(.Number { value: std.json.Number { text: raw.trim() } }, max) ?? return .None
+    if n < 1 { .None } else { .Some(n) }
+}
+
+fn method_name(req: http.Request) -> str {
+    match req.method() {
+        .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Delete => "DELETE",
+        .Patch => "PATCH", .Options => "OPTIONS", .Connect => "CONNECT", .Trace => "TRACE", .Query => "QUERY",
+    }
+}
+
+// ---- time, secrets, environment, log ----
+
+fn is_dev() -> bool needs { std.sys.Env } {
+    let name = std.sys.Env.var("APP_ENV") ?? ""
+    name == "development" || name == "test"
+}
+
+fn trimmed_env(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
+
+fn is_set(name: str) -> bool needs { std.sys.Env } { !trimmed_env(name).is_empty() }
+
+/// The date. now_ms only measures: it starts at the boot of the machine.
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000000).to_i64() }
+
+/// The same instant as YYYY-MM-DDTHH:MM:SS.mmmZ.
+fn iso_of(raw: str) -> Option<str> { .Some(iso_at(ms_of(raw) ?? return .None)) }
+
+/// Milliseconds since 1970 of an ISO date a browser would read, in the years 0001 to 9999.
+/// shortcut: ISO 8601 only, not the free text Date.parse also reads; a time without a zone is UTC, as on our servers.
+fn ms_of(raw: str) -> Option<i64> {
+    let value = raw.trim()
+    if value.len() < 10 { return .None }
+    for i in 0..value.len() { if value.byte(i) > 127u8 { return .None } }
+    let year = (try std.num.parse_i64(value[0..4])).ok() ?? return .None
+    let day = value[4..10].clone()
+    let time = if value.len() == 10 { "T00:00:00Z" } else { value[10..].clone() }
+    if time.len() < 6 { return .None }
+    // Seconds may be left out, and so may the zone.
+    if time.len() == 6 || time.byte(6) != 58u8 { time = "${time[0..6]}:00${time[6..]}" }
+    let clock = time[1..].clone()
+    if !clock.ends_with("Z") && !clock.contains("+") && !clock.contains("-") { time = "${time}Z" }
+    // The std clock ends in 2262: read a year of the same calendar, 400 years apart, and move the days.
+    let near = 1800 + (year + 600) % 400
+    let read = (try std.time.parse_rfc3339("$near$day$time")).ok() ?? return .None
+    let ms = read.ns / 1000000 + (year - near) / 400 * 146097 * 86400000
+    if ms < -62135596800000 || ms > 253402300799999 { return .None }
+    .Some(ms)
+}
+
+fn iso_at(ms: i64) -> str {
+    let day = (if ms < 0 { ms - 86399999 } else { ms }) / 86400000
+    let rest = ms - day * 86400000
+    let milli = rest % 1000
+    "${std.time.format_date(std.time.civil_from_days(day))}T${two(rest / 3600000)}:${two(rest / 60000 % 60)}:${two(rest / 1000 % 60)}.${if milli < 100 { "0" } else { "" }}${two(milli)}Z"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn short_id(prefix: str) -> Option<str> needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(8)).ok() ?? return .None
+    .Some("$prefix${std.enc.hex_str(bytes)}")
+}
+
+fn new_token(prefix: str) -> Option<str> needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(32)).ok() ?? return .None
+    .Some("$prefix${std.enc.hex_str(bytes)}")
+}
+
+fn is_token(value: str, prefix: str) -> bool {
+    let rest = (try value.strip_prefix(prefix)).ok() ?? return false
+    rest.len() == 64 && std.enc.is_lower_hex(rest)
+}
+
+fn sha_hex(value: str) -> str { std.enc.hex_32(std.crypto.sha256(value)) }
+
+fn mac_hex(key: [u8], value: str) -> str { std.enc.hex_32(std.crypto.hmac_sha256(key, value)) }
+
+fn same_secret(a: str, b: str) -> bool { std.crypto.ct_eq(std.crypto.sha256(a), std.crypto.sha256(b)) }
+
+fn log_line(level: str, event: str, id: str, facts: Vec<(str, std.json.Value)>) needs { std.sys.Stdio } {
+    let line = std.json.object()
+    line.push("level", text(level))
+    line.push("event", text(event))
+    line.push("request_id", text(id))
+    for fact in facts { line.push(fact.0, fact.1.clone()) }
+    std.sys.Stdio.eprintln(line.finish().encode())
+}
+
+// ---- limits ----
+
+/// How often a key was used lately.
+/// shortcut: in this process only, so each replica counts alone; move to PostgreSQL when running more than one.
+pub shareable service Limits {
+    /// Counts one hit. 0 when it fits the window, else the seconds to wait.
+    fn hit(key: str, limit: i64, window_ms: i64, now_ms: i64) -> i64
+    /// Gives back one hit of the open window.
+    fn undo(key: str)
+}
+
+pub layer LimitsOnce: Limits needs { std.sys.Random } {
+    // Keyed hashing: the keys hold client addresses, which an attacker picks.
+    let windows: std.sync.Mutex<std.SecureMap<str, Window>> = new_windows()
+
+    fn hit(key: str, limit: i64, window_ms: i64, now_ms: i64) -> i64 {
+        windows.with { mut all =>
+            if all.len() > 10000 { drop_expired(mut all, now_ms) }
+            let old = all.get_cloned_str(key) ?? Window { start: now_ms, count: 0, ms: window_ms }
+            let open = if now_ms - old.start >= window_ms { Window { start: now_ms, count: 0, ms: window_ms } } else { old }
+            let used = Window { count: open.count + 1, ..open }
+            let wait = if used.count <= limit { 0 } else { std.num.max((used.start + window_ms - now_ms + 999) / 1000, 1) }
+            all.insert(key.clone(), used)
+            wait
+        }
+    }
+
+    fn undo(key: str) {
+        windows.with { mut all =>
+            let old = all.get_cloned_str(key) ?? return
+            if old.count > 0 { all.insert(key.clone(), Window { count: old.count - 1, ..old }) }
+        }
+    }
+}
+
+struct Window { start: i64, count: i64, ms: i64 }
+
+fn new_windows() -> std.sync.Mutex<std.SecureMap<str, Window>> needs { std.sys.Random } {
+    std.sync.Mutex.new(std.SecureMap.with_key(std.crypto.SipKey.random() ?? std.crypto.SipKey.from_bytes([7u8; 16])))
+}
+
+fn drop_expired(mut all: std.SecureMap<str, Window>, now_ms: i64) {
+    for key in all.keys() {
+        let seen = all.get_cloned_str(key) ?? continue
+        if now_ms - seen.start >= seen.ms { let _ = all.remove(key) }
+    }
+}
+
+test "a limit counts, gives back and starts again" {
+    provide { std.sys.Random.Live, LimitsOnce } {
+        assert Limits.hit("a", 2, 1000, 0) == 0 && Limits.hit("a", 2, 1000, 1) == 0 && Limits.hit("a", 2, 1000, 2) == 1 && Limits.hit("b", 2, 1000, 2) == 0
+        Limits.undo("a")
+        Limits.undo("a")
+        assert Limits.hit("a", 2, 1000, 3) == 0 && Limits.hit("a", 2, 1000, 4) == 1 && Limits.hit("a", 2, 1000, 1000) == 0
+    }
+}
+
+// ---- other servers ----
+
+struct Fetched { status: i64, body: str }
+
+/// The sources outside this server. None is a source that did not answer.
+pub service Web {
+    fn get(url: str, headers: Vec<(str, str)>) -> Option<Fetched>
+    fn post(url: str, headers: Vec<(str, str)>, body: str) -> Option<Fetched>
+}
+
+/// Cleartext and private addresses are for the local provider mock only.
+pub layer WebOutside: Web needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn get(url: str, headers: Vec<(str, str)>) -> Option<Fetched> { fetched(url, headers, .None, is_dev(), 15000) }
+    fn post(url: str, headers: Vec<(str, str)>, body: str) -> Option<Fetched> { fetched(url, headers, .Some(body.clone()), is_dev(), 15000) }
+}
+
+fn fetched(url: str, headers: Vec<(str, str)>, body: Option<str>, local: bool, limit_ms: u64) -> Option<Fetched> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let options = http.RequestOptions { headers: headers.clone(), timeout: .Some(http.ClientTimeout { connect_ms: 5000, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms }), max_response_bytes: .Some(4000000) }
+    let done = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: local, allow_private_ips: local }) } {
+        match body {
+            .Some(data) => (try http.Client.post(url, http.ClientBody.Json { data: data.clone() }, options)).ok(),
+            .None => (try http.Client.get(url, options)).ok(),
+        }
+    }
+    let res = done ?? return .None
+    let answer = (try res.text()).ok() ?? return .None
+    .Some(Fetched { status: res.status.to_i64(), body: answer })
+}
+
+// ---- addresses ----
+
+/// 4 or 16 bytes; an IPv4 address mapped into IPv6 counts as IPv4.
+struct Block { bytes: Vec<u8>, prefix: u64 }
+
+/// An empty list lets every address in; an entry that does not parse lets nobody in.
+fn ip_allowed(list: str, ip: str) -> bool {
+    let any = false
+    for entry in list.split(" ") {
+        if entry.is_empty() { continue }
+        any = true
+        if block_of(entry) is .Some(block) { if block_holds(block, ip) { return true } }
+    }
+    !any
+}
+
+fn block_holds(block: Block, ip: str) -> bool {
+    let bytes = address_of(ip) ?? return false
+    if bytes.len() != block.bytes.len() { return false }
+    for i in 0..bytes.len() {
+        let kept = if block.prefix >= (i + 1) * 8 { 8u64 } else if block.prefix <= i * 8 { 0u64 } else { block.prefix - i * 8 }
+        let shift = 8 - kept
+        if bytes[i].to_u64() >> shift != block.bytes[i].to_u64() >> shift { return false }
+    }
+    true
+}
+
+fn block_of(raw: str) -> Option<Block> {
+    let value = raw.trim()
+    let parts = value.split("/")
+    if parts.len() > 2 { return .None }
+    let bytes = address_of(parts[0]) ?? return .None
+    let bits = bytes.len() * 8
+    if parts.len() == 1 { return .Some(Block { bytes, prefix: bits }) }
+    if parts[1].is_empty() || parts[1].len() > 3 { return .None }
+    let prefix = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    if prefix > bits { return .None }
+    .Some(Block { bytes, prefix })
+}
+
+fn address_of(raw: str) -> Option<Vec<u8>> {
+    let value = raw.trim()
+    if value.contains(":") { return v6_bytes(value) }
+    v4_bytes(value)
+}
+
+fn v4_bytes(raw: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for part in raw.split(".") {
+        if part.is_empty() || part.len() > 3 { return .None }
+        let n = (try std.num.parse_u8(part)).ok() ?? return .None
+        out.push(n)
+    }
+    if out.len() == 4 { .Some(out) } else { .None }
+}
+
+fn v6_bytes(raw: str) -> Option<Vec<u8>> {
+    let halves = raw.split("::")
+    if halves.len() > 2 { return .None }
+    let head = v6_groups(halves[0]) ?? return .None
+    if halves.len() == 1 { return if head.len() == 16 { .Some(fold_mapped(head)) } else { .None } }
+    let tail = v6_groups(halves[1]) ?? return .None
+    if head.len() + tail.len() > 14 { return .None }
+    while head.len() + tail.len() < 16 { head.push(0u8) }
+    for b in tail { head.push(b) }
+    .Some(fold_mapped(head))
+}
+
+fn v6_groups(side: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if side.is_empty() { return .Some(out) }
+    let groups = side.split(":")
+    for i in 0..groups.len() {
+        if i + 1 == groups.len() && groups[i].contains(".") {
+            let last = v4_bytes(groups[i]) ?? return .None
+            for b in last { out.push(b) }
+            continue
+        }
+        if groups[i].is_empty() || groups[i].len() > 4 { return .None }
+        let n = (try std.num.parse_u64_radix(groups[i], 16u8)).ok() ?? return .None
+        out.push((n / 256).to_u8())
+        out.push((n % 256).to_u8())
+    }
+    .Some(out)
+}
+
+fn fold_mapped(bytes: Vec<u8>) -> Vec<u8> {
+    for i in 0u64..12u64 {
+        let want = if i < 10 { 0u8 } else { 255u8 }
+        if bytes[i] != want { return bytes.clone() }
+    }
+    [bytes[12], bytes[13], bytes[14], bytes[15]]
+}
+
+/// CLIENT_IP_HEADER decides only when the peer is a proxy of TRUSTED_PROXY_CIDRS.
+/// shortcut: the server listens on loopback, so the peer is always 127.0.0.1; read the socket when it binds elsewhere.
+fn client_ip(req: http.Request) -> str needs { std.sys.Env } {
+    let peer = "127.0.0.1"
+    let name = std.text.lower((std.sys.Env.var("CLIENT_IP_HEADER") ?? "").trim())
+    if name.is_empty() { return peer }
+    let sent = (req.header(name) ?? "").trim()
+    if sent.is_empty() { return peer }
+    let proxies = std.sys.Env.var("TRUSTED_PROXY_CIDRS") ?? ""
+    for entry in proxies.split(",") {
+        if block_of(entry) is .Some(block) { if block_holds(block, peer) { return sent } }
+    }
+    peer
+}
+
+test "network lists" {
+    assert ip_allowed("", "10.0.0.1")
+    assert ip_allowed("10.0.0.0/8 192.168.1.7", "10.9.8.7") && ip_allowed("10.0.0.0/8 192.168.1.7", "192.168.1.7")
+    assert !ip_allowed("10.0.0.0/9", "10.128.0.1") && ip_allowed("10.0.0.0/9", "10.127.0.1")
+    assert ip_allowed("10.0.0.0/8", "::ffff:10.1.1.1") && ip_allowed("2001:db8::/33", "2001:db8:7fff::1") && !ip_allowed("2001:db8::/33", "2001:db8:8000::1")
+    assert !ip_allowed("10.0.0.0/33", "10.0.0.1") && !ip_allowed("nonsense", "10.0.0.1") && !ip_allowed("10.0.0.1/8/8", "10.0.0.1") && !ip_allowed("0.0.0.0/0", "::1")
+}
