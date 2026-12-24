@@ -1,0 +1,294 @@
+namespace app
+//@use fields
+
+// E-mails that commit with the change they tell of. The job emails-send delivers them through Resend; the text of each is sealed until it left.
+
+//@default
+/// The sender when EMAIL_FROM is not set.
+const MAIL_FROM: str = "App <no-reply@example.com>"
+
+//@default
+/// The variable with the address of your front end, where the links go.
+const APP_URL_VAR: str = "APP_URL"
+
+//@default
+const MAIL_LANG: str = "en"
+
+//@default
+/// The last line of every e-mail.
+const MAIL_FOOTER: str = ""
+
+//@default
+/// The text of each template. None: a row this version does not know.
+fn mail_text(message: std.json.Value, sender: Sender) -> Option<Mail> {
+    let template = read_str(message, "template") ?? return .None
+    if template == "password_reset" {
+        let name = user_text(spoken(message, "name") ?? return .None, 80)
+        let url = mail_link(sender, "/reset-password", spoken(message, "token") ?? return .None)
+        return .Some(mail_page(sender, "Choose your password", ["Hello, $name.", "Choose a password with the link below. It works once, for 30 minutes.", "If you did not ask for it, ignore this e-mail: nothing changes."], "Choose a password", url))
+    }
+    if template == "invite" {
+        let inviter = user_text(spoken(message, "inviterName") ?? return .None, 80)
+        let account = user_text(spoken(message, "accountName") ?? return .None, 80)
+        let url = mail_link(sender, "/accept-invite", spoken(message, "token") ?? return .None)
+        return .Some(mail_page(sender, "You are invited to $account", ["$inviter invited you to join $account.", "If you did not expect it, ignore this e-mail."], "Accept the invite", url))
+    }
+    .None
+}
+
+/// Queues one e-mail in the caller's transaction; `emails-send` sends it. key is stable per event, so a replay is a no-op.
+fn enqueue_email(owner: str, key: str, to: str, template: str, message: Vec<(str, std.json.Value)>, expires_at: Option<str>) needs { sql.Db, Caller, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    let id = stored(try sql"SELECT nextval(pg_get_serial_sequence('public.email_outbox', 'id'))::text".scalar<str>())?
+    let payload: Vec<(str, std.json.Value)> = [("template", text(template))]
+    for part in message { payload.push(part.clone()) }
+    let sealed = seal_field(field_key(owner)?, "email_outbox.payload", id, obj(payload).encode())?
+    let _ = stored(try sql"INSERT INTO email_outbox (id, owner, dedupe_key, template, recipient, payload_enc, request_id, expires_at) VALUES ($id::text::bigint, $owner, $key, $template, $to, $sealed, nullif(${Caller.principal().request_id}, ''), $expires_at::text::timestamptz) ON CONFLICT (owner, dedupe_key) DO NOTHING".exec())?
+}
+
+// ---- the job
+
+struct Sender { base: str, key: str, from: str, console: str }
+
+struct Mail { from: str, subject: str, html: str, text: str }
+
+@derive(sql.Row)
+struct DueMail { id: i64, token: str, owner: str, send_key: str, recipient: str, payload_enc: str, rendered_enc: str, attempts: i64, request_id: str }
+
+/// Sends due transactional e-mails. Run it every minute; overlapping runs are safe, a claimed row is leased for 5 minutes.
+pub fn job_emails_send(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let _ = args
+    if !keys_ready() { return 1 }
+    let sender = match mail_sender() {
+        .Ok(found) => found,
+        .Err(reason) => { std.sys.Stdio.eprintln(reason); return 1 },
+    }
+    let expired = (try sql"WITH overdue AS (SELECT id FROM email_outbox WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= now() AND (claim_token IS NULL OR next_attempt_at <= now()) ORDER BY next_attempt_at LIMIT 20 FOR UPDATE SKIP LOCKED) UPDATE email_outbox e SET status = 'expired', last_error = 'expired_before_send', payload_enc = NULL, rendered_enc = NULL, claim_token = NULL FROM overdue WHERE e.id = overdue.id".exec()).ok() ?? { log_line("error", "email_expiry_sweep_failed", "", []); 0 }
+    if expired > 0 { log_line("warn", "email_expired_before_send", "", [("count", int(expired))]) }
+    // The attempt is counted here, so a row that kills the worker every time still runs out of attempts.
+    let claimed = try sql"UPDATE email_outbox SET next_attempt_at = now() + interval '5 minutes', attempts = attempts + 1, claim_token = gen_random_uuid() WHERE id IN (SELECT id FROM email_outbox WHERE status = 'pending' AND next_attempt_at <= now() AND (expires_at IS NULL OR expires_at > now()) ORDER BY next_attempt_at LIMIT 20 FOR UPDATE SKIP LOCKED) RETURNING id AS id, claim_token::text AS token, owner AS owner, send_key::text AS send_key, recipient AS recipient, coalesce(payload_enc, '') AS payload_enc, coalesce(rendered_enc, '') AS rendered_enc, attempts::bigint AS attempts, coalesce(request_id, '') AS request_id".query_as<DueMail>()
+    let due = claimed.ok() ?? { log_line("error", "email_claim_failed", "", []); return 1 }
+    let ends: Vec<str> = []
+    let stopped: Option<str> = .None
+    // One at a time: Resend allows 10 requests a second, and 20 rows of 10 s stay inside the lease.
+    provide { WebOutside } {
+        for row in due {
+            if stopped is .Some(reason) { let _ = release_mail(row, reason); ends.push("released"); continue }
+            let (end, reason) = send_mail(sender, row)
+            if end == "released" { stopped = .Some(reason) }
+            ends.push(end)
+        }
+    }
+    let oldest = (try sql"SELECT coalesce(extract(epoch FROM now() - min(created_at)), 0)::int::bigint FROM email_outbox WHERE status = 'pending'".scalar<i64>()).ok() ?? -1
+    let counted: Vec<(str, std.json.Value)> = []
+    for word in ["sent", "retrying", "failed", "unknown", "expired", "released"] {
+        let count = if word == "expired" { expired } else { 0 }
+        for end in ends { if end == word { count = count + 1 } }
+        counted.push((word.clone(), int(count)))
+    }
+    counted.push(("oldest_pending_age_s", int(oldest)))
+    log_line("info", "email_send_run", "", counted)
+    0
+}
+
+fn mail_sender() -> Result<Sender, str> needs { std.sys.Env } {
+    let key = trimmed_env("RESEND_API_KEY")
+    let base = if std.sys.Env.var("RESEND_BASE_URL").is_none() { "https://api.resend.com" } else { trimmed_env("RESEND_BASE_URL") }
+    let from = if std.sys.Env.var("EMAIL_FROM").is_none() { "$MAIL_FROM" } else { trimmed_env("EMAIL_FROM") }
+    let console = trimmed_env(APP_URL_VAR)
+    if key.is_empty() { return .Err("RESEND_API_KEY is required") }
+    if !is_web_url(base) { return .Err("RESEND_BASE_URL is not an http(s) URL") }
+    if !is_sender(from) { return .Err("EMAIL_FROM must be an address or `Name <address>`") }
+    if !is_web_url(console) { return .Err("$APP_URL_VAR is required (e.g. https://app.example.com)") }
+    .Ok(Sender { base: no_last_slash(base), key, from, console: no_last_slash(console) })
+}
+
+fn is_web_url(raw: str) -> bool {
+    let low = std.text.lower(raw)
+    let rest = if low.starts_with("https://") { low[8..].clone() } else if low.starts_with("http://") { low[7..].clone() } else { return false }
+    !rest.is_empty() && !rest.starts_with("/") && !rest.starts_with("?") && !rest.starts_with("#") && !rest.contains(" ")
+}
+
+fn no_last_slash(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 47u8 { end = end - 1 }
+    raw[0..end].clone()
+}
+
+fn is_sender(from: str) -> bool {
+    let open = (try from.find("<")).ok() ?? return is_plain_address(from)
+    open > 0 && from.ends_with(">") && !from[0..open].contains("@") && !from[0..open].contains(">") && is_plain_address(from[open + 1..from.len() - 1])
+}
+
+fn is_plain_address(raw: str) -> bool {
+    let at = (try raw.find("@")).ok() ?? return false
+    at > 0 && at + 1 < raw.len() && !raw[at + 1..].contains("@") && !raw.contains("<") && !raw.contains(">") && raw.split_whitespace().len() == 1 && raw.trim().len() == raw.len()
+}
+
+/// How it ended, and for a release why nothing else can be sent now.
+fn send_mail(sender: Sender, row: DueMail) -> (str, str) needs { sql.Db, Web, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let gone = (try sql"SELECT coalesce(expires_at <= now(), false) FROM email_outbox WHERE id = ${row.id}".scalar<bool>()).ok() ?? false
+    if gone { return (end_mail(row, "expired", "expired_before_send", "email_expired_before_send"), "") }
+    let payload = opened_mail(row, "payload", row.payload_enc)
+    let kept = opened_mail(row, "rendered", row.rendered_enc)
+    if payload.is_none() || kept.is_none() { return (retry_mail(row, "decrypt_failed"), "") }
+    let mail = stored_mail(kept ?? .Null) ?? {
+        // Kept from the first attempt: a retry sends the same bytes under the same key.
+        let made = mail_text(payload ?? .Null, sender) ?? return (end_mail(row, "failed", "invalid_payload", "email_failed"), "")
+        // None: another run took the row over after our lease expired, and owns the outcome now.
+        if !keep_mail(row, made) { return ("retrying", "") }
+        made
+    }
+    let body = obj([("from", text(mail.from)), ("to", json_list([text(row.recipient)])), ("subject", text(mail.subject)), ("html", text(mail.html)), ("text", text(mail.text))]).encode()
+    // Resend refuses a call with no user-agent; the client of Blood always sends its own, "blood".
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${sender.key}"), ("idempotency-key", "email_outbox/${row.send_key}")]
+    if !row.request_id.is_empty() { headers.push(("x-request-id", row.request_id.clone())) }
+    let got = Web.post("${sender.base}/emails", headers, body) ?? return (retry_mail(row, "resend_network_error"), "")
+    let (kind, word) = mail_answer(got)
+    if kind == "sent" {
+        let _ = change_mail(row, sql"status = 'sent', sent_at = now(), provider_id = $word, last_error = NULL, payload_enc = NULL, rendered_enc = NULL, claim_token = NULL")
+        return ("sent", "")
+    }
+    if kind == "retry" { return (retry_mail(row, word), "") }
+    if kind == "rejected" { return (end_mail(row, "failed", word, "email_failed"), "") }
+    // Whether it went out cannot be told: check the Resend log for this key before sending by hand.
+    if kind == "unknown" { return (end_mail(row, "unknown", word, "email_outcome_unknown"), "") }
+    let _ = release_mail(row, word)
+    log_line("error", "email_config_error", row.request_id, [("status", int(got.status)), ("reason", text(word))])
+    ("released", word)
+}
+
+/// What Resend said and, for "sent", its id, else the reason. config: our key or address is wrong, so nothing else would go.
+fn mail_answer(got: Fetched) -> (str, str) {
+    let body = json_of(got.body) ?? .Null
+    if got.status >= 200 && got.status < 300 {
+        if read_str(body, "id") is .Some(id) { return ("sent", id) }
+        return ("retry", "resend_invalid_body")
+    }
+    let name = ""
+    let given = read_str(body, "name") ?? ""
+    for i in 0..given.len() { if ((given.byte(i) >= 97u8 && given.byte(i) <= 122u8) || given.byte(i) == 95u8) && name.len() < 64 { name.push_byte(given.byte(i)) } }
+    let reason = "resend_${got.status}_${if name.is_empty() { "unknown" } else { name }}"
+    let kind = if got.status == 401 || got.status == 403 || got.status == 404 { "config" } else if got.status == 409 && name == "invalid_idempotent_request" { "unknown" } else if got.status >= 500 || got.status == 429 || got.status == 409 { "retry" } else { "rejected" }
+    (kind, reason)
+}
+
+/// Null when the column is empty, None when it does not open.
+fn opened_mail(row: DueMail, column: str, sealed: str) -> Option<std.json.Value> needs { sql.Db, std.sys.Env, std.sys.Stdio } {
+    if sealed.is_empty() { .Some(.Null) } else { open_json(row.owner, "email_outbox.$column", "${row.id}", sealed) }
+}
+
+fn stored_mail(raw: std.json.Value) -> Option<Mail> {
+    .Some(Mail { from: read_str(raw, "from") ?? return .None, subject: read_str(raw, "subject") ?? return .None, html: read_str(raw, "html") ?? return .None, text: read_str(raw, "text") ?? return .None })
+}
+
+fn keep_mail(row: DueMail, mail: Mail) -> bool needs { sql.Db, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let whole = obj([("from", text(mail.from)), ("subject", text(mail.subject)), ("html", text(mail.html)), ("text", text(mail.text))]).encode()
+    let sealed = (try sealed_mail(row, whole)).ok() ?? return false
+    change_mail(row, sql"rendered_enc = $sealed, payload_enc = NULL")
+}
+
+fn sealed_mail(row: DueMail, whole: str) -> str needs { sql.Db, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    seal_field(field_key(row.owner)?, "email_outbox.rendered", "${row.id}", whole)?
+}
+
+/// The claim is part of every write: a worker whose lease expired cannot overwrite the newer outcome.
+fn change_mail(row: DueMail, move change: sql.Query) -> bool needs { sql.Db, std.sys.Stdio } {
+    let done = try sql"UPDATE email_outbox SET $change WHERE id = ${row.id} AND status = 'pending' AND claim_token = ${row.token}::text::uuid".exec()
+    if done.is_err() { log_line("error", "email_outcome_not_saved", row.request_id, [("id", text("${row.id}"))]) }
+    (done.ok() ?? 0) > 0
+}
+
+fn release_mail(row: DueMail, reason: str) -> bool needs { sql.Db, std.sys.Stdio } { change_mail(row, sql"last_error = $reason, attempts = attempts - 1, next_attempt_at = now(), claim_token = NULL") }
+
+/// row.attempts already counts this one.
+fn retry_mail(row: DueMail, reason: str) -> str needs { sql.Db, std.sys.Random, std.sys.Stdio } {
+    let wait = retry_after(row.attempts - 1) ?? return end_mail(row, "failed", reason, "email_failed")
+    let _ = change_mail(row, sql"last_error = $reason, claim_token = NULL, next_attempt_at = now() + make_interval(secs => $wait::bigint)")
+    "retrying"
+}
+
+/// The payload carries reset and invite tokens: it is emptied once the row is final. The line never names the recipient.
+fn end_mail(row: DueMail, status: str, reason: str, event: str) -> str needs { sql.Db, std.sys.Stdio } {
+    let _ = change_mail(row, sql"status = $status, last_error = $reason, payload_enc = NULL, rendered_enc = NULL, claim_token = NULL")
+    log_line("error", event, row.request_id, [("id", text("${row.id}")), ("last_error", text(reason))])
+    status.clone()
+}
+
+// ---- parts of a text
+
+/// A field no template may miss.
+fn spoken(message: std.json.Value, name: str) -> Option<str> {
+    let value = read_str(message, name) ?? return .None
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// The token goes in the fragment, which a browser never sends: it stays out of access logs and of Referer.
+fn mail_link(sender: Sender, path: str, token: str) -> str { "${sender.console}$path#token=${web_escaped(token, "\"#$$%&+,/:;<=>?@[\\]^`{|}")}" }
+
+fn mail_page(sender: Sender, subject: str, lines: Vec<str>, label: str, url: str) -> Mail {
+    let html = "<!doctype html><html lang=\"$MAIL_LANG\"><body style=\"font-family:Arial,sans-serif;color:#111\">"
+    for line in lines { html.push("<p>${html_text(line)}</p>") }
+    html.push("<p><a href=\"${html_text(url)}\">${html_text(label)}</a></p>")
+    if !MAIL_FOOTER.is_empty() { html.push("<p style=\"color:#666;font-size:12px\">${html_text(MAIL_FOOTER)}</p>") }
+    html.push("</body></html>")
+    Mail { from: sender.from.clone(), subject: subject.clone(), html, text: "${std.text.join(lines, "\n\n")}\n\n$label: $url\n${if MAIL_FOOTER.is_empty() { "" } else { "\n$MAIL_FOOTER\n" }}" }
+}
+
+fn html_text(raw: str) -> str { raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+/// A name typed by a user must not turn our e-mail into their message: no control characters, no links, a bounded length.
+/// shortcut: counts characters, not UTF-16 units, so a name full of emoji is cut later.
+fn user_text(raw: str, max: u64) -> str {
+    let words: Vec<str> = []
+    for word in no_controls(raw).split_whitespace() {
+        let kept = word[0..link_start(word)].clone()
+        if !kept.is_empty() { words.push(kept) }
+    }
+    let all = std.text.join(words, " ")
+    if all.char_count() <= max { return all }
+    let end = 0u64
+    let seen = 0u64
+    while seen < max - 1 {
+        end = end + 1
+        while end < all.len() && (all.byte(end) & 192u8) == 128u8 { end = end + 1 }
+        seen = seen + 1
+    }
+    "${all[0..end]}…"
+}
+
+fn no_controls(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let one = raw.byte(i)
+        // U+0080 to U+009F are controls too, and U+00A0 is a space.
+        let wide = one == 194u8 && raw.byte(i + 1) <= 160u8
+        out.push_byte(if one < 32u8 || one == 127u8 || wide { 32u8 } else { one })
+        i = i + (if wide { 2u64 } else { 1u64 })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Where a link begins in a word, or its end.
+fn link_start(word: str) -> u64 {
+    let low = std.bytes.Bytes.new()
+    for i in 0..word.len() { low.push_byte(if word.byte(i) >= 65u8 && word.byte(i) <= 90u8 { word.byte(i) + 32u8 } else { word.byte(i) }) }
+    let plain = std.bytes.Bytes.into_str_lossy(move low)
+    let first = plain.len()
+    for mark in ["http://", "https://", "www."] {
+        let from = 0u64
+        while (try std.text.find_from(plain, mark, from)).ok() is .Some(at) {
+            if at == 0 || !is_word_byte(plain.byte(at - 1)) { first = std.num.min(first, at); break }
+            from = at + 1
+        }
+    }
+    first
+}
+
+fn is_word_byte(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 }
+
+test "a name typed by a user cannot carry a link" {
+    assert user_text("  Ana\n\u{85}de   Souza ", 80) == "Ana de Souza"
+    assert user_text("Clique (HTTPS://evil.com/x) aqui éwww.evil.com xhttp://a", 80) == "Clique ( aqui é xhttp://a"
+    assert user_text("ção de tudo", 4) == "ção…" && user_text("ção", 3) == "ção"
+}
