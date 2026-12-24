@@ -1,0 +1,172 @@
+namespace app
+//@use access
+
+// Columns sealed with AES-256-GCM: a data key per account, itself sealed by a master key of the environment.
+
+/// The data key of an owner. Get it once per batch: each read costs a statement and an unwrap.
+struct FieldKey { owner: str, id: str, bytes: Vec<u8> }
+
+@derive(sql.Row)
+struct WrappedKey { key_id: str, wrapped_key: str }
+
+/// The active key of an owner, made on first use. "shared" owns what no tenant owns.
+fn field_key(owner: str) -> FieldKey needs { sql.Db, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    if active_key(owner)? is .Some(found) { return found }
+    let master = active_master() ?? fail key_down(owner, "master_key_unavailable")
+    let made = (try std.sys.Random.bytes(38)).ok() ?? fail key_down(owner, "no_random")
+    let id = "dk_${std.enc.hex_str(made[32..38])}"
+    let wrapped = seal_with(master.1, master.0, std.enc.base64_str(made[0..32], .UrlNoPad), key_context(owner)) ?? fail key_down(owner, "key_wrap_failed")
+    let _ = (try sql"INSERT INTO tenant_data_keys (owner, key_id, wrapped_key) VALUES ($owner, $id, $wrapped) ON CONFLICT DO NOTHING".exec()).ok() ?? fail key_down(owner, "key_write_failed")
+    // Another request may have made it first: the stored one wins.
+    active_key(owner)? ?? fail key_down(owner, "key_not_visible")
+}
+
+fn active_key(owner: str) -> Option<FieldKey> needs { sql.Db, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let row = (try sql"SELECT key_id, wrapped_key FROM tenant_data_keys WHERE owner = $owner AND retired_at IS NULL ORDER BY created_at DESC, key_id DESC LIMIT 1".query_opt<WrappedKey>()).ok() ?? fail key_down(owner, "key_read_failed")
+    let found = row ?? return .None
+    .Some(unwrapped(owner, found) ?? fail key_down(owner, "key_unavailable"))
+}
+
+fn unwrapped(owner: str, row: WrappedKey) -> Option<FieldKey> needs { std.sys.Env } {
+    let id = sealed_by(row.wrapped_key) ?? return .None
+    for master in master_keys() {
+        if master.0 != id { continue }
+        let plain = open_with(master.1, row.wrapped_key, key_context(owner)) ?? return .None
+        let bytes = (try std.enc.base64_decode_vec(plain, .UrlNoPad)).ok() ?? return .None
+        if bytes.len() != 32 { return .None }
+        return .Some(FieldKey { owner: owner.clone(), id: row.key_id.clone(), bytes })
+    }
+    .None
+}
+
+fn key_context(owner: str) -> str { "tenant_data_keys.wrapped_key.$owner.$owner" }
+
+/// Bound to its place: a ciphertext copied to another row, column or tenant does not open.
+fn seal_field(key: FieldKey, column: str, row: str, value: str) -> str needs { std.sys.Random, std.sys.Stdio } fails { Stop } {
+    seal_with(key.bytes, key.id, value, "$column.${key.owner}.$row") ?? fail key_down(key.owner, "seal_failed")
+}
+
+/// The plain text, or None (logged, never with the value) when it does not open. column is "table.column".
+fn open_field(owner: str, column: str, row: str, sealed: str) -> Option<str> needs { sql.Db, std.sys.Env, std.sys.Stdio } {
+    let keys: Vec<FieldKey> = []
+    open_next(mut keys, owner, column, row, sealed)
+}
+
+/// open_field for a batch: keys remembers what was unwrapped, so a page of rows reads each key once.
+fn open_next(mut keys: Vec<FieldKey>, owner: str, column: str, row: str, sealed: str) -> Option<str> needs { sql.Db, std.sys.Env, std.sys.Stdio } {
+    let id = sealed_by(sealed) ?? { log_field("field_decrypt_failed", owner, column, "missing_key_id"); return .None }
+    if !(keys.any { key => key.id == id && key.owner == owner }) {
+        let found = (try sql"SELECT key_id, wrapped_key FROM tenant_data_keys WHERE owner = $owner AND key_id = $id ORDER BY created_at DESC LIMIT 1".query_opt<WrappedKey>()).ok() ?? .None
+        let wrapped = found ?? { log_field("field_key_error", owner, column, "key_unavailable"); return .None }
+        keys.push(unwrapped(owner, wrapped) ?? { log_field("field_key_error", owner, column, "key_unavailable"); return .None })
+    }
+    for key in keys {
+        if key.id != id || key.owner != owner { continue }
+        let plain = open_with(key.bytes, sealed, "$column.$owner.$row")
+        if plain.is_none() { log_field("field_decrypt_failed", owner, column, "ciphertext_context_mismatch") }
+        return plain
+    }
+    .None
+}
+
+fn open_json(owner: str, column: str, row: str, sealed: str) -> Option<std.json.Value> needs { sql.Db, std.sys.Env, std.sys.Stdio } {
+    let plain = open_field(owner, column, row, sealed) ?? return .None
+    (try std.json.Value.parse(plain)).ok()
+}
+
+/// v1:<key id>:<nonce>:<ciphertext and tag>.
+fn seal_with(key: [u8], id: str, plain: str, context: str) -> Option<str> needs { std.sys.Random } {
+    let nonce = (try std.sys.Random.bytes(12)).ok() ?? return .None
+    let out = std.bytes.Bytes.new()
+    if (try std.crypto.aes_gcm_seal(key, nonce, context, plain, mut out)).is_err() { return .None }
+    .Some("v1:$id:${std.enc.base64_str(nonce, .UrlNoPad)}:${std.enc.base64_str(out.view_of(), .UrlNoPad)}")
+}
+
+fn open_with(key: [u8], sealed: str, context: str) -> Option<str> {
+    let parts = sealed.split(":")
+    if parts.len() != 4 || parts[0] != "v1" { return .None }
+    let nonce = (try std.enc.base64_decode_vec(parts[2], .UrlNoPad)).ok() ?? return .None
+    let body = (try std.enc.base64_decode_vec(parts[3], .UrlNoPad)).ok() ?? return .None
+    if nonce.len() != 12 || body.len() < 16 { return .None }
+    let out = std.bytes.Bytes.new()
+    if (try std.crypto.aes_gcm_open(key, nonce, context, body, mut out)).is_err() { return .None }
+    (try std.text.from_utf8_slice(out.view_of())).ok()
+}
+
+fn sealed_by(sealed: str) -> Option<str> {
+    let parts = sealed.split(":")
+    if parts.len() == 4 && parts[0] == "v1" && !parts[1].is_empty() { .Some(parts[1].clone()) } else { .None }
+}
+
+/// FIELD_ENCRYPTION_MASTER_KEYS is {"id": "32 bytes in base64url"}. Only development and test may fall back to the published key.
+fn master_keys() -> Vec<(str, Vec<u8>)> needs { std.sys.Env } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let raw = (std.sys.Env.var("FIELD_ENCRYPTION_MASTER_KEYS") ?? "").trim()
+    if raw.is_empty() {
+        if is_dev() { out.push(("dev", std.Vec.filled(32, 1u8))) }
+        return out
+    }
+    let all = (try std.json.Value.parse(raw)).ok() ?? return out
+    if all is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let bytes = (try std.enc.base64_decode_vec(read_str(all, keys[i]) ?? "", .UrlNoPad)).ok() ?? return []
+            if bytes.len() != 32 { return [] }
+            out.push((keys[i].clone(), bytes))
+        }
+    }
+    out
+}
+
+fn active_master() -> Option<(str, Vec<u8>)> needs { std.sys.Env } {
+    let own = (std.sys.Env.var("FIELD_ENCRYPTION_ACTIVE_KEY_ID") ?? "").trim()
+    let id = if own.is_empty() && is_dev() { "dev" } else { own }
+    for master in master_keys() { if master.0 == id { return .Some(master.clone()) } }
+    .None
+}
+
+fn key_down(owner: str, cause: str) -> Stop needs { std.sys.Stdio } {
+    log_field("field_key_error", owner, "tenant_data_keys.wrapped_key", cause)
+    Stop { status: 503, code: "db_unavailable" }
+}
+
+fn log_field(event: str, owner: str, column: str, cause: str) needs { std.sys.Stdio } {
+    let owner_hash = sha_hex(owner)
+    log_line("error", event, "", [("column", text(column)), ("owner_ref", text(owner_hash[0..16].clone())), ("cause", text(cause))])
+}
+
+/// 32 bytes in base64url. Only development and test may fall back to the published one.
+fn blind_index_key() -> Option<Vec<u8>> needs { std.sys.Env } {
+    let own = std.sys.Env.var("FIELD_BLIND_INDEX_KEY") ?? ""
+    if own.is_empty() && !is_dev() { return .None }
+    let raw = if own.is_empty() { "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI" } else { own }
+    let bytes = (try std.enc.base64_decode_vec(raw, .UrlNoPad)).ok() ?? return .None
+    if bytes.len() == 32 { .Some(bytes) } else { .None }
+}
+
+/// A keyed digest of a value, so a row is found without the value in clear.
+fn blind_index(value: str) -> str needs { std.sys.Env, std.sys.Stdio } fails { Stop } {
+    mac_hex(blind_index_key() ?? fail key_down("", "blind_index_key_unavailable"), indexed(value))
+}
+
+//@default
+/// The form in which a value is indexed. Yours may drop dots and case, so that both ways of typing it find the row.
+fn indexed(key: str) -> str { key.clone() }
+
+test "a sealed value opens only in its own place" {
+    let key: Vec<u8> = std.Vec.filled(32, 7u8)
+    let sealed = "v1:k:ZMFe2M7wRR-2c7Fh:3hXOlzADrF2XqqD3zK1rOzCl83o"
+    assert open_with(key, sealed, "verifications.subject_key.o.r") == .Some("olá") && sealed_by(sealed) == .Some("k")
+    assert open_with(key, sealed, "verifications.subject_key.other.r") == .None
+}
+
+/// Without the keys a run would burn an attempt of every row it claims.
+fn keys_ready() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let ready = active_master().is_some() && blind_index_key().is_some()
+    if !ready { log_line("error", "field_encryption_not_configured", "", []) }
+    ready
+}
+
+fn owner_ref(owner: str) -> (str, std.json.Value) {
+    let hash = sha_hex(owner)
+    ("owner_ref", text(hash[0..16].clone()))
+}

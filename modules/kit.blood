@@ -518,3 +518,39 @@ test "network lists" {
     assert ip_allowed("10.0.0.0/8", "::ffff:10.1.1.1") && ip_allowed("2001:db8::/33", "2001:db8:7fff::1") && !ip_allowed("2001:db8::/33", "2001:db8:8000::1")
     assert !ip_allowed("10.0.0.0/33", "10.0.0.1") && !ip_allowed("nonsense", "10.0.0.1") && !ip_allowed("10.0.0.1/8/8", "10.0.0.1") && !ip_allowed("0.0.0.0/0", "::1")
 }
+
+// ---- jobs
+
+/// The result of a job, one JSON line on stdout; the logs go to stderr.
+fn say(value: std.json.Value) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out("${value.encode()}\n")).ok() }
+
+/// 30 s, 60 s and so on with full jitter, at most 6 hours. None: the attempt that just failed, before made earlier, was the eighth.
+fn retry_after(before: i64) -> Option<i64> needs { std.sys.Random } {
+    if before + 1 >= 8 { return .None }
+    let drawn = (try std.sys.Random.bytes(2)).ok() ?? [255u8, 255u8]
+    let wait: i64 = 30
+    for _k in 0..before { wait = wait * 2 }
+    .Some(std.num.max(1, (drawn[0].to_i64() * 256 + drawn[1].to_i64()) * std.num.min(wait, 21600) / 65536))
+}
+
+test "a retry waits longer each time and stops at the eighth" {
+    provide { std.sys.Random.Live } {
+        assert retry_after(7).is_none() && (retry_after(6) ?? 0) <= 1920
+        for _k in 0..50 { let wait = retry_after(0) ?? 0; assert wait >= 1 && wait < 30 }
+    }
+}
+
+/// Percent-encodes controls, non-ASCII bytes and the bytes of the set.
+fn web_escaped(raw: str, set: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let one = raw.byte(i)
+        if one < 33u8 || one > 126u8 || is_one_byte(set, one) { out.push("%${std.text.upper(std.enc.hex_str([one]))}") } else { out.push_byte(one) }
+    }
+    out
+}
+
+fn is_one_byte(set: str, one: u8) -> bool {
+    for i in 0..set.len() { if set.byte(i) == one { return true } }
+    false
+}
