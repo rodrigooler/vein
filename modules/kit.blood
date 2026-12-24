@@ -229,6 +229,29 @@ fn page_limit(req: http.Request, default: i64, max: i64) -> Option<i64> {
     if n < 1 { .None } else { .Some(n) }
 }
 
+/// The id that a page starts after, from the query. None: the first page.
+fn id_cursor(req: http.Request, name: str) -> Option<str> fails { Stop } {
+    let raw = query_value(req, name) ?? return .None
+    if raw.is_empty() || raw.len() > 18 || !made_of(raw, "0123456789") { fail wrong("invalid_cursor") }
+    .Some(raw)
+}
+
+/// Read limit + 1 rows: gives the page and whether another follows.
+fn page_of<T>(move rows: Vec<T>, limit: i64) -> (Vec<T>, bool) {
+    let page = rows
+    let more = page.len().to_i64() > limit
+    if more { let _ = try page.pop() }
+    (page, more)
+}
+
+test "a page drops the row that only tells of the next one" {
+    let three: Vec<i64> = [7, 8, 9]
+    let two: Vec<i64> = [7, 8]
+    let (page, more) = page_of(three, 2)
+    let (last, none) = page_of(two, 2)
+    assert page.len() == 2 && page[1] == 8 && more && last.len() == 2 && !none
+}
+
 fn method_name(req: http.Request) -> str {
     match req.method() {
         .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Delete => "DELETE",
