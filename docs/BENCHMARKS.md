@@ -18,20 +18,26 @@ Counted as lines of tracked source files, blank lines and comments included, tes
 
 ![Throughput](img/throughput.svg)
 
-Apple M4, 10 cores, 2026-12-24, everything on localhost, Blood 0.0.21 release build. Median of 5 rounds.
+Hetzner cpx42 (8 shared AMD vCPU, 16 GB), 2026-12-24. PostgreSQL 19 and the load generator (oha) on the same machine. Synthetic seed: 20,000 accounts, 30,000 API keys, 60,000 webhook endpoints. Bun 1.4.5, Blood 0.0.21 release build. 5 alternating rounds per side, 5 minutes measured each; median below.
 
 | Request | Concurrency | Bun req/s | Blood req/s | Bun p99 | Blood p99 |
 |---|---|---|---|---|---|
-| `GET /health` | 1 | 11,027 | 11,479 | 0.33 ms | 0.22 ms |
-| `GET /health` | 50 | 30,741 | 41,398 | 4.66 ms | 2.91 ms |
-| `GET /v1/webhooks` | 1 | 3,590 | 5,486 | 0.71 ms | 0.49 ms |
-| `GET /v1/webhooks` | 50 | 7,355 | 15,620 | 13.89 ms | 6.97 ms |
+| `GET /health` | 1 | 2,344 | 2,277 | 0.85 ms | 0.81 ms |
+| `GET /health` | 50 | 10,756 | 29,249 | 9.42 ms | 2.45 ms |
+| `GET /v1/webhooks` | 1 | 197 | 295 | 8.08 ms | 5.23 ms |
+| `GET /v1/webhooks` | 50 | 1,107 | 1,601 | 66.03 ms | 47.57 ms |
 
-**Where Blood was worse:** during 8 simultaneous logins (password hashing), the slowest `/health` answer took up to 43 ms on Blood and up to 12 ms on Bun.
+Peak memory: 622 MB Bun, 528 MB Blood (includes password hashing). `/health` p99 during 8 concurrent logins: 6.1 ms Bun, 7.2 ms Blood.
 
-**Read these as a comparison, not as absolute speed.** The machine was also running other work, which a later investigation found (load average between 7 and 108), so both columns are lower than they would be on a quiet machine. `/health` queries the database, so it is not a bare HTTP ceiling: a Blood hello-world server reached about 68,000 req/s on the same machine. vein hands each request to a worker, which cost about 38% on that hello-world server.
+**How to read it**
 
-One machine and two routes: treat it as a direction, not as capacity planning.
+- At `/health` with 50 concurrent requests Blood used 2.96 cores and Bun 1.10: Bun runs one JavaScript thread, Blood uses several. Much of that gain is using more of the machine.
+- `/v1/webhooks` uses one database API key, so every request updates the same quota row. That contention limits both.
+- Both ran with a pool of 10 connections (Bun's default is 20) and in test mode, so provider mocks could be used.
+- Bun drops request-log rows under load and Blood wrote about four times as many, which favours Bun.
+- Shared CPU: treat the numbers as a comparison, not as capacity planning.
+
+An earlier run on a busy laptop with an environment API key showed 15,620 against 7,355 on `/v1/webhooks`; the authentication path differs, so the two are not comparable.
 
 ## Server speed: vein against hand-written Blood
 
