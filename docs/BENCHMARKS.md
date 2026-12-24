@@ -29,6 +29,8 @@ Apple M4, 10 cores, 2026-12-24, everything on localhost, Blood 0.0.21 release bu
 
 **Where Blood was worse:** during 8 simultaneous logins (password hashing), the slowest `/health` answer took up to 43 ms on Blood and up to 12 ms on Bun.
 
+**Read these as a comparison, not as absolute speed.** The machine was also running other work, which a later investigation found (load average between 7 and 108), so both columns are lower than they would be on a quiet machine. `/health` queries the database, so it is not a bare HTTP ceiling: a Blood hello-world server reached about 68,000 req/s on the same machine. vein hands each request to a worker, which cost about 38% on that hello-world server.
+
 One machine and two routes: treat it as a direction, not as capacity planning.
 
 ## Server speed: vein against hand-written Blood
