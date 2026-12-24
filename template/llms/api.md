@@ -57,6 +57,7 @@ fn remove_key(id: i64) -> http.Response needs { sql.Db, Caller } fails { Stop } 
 
 - Parameters: the `{parts}` of the path by name, at most one `http.Request`, at most one struct (the body; the query of a GET or DELETE).
 - With `refusal`, a handler that `fails { Stop }` and nothing else answers with it. Any other error needs `std.Json`, as in a service.
+- `refusal` also gives you one transaction: `let made = provide { Transaction(Stop { status: 503, code: "try_again" }) } { ... }`. A failure that leaves the block undoes everything it wrote; the `Stop` is the answer when the transaction cannot start or end. Never one inside another, no `fork` and no HTTP call inside.
 - It may also need a service of yours with exactly one layer without parameters: vein provides that layer.
 - Write a value of one struct of yours after the path, on every route or on none. `declared_route(req)` then gives `authenticate` `.Some(("/v1/api-keys/{id}", Access { ... }))`. Refuse on `.None`.
 

@@ -829,6 +829,35 @@ pub fn declared_route(req: http.Request) -> Option<(str, %type%)> {
 }
 '''
 
+TRANSACTION = '''
+/// provide { Transaction(lost) } { ... } keeps everything the block wrote, or nothing when it fails. lost: the refusal when the transaction cannot start or end.
+pub layer Transaction(lost: %stop%): sql.Db needs { sql.Db } fails { %stop% } {
+    let id: u64 = open_transaction(lost)?
+    let failed: std.sync.Atomic<bool> = not_failed()
+    defer close_transaction(id, failed, lost)?
+    errdefer note_failure(failed)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { sql.Db.run(.In(id), kind, s, params, stmt_id)? }
+    // One transaction, whole: a second one inside it, or its end, is an error.
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+fn open_transaction(lost: %stop%) -> u64 needs { sql.Db } fails { %stop% } { (try sql.Db.begin(.Immediate)).ok() ?? fail lost.clone() }
+
+fn not_failed() -> std.sync.Atomic<bool> { std.sync.Atomic.new(false) }
+
+fn note_failure(failed: std.sync.Atomic<bool>) { failed.store(true, .Release) }
+
+fn close_transaction(id: u64, failed: std.sync.Atomic<bool>, lost: %stop%) needs { sql.Db } fails { %stop% } {
+    if failed.load(.Acquire) { let _ = (try sql.Db.rollback(id)).ok(); return }
+    (try sql.Db.commit(id)).ok() ?? fail lost.clone()
+}
+'''
+
 HAS_KEY = '''
 /// Compares digests in constant time, so neither the key nor its length leaks.
 fn has_key(got: Option<str>, key: str) -> bool {
@@ -1628,14 +1657,19 @@ def head_of(head):
     return [tuple(x.strip() for x in p.split(":", 1)) for p in split_top(head[:end - 1]) if ":" in p], returns[1] if returns else "", split_top(fails[1]) if fails else []
 
 
+def refusal_of(functions):
+    """The error type that the app's "fn refusal(why: Stop) -> http.Response" answers, or None."""
+    params, returns, _ = head_of(functions.get(("", "refusal"), {"head": ""})["head"])
+    return params[0][1] if len(params) == 1 and returns == "http.Response" else None
+
+
 def declared_routes(files, once=()):
     """The functions under a "//@route" or "//@public" line -> (routes like own_routes gives, the Blood of their services and layers)."""
     functions, layers, found = app_functions(files), {}, []
     for text in files.values():
         for m in re.finditer(r"\blayer\s+(\w+)\s*:\s*(\w+)\s*(?:needs\s*\{[^}]*\}\s*)?\{", re.sub(r"//.*", "", text)):
             layers.setdefault(m[2], []).append((m[1], needs_of(m[0])))
-    refusal = head_of(functions.get(("", "refusal"), {"head": ""})["head"])
-    refused = refusal[0][0][1] if len(refusal[0]) == 1 and refusal[1] == "http.Response" else None
+    refused = refusal_of(functions)
     for path, text in files.items():
         lines = text.split("\n")
         for i, line in enumerate(lines):
@@ -1687,7 +1721,7 @@ def declared_routes(files, once=()):
         asks = f" needs {{ {', '.join(needs)} }}" * bool(needs)
         blood += f"\n@derive(http.Api)\npub service {S} {{\n{service}}}\n\npub layer {S}{kind}: {S}{asks} {{\n{layer}}}\n"
         routes.append({"at": mine[0]["at"], "S": S, "layer": S + kind, "public": public, "needs": needs})
-    return routes, blood + said_of_routes(found)
+    return routes, blood + said_of_routes(found) + (fill(TRANSACTION, stop=refused) if refused else "")
 
 
 def said_of_routes(found):
@@ -2858,6 +2892,7 @@ fn refusal(why: Stop) -> http.Response {
     assert "provide { ClipLive } { let done = try x(id, req); match" in routed and 'return .Some(("/v1/x/{id}", Access { role: "a" }))' in routed
     assert "declared_route" not in run(base, {**hooked, "x.blood": write % line.split(" Access")[0]})["gen/app.blood"] and "AppRoutes" not in run(base, {**hooked, "x_tests.blood": write % line})["gen/app.blood"]
     assert "http.Response fails { Stop } { provide { ClipLive } { x(id, req)? } }" in run(base, {**hooked, "x.blood": (write % line).replace("fn refusal", "fn refused")})["gen/app.blood"]
+    assert "pub layer Transaction(lost: Stop): sql.Db needs { sql.Db } fails { Stop } {" in routed and "layer Transaction" not in mine["gen/app.blood"]
     assert run(base, {**hooked, "x.blood": write % (line + "\n" + line.replace("{id}", "{id}/"))})["gen/app.blood"].count("return .Some((") == 1, "one path twice in the lookup"
     assert "layer OpenRoutesPublic: OpenRoutes needs" in run(base, {**hooked, "x.blood": write % line.replace("@route", "@public")})["gen/app.blood"]
     for wrong in (line.replace("GET", "GOT"), line.replace("@route", "@rout"), line.replace("{id}", "{no}"), line.replace("/v1", "v1"), line + "\n\nconst A: i64 = 1", line.replace("Access { ", "").replace(" }", ""),
@@ -3251,3 +3286,5 @@ if __name__ == "__main__":
         sys.exit(f"vein: {e}")
     except Stopped:
         sys.exit(130)
+
+

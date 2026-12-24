@@ -36,4 +36,15 @@ fn write_note(id: i64, input: NoteText) -> NoteText needs { Stamp, sql.Db } fail
 //@public GET /v1/notes/about Access {}
 fn about_notes() -> http.Response { http.Response.text(200, "for anyone") }
 
+//@route POST /v1/notes/{id} Access { scope: "write" }
+/// Writes first, refuses later: a refusal leaves no row.
+fn note_down(id: i64) -> http.Response needs { sql.Db } fails { Stop } {
+    let made = provide { Transaction(Stop { status: 503, code: "no_database" }) } {
+        let row = (try sql"INSERT INTO verifications(subject) VALUES('note') RETURNING id".scalar<i64>()).ok() ?? fail Stop { status: 500, code: "not_written" }
+        if id > 9 { fail Stop { status: 409, code: "too_late" } }
+        row
+    }
+    http.Response.text(201, "${made > 0}")
+}
+
 fn route_named(req: http.Request) -> str { if declared_route(req) is .Some(route) { route.0.clone() } else { "nowhere" } }

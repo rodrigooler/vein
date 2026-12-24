@@ -107,3 +107,11 @@ test "a function with a route line answers it, and authenticate reads the line" 
         assert put.answer().body == "{\"text\":\"hi 8 stamped\"}"
     }
 }
+
+test "a transaction keeps everything or nothing" {
+    provide { Fresh } {
+        let (ana, _) = accounts()
+        assert TestCall { method: "POST", path: "/v1/notes/10", headers: ana.clone() }.answer().body.contains("too_late") && get("/v1/verifications").by(ana).answer().body == "[]"
+        assert TestCall { method: "POST", path: "/v1/notes/1", headers: ana.clone() }.answer().body == "true" && get("/v1/verifications").by(ana).answer().body.contains("\"subject\":\"note\"")
+    }
+}
