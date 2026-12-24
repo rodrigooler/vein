@@ -1845,6 +1845,29 @@ def used_modules(files):
     return dict(sorted(blood.items())), scripts
 
 
+def columns_file(files):
+    """cols<T>() in these files -> the Blood that writes the column list of each T once, at compile time."""
+    bare = [re.sub(r"(?m)^\s*//.*$", "", text) for text in files.values()]
+    out = ""
+    for name in sorted({name for text in bare for name in re.findall(r"\bcols<(\w+)>", text)}):
+        found = next((m for text in bare if (m := re.search(r"@derive\([^)]*\bsql\.(?:Row|Table)\b[^)]*\)\s*(?:@[\w.]+\([^)]*\)\s*)*(?:pub\s+)?struct\s+%s\s*\{([^}]*)\}" % name, text))), None)
+        need(found, f"cols<{name}>(): write @derive(sql.Row) struct {name} with its fields")
+        columns = []
+        for field in split_top(found[1]):
+            attrs, column = re.match(r"((?:@[\w.]+\([^)]*\)\s*)*)(?:(?:pub|priv)\s+)?(\w+)", field).groups()
+            renamed = re.search(r'\bcolumn:\s*"(\w+)"', attrs)
+            column = renamed[1] if renamed else column
+            one = f'"{column}"'
+            if column.endswith("_at"):
+                one = f"""to_char({one} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS {one}"""
+            elif column.endswith("_on"):
+                one = f"{one}::text AS {one}"
+            columns.append(one)
+        text = ", ".join(columns).replace('"', '\\"')
+        out += f'\nimpl Columns for {name} {{\n    fn column_list() -> str {{ "{text}" }}\n}}\n'
+    return HEAD + out if out else ""
+
+
 def split_top(text):
     """Splits at the commas that are inside no bracket."""
     out, depth = [""], 0
@@ -2582,6 +2605,8 @@ def plan(spec, lock, files):
     modules, module_scripts = used_modules(production)
     production.update(modules)
     scripts.update(module_scripts)
+    if columns := columns_file(production):
+        modules["gen/columns.blood"] = production["gen/columns.blood"] = columns
     once, around = app_layers(production)
     shared_state = [o["S"] for o in once]
     hook, own = app_functions(production).get(("", "authenticate")), own_routes(production, shared_state)
@@ -3234,6 +3259,9 @@ fn refusal(why: Stop) -> http.Response {
     assert "INTO idempotency_keys (" in ready["gen/use_idempotency.blood"] and "INTO vein_idempotency_keys(" in ready["gen/app.blood"] and "vein_idempotency_keys, " in ready["gen/world_tests.blood"] and "public.idempotency_keys" in ready["gen/world_tests.blood"]
     kept = run(base, {"migrations/1.sql": "CREATE TABLE idempotency_keys(id INT)"})
     assert "INTO vein_idempotency_keys(" in kept["gen/app.blood"] and run(base, {"vein.lock": kept["vein.lock"]})["gen/app.blood"] == kept["gen/app.blood"]
+    rows = run(base, {"a.blood": 'namespace app\n//@use kit\n\n@derive(sql.Row, std.Json)\nstruct T {\n    id: i64,\n    // when\n    created_at: str,\n    @sql.Row(column: "due_on") due: Option<str>,\n}\n\nfn f() -> sql.Query { cols<T>() }'})["gen/columns.blood"]
+    assert 'impl Columns for T {' in rows and '\\"id\\", to_char(\\"created_at\\" AT TIME ZONE' in rows and '\\"due_on\\"::text AS \\"due_on\\""' in rows and "gen/columns.blood" not in mine
+    assert refused(base, {"a.blood": "namespace app\n//@use kit\nfn f() -> sql.Query { cols<Gone>() }"}), "cols<T>() of no row struct"
     print("vein selftest: ok")
 
 
