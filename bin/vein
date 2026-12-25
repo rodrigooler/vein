@@ -1908,7 +1908,7 @@ fn shown_once(move user: UserToken) -> http.With<UserToken> {
     http.With.created(user).with_header("Cache-Control", "no-store")
 }
 
-fn new_token() -> str needs { std.sys.Random } fails { Refused } {
+fn vein_token() -> str needs { std.sys.Random } fails { Refused } {
     let random = (try std.sys.Random.bytes(32)).ok() ?? fail Refused.Unavailable
     std.enc.hex_str(random)
 }
@@ -1950,13 +1950,13 @@ pub service Users {
 pub layer UsersSql: Users needs { sql.Db, std.sys.Random } {
 %list%
     fn create(input: NewUser) -> http.With<UserToken> fails { Refused } {
-    %checks%        let token = new_token()?
+    %checks%        let token = vein_token()?
         let user = db(try sql"INSERT INTO users(name, role, token_hash) VALUES(${input.name}, ${sql.bind(input.role)}, ${token_hash(token)}) RETURNING ${cols_user()}".returning_one<User>())?
         shown_once(UserToken { id: user.id, token })
     }
 
     fn renew(id: i64) -> http.With<UserToken> fails { std.NotFound, Refused } {
-        let token = new_token()?
+        let token = vein_token()?
         let found = db(try sql"UPDATE users SET token_hash = ${token_hash(token)}, updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_user()}".returning_opt<User>())?
         let user = found ?? fail std.NotFound {}
         shown_once(UserToken { id: user.id, token })
@@ -2219,7 +2219,7 @@ MAIN_FILES = '''                if apply_sql_files() is .Some(problem) { give_up
 '''
 
 MAIN_KEY = '''        let key = std.sys.Env.var("API_KEY") ?? ""
-        if key.len() < 32 {
+        if %server%key.len() < 32 {
             give_up("API_KEY must have at least 32 bytes")
         }
 '''
@@ -3673,7 +3673,7 @@ def plan(spec, lock, files):
         background=f"                let beside = fork {{ vein_background(pool{', std.sys.Env.snapshot()' * ('std.sys.Env' in apart)}) }}\n                defer std.tasks.Task.join_ok<()>(move beside)\n" * bool(background),
         served=' ?? give_up("the server stopped")' if background else "?",
         boot=fill(MAIN_BOOT, checks="".join(f"            if {name}() is .Some(why) {{ give_up(why) }}\n" for name in boots)) * bool(boots),
-        key=MAIN_KEY * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
+        key=fill(MAIN_KEY, server="std.os.args().len() == 0 && " * bool(jobs)) * auth, migrate=fill(MAIN_MIGRATE, steps=migrate_steps) * bool(migrate_steps))
     if resources:
         out["gen/gather.blood"] = HEAD + fill(GATHER, net=NET, pass_=pool_calls("run_batch", "exec_script", "begin", "commit", "rollback", "run_savepoint"))
     if background:
@@ -4410,6 +4410,10 @@ fn refusal(why: Stop) -> http.Response {
     assert '"send-mail" => job_send_mail(rest),' in jobs and "fork { vein_background(pool) }" in jobs and "background" not in mine["gen/main.blood"]
     for text in ("pub fn job_x() -> u8 {\n}", "pub fn job_x(args: Vec<str>) -> u8 fails { E } {\n}", "pub fn background() needs { Caller } {\n}"):
         assert refused(base, {"jobs.blood": text}), text
+    keys = base.replace("products\n", "products auth\n")
+    keyed, plain = run(keys, {"jobs.blood": "pub fn job_tick(args: Vec<str>) -> u8 {\n}"})["gen/main.blood"], run(keys)["gen/main.blood"]
+    assert "if std.os.args().len() == 0 && key.len() < 32" in keyed and "if key.len() < 32" in plain, "a job answers no request, so it asks no API_KEY"
+    assert 'test "slow"' in failure("app.slow (depth 0, Direct) native\n  timeout cases=1: case timed out after 30000 ms\napp.fine (depth 0, Direct) native\n  pass cases=1\n")
     assert "min<u64>(WORKERS," in run(base, {"limits.blood": "const WORKERS: u64 = 32"})["gen/main.blood"] and "min<u64>(sql.pg.DEFAULT_MAX_SIZE," in mine["gen/main.blood"]
     for text in ("pub layer AppAround: http.App needs { sql.Db } { .. }", "pub layer AppAround: http.App needs { http.App, Lost } { .. }", "pub layer AOnce: A needs { Caller } { }", around["around.blood"] + "\npub layer AppAround: http.App needs { http.App } { .. }"):
         assert refused(base, {"a.blood": text}), f"accepted: {text}"
@@ -4602,7 +4606,7 @@ def failure(output):
     # A trap prints mangled names and a backtrace that say nothing about the spec or the rules.
     blocks = re.split(r"^(?=app\.)", re.sub(r"#[0-9a-f]{12,}|^(backtrace:|  #\d).*\n", "", output, flags=re.M), flags=re.M)
     blocks = [re.sub(r"^app\.(.*) \(depth .*", r'test "\1"', re.sub(r"^  fail cases=\d+: ", "  fail\n", b, flags=re.M)) for b in blocks]
-    for block in [b for b in blocks if re.search(r"^  fail$|blood trap", b, re.M)] or [output]:
+    for block in [b for b in blocks if re.search(r"^  fail$|^  timeout |blood trap", b, re.M)] or [output]:
         lines = [x for x in block.split("\n") if x.strip() and not x.startswith(("VEIN-", "  rerun", "  fail", "query-v2", "listed=", "ok ", "blood failure: assert failed"))]
         lines = list(dict.fromkeys(lines))
         out += lines[:8] + [f"... and {len(lines) - 8} more lines"] * (len(lines) > 8)
