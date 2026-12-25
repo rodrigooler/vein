@@ -137,3 +137,11 @@ test "a hash that is no argon2id takes as long to refuse as an unknown name" {
         assert time_of_refusal("ana")? * 4 > time_of_refusal("eva")?
     }
 }
+
+test "a session written by the program before still opens" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        ran(sql"INSERT INTO sessions(token, member_id, expires_at, seen_at) VALUES(encode(sha256('from-before'), 'hex'), $ana::uuid, now() + interval '1 day', now())")
+        assert Session.holder(["from-before"])?.is_some()
+    }
+}
