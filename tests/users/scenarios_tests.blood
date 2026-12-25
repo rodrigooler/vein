@@ -107,3 +107,30 @@ test "a read says 401, then 403, then what it found" {
         assert e.http_get().by(ana).status() == 401 && TestCall { method: "GET", path: "/entries" }.by(ana).status() == 401
     }
 }
+
+test "a role that left the model reads nothing" {
+    provide { Fresh } {
+        let p = TestProduct { sku: "pen" }.made()
+        let ana = test_user(.Clerk)
+        assert p.http_get().by(ana).status() == 200
+        let _ = sql"UPDATE users SET role = 'auditor' WHERE id = $ana".exec()?
+        assert p.http_get().by(ana).status() == 500 && TestCall { method: "GET", path: "/products" }.by(ana).status() == 500
+    }
+}
+
+fn ninety_by(n: i64, pool: sql.pg.Pool, gate: VeinGate) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { VeinGathered(pool, gate) } { (try sql"/* by key */ SELECT (90 / $n)::bigint".scalar<i64>()).ok() ?? -1 }
+}
+
+test "a lookup that fails breaks only its own request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = scene_open(scene_url()?)?
+        defer pool.close()
+        let gate = VeinGate.new()
+        defer gate.close()
+        let by: Vec<i64> = []
+        for i in 0..200 { by.push((i % 10).to_i64()) }
+        let got = std.tasks.par_map(by, |n| ninety_by(n, pool, gate))
+        for i in 0..by.len() { assert got[i] == (if by[i] == 0 { -1 } else { 90 / by[i] }) }
+    }
+}

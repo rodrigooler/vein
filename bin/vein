@@ -957,7 +957,7 @@ impl sql.FromVal for %E% {
 '''
 
 LIST = '''    fn list(q: %S%Query, req: http.Request) -> Page<%P%> fails { Refused } {
-%may_read%        known_params(req, [%known%])?
+%token%        known_params(req, [%known%])?
         if q.limit < 1 || q.limit > 100 { fail Refused.Invalid }
 %param_checks%        let matches = sql.and_all([
             sql"id > ${q.after}",
@@ -1048,7 +1048,7 @@ pub service %S% {
 pub layer %S%Sql: %S% needs { %needs% } {
 %list%
     fn get(id: i64%get_param%) -> %P% fails { std.NotFound, Refused } {
-%may_read%        let found = db(try sql"/* by key */ SELECT ${cols_%name%()} FROM %table% WHERE id = $id%read_scope%".query_opt<%P%>())?
+%token%        let found = db(try sql"/* by key */ SELECT ${cols_%name%()} FROM %table% WHERE id = $id%read_scope%".query_opt<%P%>())?
         found ?? fail std.NotFound {}
     }
 
@@ -1450,7 +1450,7 @@ USER_MOUNT = '''        let .Some(found) = (try caller(r.bearer())).ok() else { 
 '''
 
 # A read asks for its rows and its token in one message, and answers 200 only with rows that the token may see.
-READ_MOUNT = '''        if r.method() is .Get {
+READ_MOUNT = '''        if r.method() is .Get || r.method() is .Head {
             let token = r.bearer() ?? return unauthorized()
             let answer = provide { VeinNobody, %layer% } { %S%.handle(mut r) }
             if answer.status == 200 { return answer }
@@ -1836,7 +1836,7 @@ def users_file(users):
     cols = ["id", "name", "role", "token_hash IS NOT NULL AS active"] + [select(f) for f in TIMES]
     return HEAD + enum_file(users, role) + fill(
         USERS, cols=", ".join(cols), checks=check(name), first_role=pascal(role["args"][0]),
-        list=fill(LIST, P="User", S="Users", name="user", table="users", known='"after", "limit"', may_read="", param_checks="", predicates="", empty=""))
+        list=fill(LIST, P="User", S="Users", name="user", table="users", known='"after", "limit"', token="", param_checks="", predicates="", empty=""))
 
 
 def may(allowed, role="Caller.role()", refuse="fail Refused.Forbidden"):
@@ -1846,10 +1846,9 @@ def may(allowed, role="Caller.role()", refuse="fail Refused.Forbidden"):
     return f"        if {others} {{ {refuse} }}\n"
 
 
-def reader(r):
-    """SQL for the id of the user whose token this is, when that role may read r."""
-    allowed = r["access"]["read"]
-    return "SELECT id FROM users WHERE token_hash = $hash" + f" AND role IN ({', '.join(repr(role) for role in allowed)})" * bool(allowed)
+def reader(r, roles):
+    """SQL for the id of the user whose token this is, when that role may read r. A role that left the model reads nothing."""
+    return f"SELECT id FROM users WHERE token_hash = $hash AND role IN ({', '.join(repr(role) for role in r['access']['read'] or roles)})"
 
 
 def needs_key(r):
@@ -2264,7 +2263,7 @@ def action_file(r, a, needs, settle):
             fill(ACTION_HANDLER, may=may(a["roles"]), validate=f"        validate_{a['name']}(input)?\n" * has, tx=fill(TX, call=f"once_{a['name']}(id{common['pass']}, key)"), **common), out)
 
 
-def resource_file(r, needs, roles=()):
+def resource_file(r, needs, roles=(), own_sql=False):
     fields, inputs = r["fields"], from_client(r)
     computed = [f for f in fields if f["computed"]]
     values = {f["name"]: sql_value(f, f["start"]) if "start" in f else bound(f, f["name"] if f["computed"] else "input." + f["name"]) for f in fields}
@@ -2280,7 +2279,8 @@ def resource_file(r, needs, roles=()):
     alone = not ruled and not own_refs and all(is_pure(n, rule) for n, rule in rules.items() if n.startswith("compute_"))
     alone_create = alone and not needs_key(r) and all(is_pure(n, rules[n]) for n in ["before_create"] if n in rules)
     # A saved answer comes before the rules, so only a create without them may ask for both at once.
-    whole_create = alone and not computed and "before_create" not in rules
+    # The app's own SQL may give the table a constraint that two retries break before they meet on their key.
+    whole_create = alone and not computed and "before_create" not in rules and not own_sql
     alone_update = alone and not frozen and "before_update" not in rules
     alone_delete = not frozen and "before_delete" not in rules
     tx = {f"tx_{op}": f"        {op}_{r['name']}({args})?\n" if single else fill(TX, call=f"{op}_{r['name']}({args})") for op, args, single in (
@@ -2298,15 +2298,16 @@ def resource_file(r, needs, roles=()):
              "sets": ", ".join(f"{n} = {v}" for n, v in values.items() if n not in [f["name"] for f in fields if "start" in f])}
     before_update = when(r, "before_update", "old, input")
     params = [(f, param, op) for f in fields for param, op in filters(f)]
-    allowed = {f"may_{op}": may(who) for op, who in r["access"].items()}
+    allowed = {f"may_{op}": may(who) for op, who in r["access"].items() if op != "read"}
     filtered = "".join(f"            sql.opt(q.{p}, |v| sql\"{f['name']} {op} ${{sql.bind(v)}}\"),\n" for f, p, op in params)
     predicates = '            sql"owner_id = ${Caller.id()}",\n' * r["owner"] + filtered
-    read = {"predicates": predicates, "empty": "", "may_read": ""}
+    read, token = {"predicates": predicates, "empty": ""}, ""
     if roles:
-        seen = f"owner_id = ({reader(r)})" if r["owner"] else f"EXISTS ({reader(r)})"
-        read = {"predicates": f'            sql"{seen}",\n' + filtered, "may_read": "        let hash = token_hash(req.bearer() ?? fail Refused.Forbidden)\n",
-                "empty": f'        // Rows prove the token. An empty page proves nothing.\n        if items.is_empty() && db(try sql"{reader(r)}".scalar_opt<i64>())? is .None {{ fail Refused.Forbidden }}\n'}
-    allowed["may_read"] = read["may_read"]
+        known, own = f"EXISTS ({reader(r, roles)})", f"owner_id = ({reader(r, roles)})"
+        seen, token = own if r["owner"] else known, "        let hash = token_hash(req.bearer() ?? fail Refused.Forbidden)\n"
+        # Of an unknown token nothing is the owner, and without EXISTS the database walks the whole table to find that out.
+        read = {"predicates": f'            sql"{known}",\n' + f'            sql"{own}",\n' * r["owner"] + filtered,
+                "empty": f'        // Rows prove the token. An empty page proves nothing.\n        if items.is_empty() && db(try sql"{reader(r, roles)}".scalar_opt<i64>())? is .None {{ fail Refused.Forbidden }}\n'}
     return HEAD + "".join(enum_file(r, f) for f in fields if f["type"] == "enum") + fill(
         RESOURCE, P=r["P"], S=r["S"], name=r["name"], table=r["table"], arg="input" if checks else "_input", checks=checks,
         action_routes="".join(a[0] for a in acts), action_handlers="".join(a[1] for a in acts),
@@ -2318,7 +2319,7 @@ def resource_file(r, needs, roles=()):
         fields="".join(f"    {f['name']}: {blood_type(r, f)}{' = ' + literal(r, f, f['start']) if 'start' in f else ''},\n" for f in fields),
         params="".join(f"    {p}: Option<{base_type(r, f)}> = .None,\n" for f, p, _ in params),
         # shortcut: only ref and unique columns have an index, add one to a filter that gets slow on a big table.
-        list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], **read,
+        list=fill(LIST, P=r["P"], S=r["S"], name=r["name"], table=r["table"], token=token, **read,
                   known=", ".join(f'"{p}"' for p in ["after", "limit"] + [p for _, p, _ in params]),
                   param_checks="".join(param_check(f, p) for f, p, _ in params)),
         owner_field="    owner_id: i64,\n" * r["owner"], scope=scope, read_scope=f" AND {seen}" if roles else scope,
@@ -2327,7 +2328,7 @@ def resource_file(r, needs, roles=()):
         body_parts="".join(map(body_part, sorted(inputs, key=lambda f: f["name"]))),
         key_source='@http.headers(key: "Idempotency-Key")' if needs_key(r) else "@http.request(req)",
         key_param="key: str" if needs_key(r) else "req: http.Request", once=once, needs=needs, own_refs=own_refs,
-        cols=", ".join(["id"] + [select(f) for f in columns(r)]), **stored, **allowed, **tx
+        cols=", ".join(["id"] + [select(f) for f in columns(r)]), token=token, **stored, **allowed, **tx
     ) + helpers(r, needs, params, predicates, settle) + settle_file(r) + "".join(a[2] for a in acts)
 
 
@@ -2858,7 +2859,7 @@ def plan(spec, lock, files):
     for r in resources:
         samples += fill(SAMPLE, P=f"New{r['P']}", **sample(r, from_client(r), r["checks"])) * (not r["sampled"])
         samples += "".join(fill(SAMPLE, P=a["P"], **sample(a, a["fields"])) for a in r["actions"] if a["fields"] and not a["sampled"])
-        out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles or hook else "sql.Db", roles)
+        out[f"gen/{r['table']}.blood"] = resource_file(r, "sql.Db, Caller" if roles or hook else "sql.Db", roles, any(re.search(rf"\b{r['table']}\b", text) for text in scripts.values()))
         untouched = not any(p["sampled"] or [n for n in p["rules"] if n.startswith("compute_") or n in ("before_create", "before_update", "before_delete")] for p in parents(r) + [r])
         sections += test_section(r, roles, layers_in_tests, untouched)
     # vein has no credentials that the app's authenticate accepts: there the scenarios of the app are the test.
@@ -3373,17 +3374,21 @@ fn list(id: i64, req: http.Request, q: VisitPage) -> VisitList {
     keyed = "resource item items key\n  size int required\n  total int required start=0\n"
     assert whole(run(keyed), "items") and "sql.Db.begin" not in body(run(keyed)["gen/items.blood"], "create") and "${0}" not in run(keyed)["gen/items.blood"]
     for spec, files in ((keyed, {"item.blood": "pub fn Item.before_create(i: NewItem) fails { Refused } {}\n"}), ("resource kind kinds\n  a int\n" + keyed + "  kind_id ref(kind) required\n  limit 5 per kind_id\n", {}),
-                        (keyed + "  sum int required computed\n", {"item.blood": "pub fn Item.compute_sum(i: NewItem) -> i64 { 1 }\n"}), (keyed + "  check size > total\n", {})):
+                        (keyed + "  sum int required computed\n", {"item.blood": "pub fn Item.compute_sum(i: NewItem) -> i64 { 1 }\n"}), (keyed + "  check size > total\n", {}), (keyed, {"migrations/1.sql": "ALTER TABLE IF EXISTS items ADD EXCLUDE (size WITH =);"})):
         made = run(spec, files)
         assert not whole(made, "items") and "sql.Db.begin" in body(made["gen/items.blood"], "create"), f"one statement in spite of {spec} {files}"
         assert ("Item.save(row)?" in made["gen/items.blood"]) == (" limit " in spec or " check " in spec), "add_<field> skips a check"
+    assert whole(run(keyed, {"migrations/1.sql": "CREATE TABLE items_seen(a INT);"}), "items")
     assert "size::numeric + $by::bigint BETWEEN -9223372036854775808 AND 9223372036854775807 " in run(keyed)["gen/items.blood"]
     # A read of an app with users proves the token in its own statement, so it asks nobody else who calls.
-    for table, seen in (("products", "EXISTS (SELECT id FROM users WHERE token_hash = $hash)"), ("sales", "owner_id = (SELECT id FROM users WHERE token_hash = $hash)")):
+    asks = "(SELECT id FROM users WHERE token_hash = $hash AND role IN ('clerk', 'boss'))"
+    for table, seen in (("products", "EXISTS " + asks), ("sales", "owner_id = " + asks)):
         reads = body(three[f"gen/{table}.blood"].split("Sql: ")[1], "get") + body(three[f"gen/{table}.blood"].split("Sql: ")[1], "list")
-        assert reads.count(seen) == 2 and "Caller" not in reads and "if items.is_empty() && " in reads, reads
+        assert reads.count(seen) == 2 and f'sql"EXISTS {asks}",' in reads and "Caller" not in reads and "if items.is_empty() && " in reads, reads
     only = run(shop.replace("read=any write=boss", "read=boss write=boss", 1))
     assert "token_hash = $hash AND role IN ('boss'))" in body(only["gen/products.blood"].split("Sql: ")[1], "get") and "if user.role != UserRole.Boss { return http.Response.status_problem(403) }" in body(only["gen/app.blood"].split("ApiLive")[1], "products")
+    # HEAD runs the handler of GET, and a scenario cannot send one.
+    assert "if r.method() is .Get || r.method() is .Head {" in body(only["gen/app.blood"].split("ApiLive")[1], "products")
     # Only what finds one row by its key may share a message with other requests.
     assert sorted(line.split("FROM ")[1].split(" =")[0] for path, text in three.items() if path.startswith("gen/") for line in text.split("\n") if 'sql"/* by key */ ' in line) == ["products WHERE id", "sales WHERE id", "users WHERE token_hash"]
     assert "VeinGathered(pool, gate)" in one["gen/main.blood"] and "gate" not in run(None, {"a.blood": "namespace app\n//@public GET /x\nfn x() -> http.Response {\n}\n"})["gen/main.blood"]
