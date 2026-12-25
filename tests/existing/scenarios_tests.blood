@@ -58,14 +58,27 @@ test "a patch leaves what was not sent, also on the first write" {
     }
 }
 
+test "a word of SQL is a name, and a time is found by its own value" {
+    provide { Fresh } {
+        for user in ["ana", "bia"] { let _ = sql"INSERT INTO \"order\"(\"user\") VALUES($user)".exec()? }
+        assert Visit.count(VisitFilter { user: .Some("postgres") })? == 0
+        let bia = Visit.list(VisitFilter { user: .Some("bia") })?[0].clone()
+        assert Visit.get(bia.at, "bia")? == .Some(bia.clone())
+        assert Visit.put(Visit { note: "put", ..bia.clone() })? == () && Visit.count(VisitFilter {})? == 2
+        assert Visit.patch(bia.at, "bia", VisitPatch { note: .Some("patched") })? == ()
+        assert Visit.get(bia.at, "bia")? == .Some(Visit { note: "patched", ..bia.clone() })
+        assert Visit.delete(VisitFilter { at: .Some(bia.at.clone()), user: .Some("bia") })? == 1 && Visit.first(5, VisitFilter {})?[0].user == "ana"
+    }
+}
+
 fn ids(rows: Vec<Alert>) -> Vec<str> { rows.map { a => a.id.clone() } }
 
 test "every type goes in and comes out" {
     provide { Fresh } {
         let ana = joined("ana")
         let made = Alert.create(Alert { member_id: ana.clone(), kind: "brand", max_cents: 5, starts_on: .Some("2026-02-28"), seen_at: .Some("2026-02-28T12:00:00.250Z") })?
-        assert made.filter == "{\"q\": \"it's $$5\"}" && made.max_cents == 5 && made.created_at.ends_with("Z") && made.created_at.len() == 24
-        assert made.starts_on == .Some("2026-02-28") && made.seen_at == .Some("2026-02-28T12:00:00.250Z")
+        assert made.filter == "{\"q\": \"it's $$5\"}" && made.max_cents == 5 && made.created_at.ends_with("Z") && made.created_at.len() == 27
+        assert made.starts_on == .Some("2026-02-28") && made.seen_at == .Some("2026-02-28T12:00:00.250000Z")
         let bare = Alert.create(Alert { member_id: ana.clone(), kind: "search", max_cents: 0 })?
         assert bare.starts_on is .None && bare.seen_at is .None && bare.id != made.id
         assert ids(Alert.list(AlertFilter { member_id: .Some(ana.clone()) })?) == [bare.id.clone(), made.id.clone()]

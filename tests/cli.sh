@@ -222,6 +222,30 @@ one_line "no authenticate"
 sed 's/HelloLive/HelloPublic/' hello.blood >hello.tmp && mv hello.tmp hello.blood
 want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
 want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+# A model that says something else than the database: every mismatch in one run.
+mkdir -p "$tmp/had/migrations" && cd "$tmp/had" && cp "$root/template/package.blood" "$root/template/package.lock" .
+cat >migrations/1.sql <<'EOF'
+CREATE TABLE notes (id BIGINT PRIMARY KEY, title TEXT NOT NULL, body TEXT, why TEXT NOT NULL, gone_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE tags (a TEXT NOT NULL, b TEXT); CREATE UNIQUE INDEX ON tags (a, lower(b));
+CREATE TABLE late (a TEXT NOT NULL, UNIQUE (a) DEFERRABLE);
+EOF
+cat >model.blood <<'EOF'
+namespace app.model
+@derive(Table) @Table(existing: "id", soft_delete: "gone_at", touch: "sent_at")
+pub struct Note { id: i64, title: i64, body: str, why: Option<str> }
+@derive(Table) @Table(existing: "a")
+pub struct Tag { a: str }
+@derive(Table) @Table(existing: "a", table: "late")
+pub struct Late { a: str }
+EOF
+want 1 "no route yet" "$vein" check
+printf 'namespace app\n\n//@public GET /tags\nfn tags() -> Vec<Tag> needs { sql.Db } fails { Refused } { Tag.list(TagFilter {})? }\n' >tags.blood
+want 1 "notes.title is text" "$vein" check
+for line in "notes.body may be null: write Option" "notes.why is never null: write it without Option" "notes has no column sent_at" "notes.gone_at is never null: soft_delete" \
+    "tags has no primary key or unique index on a" "late has no primary key or unique index on a"; do
+    echo "$out" | grep -qF "$line" || bad "a wrong model does not show: $line"
+done
+cd "$tmp/bare" || exit 1
 # A job and what runs beside the server.
 cat >jobs.blood <<'EOF'
 namespace app

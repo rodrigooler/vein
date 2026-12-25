@@ -11,7 +11,7 @@ CREATE TABLE prefs (
   department text NOT NULL DEFAULT '',
   opt_out boolean NOT NULL DEFAULT false,
   most_cents int NOT NULL DEFAULT 0,
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL
 );
 CREATE TABLE favorites (
   member_id uuid NOT NULL REFERENCES members(id),
@@ -34,4 +34,11 @@ CREATE TABLE alerts (
   starts_on date,
   seen_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
+);
+-- Names that are words of SQL, and a time of the database in the key.
+CREATE TABLE "order" (
+  at timestamptz NOT NULL DEFAULT now(),
+  "user" text NOT NULL,
+  note text NOT NULL DEFAULT '',
+  PRIMARY KEY (at, "user") INCLUDE (note)
 );

@@ -34,3 +34,6 @@ pub struct Alert {
     seen_at: Option<Timestamp>,
     @Table(computed: true) created_at: Timestamp,
 }
+
+@derive(Table) @Table(existing: "at, user", table: "order", order: "at, user desc")
+pub struct Visit { at: Timestamp, user: str, note: str = "" }

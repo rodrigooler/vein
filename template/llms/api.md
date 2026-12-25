@@ -106,15 +106,15 @@ pub struct Favorite { member_id: Uuid, product_id: str }
 ```
 
 - Declare only the columns that you use: a new row gets the defaults of the database for the others. `computed: true` on a field that the database fills, `filter: true` on one to filter by; the key always filters.
-- `order`: of the lists, the key when absent. `soft_delete`: the time a row was taken away; every function sees only the rows without it. `touch`: a time that `put` and `patch` set to now.
+- `order`: of the lists, the key when absent. `soft_delete`: the time a row was taken away; every function sees only the rows without it. `touch`: a time that `create`, `put` and `patch` set to now. A `Timestamp` comes back in UTC with microseconds, so it finds its own row.
 
 | Function | |
 |---|---|
 | `Favorite.get(member, product)?` | `Option<Favorite>` |
 | `Favorite.list(FavoriteFilter { member_id: .Some(id) })?`, `Favorite.first(500, ...)?`, `Favorite.count(...)?` | the rows that match, at most 500 of them, how many |
 | `Favorite.create(Favorite { ... })?` | a new row, 409 when the key is taken. Gives the row when it has a `computed` field |
-| `Favorite.put(Favorite { ... })?` | new, or over the row with its key; it also brings back a deleted one |
-| `Prefs.patch(member, PrefsPatch { opt_out: .Some(true) })?` | only what is given, new or not. For a table whose fields all start with a value |
+| `Favorite.put(Favorite { ... })?` | new, or over the row with its key; it also brings back a deleted one. Not for a key that is `computed` |
+| `Prefs.patch(member, PrefsPatch { opt_out: .Some(true) })?` | only what is given, new or not. For a table without `soft_delete` whose fields all start with a value |
 | `Favorite.delete(FavoriteFilter { ... })?` | how many it took away. A filter without a field is refused |
 
 Each is one statement and fails with `Refused`: to answer it your way, write `fn refusal(why: Refused) -> http.Response`. A row without a `Json` field can be the answer of a route. Anything else, such as a join or `clicks = clicks + 1`, is SQL of yours.
