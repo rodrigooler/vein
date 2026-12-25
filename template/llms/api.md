@@ -89,7 +89,35 @@ fn add_note(input: NewNote) -> Note needs { sql.Db } fails { Stop } { ... }
 A HTTP call: need `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`, then `provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { (try http.Client.get(url)).ok() }`. Never inside a transaction: it would hold a connection.
 In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-api-key", "k")] }.answer()`.
 
-**SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of the model. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `MIGRATE=off` starts without touching the schema, for a server whose role may not change it: apply the files first with one that may. `Fresh` empties only the tables of the model: a scenario empties yours with its own `TRUNCATE`.
+**SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of the model. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `MIGRATE=off` starts without touching the schema, for a server whose role may not change it: apply the files first with one that may. `Fresh` empties only the tables of the model, those with `existing` too: a scenario empties your others with its own `TRUNCATE`.
+
+**Tables that the database already has**: `existing` names the primary key of a table that `migrations/*.sql` makes. vein writes its SQL and nothing else: no migration, no route, no `id`, `created_at` or `updated_at` of its own. `vein check` compares the struct with the table that `migrations/*.sql` makes and names each line that disagrees; it never sees your production database, so keep those files equal to its schema.
+
+```blood
+@derive(Table) @Table(existing: "member_id", table: "prefs", touch: "updated_at")
+pub struct Prefs {
+    member_id: Uuid,                       // str in your code, also Json, Date and Timestamp
+    sizes: Json = Json { text: "[]" },
+    opt_out: bool = false,
+}
+
+@derive(Table) @Table(existing: "member_id, product_id", order: "created_at desc", soft_delete: "deleted_at")
+pub struct Favorite { member_id: Uuid, product_id: str }
+```
+
+- Declare only the columns that you use: a new row gets the defaults of the database for the others, and one that is `NOT NULL` without a default makes `create`, `put` and `patch` fail. `computed: true` on a field that the database fills, `filter: true` on one to filter by; the key always filters.
+- `order`: of the lists, the key when absent. `soft_delete`: the time a row was taken away; every function sees only the rows without it. vein does not guess it: leave it out of a table that has such a column and you read the removed rows, and `delete` really deletes. `touch`: a time that `create`, `put` and `patch` set to now. A `Timestamp` comes back in UTC with microseconds, so it finds its own row.
+
+| Function | |
+|---|---|
+| `Favorite.get(member, product)?` | `Option<Favorite>` |
+| `Favorite.list(FavoriteFilter { member_id: .Some(id) })?`, `Favorite.first(500, ...)?`, `Favorite.count(...)?` | the rows that match, at most 500 of them, how many |
+| `Favorite.create(Favorite { ... })?` | a new row, 409 when the key is taken. Gives the row when it has a `computed` field |
+| `Favorite.put(Favorite { ... })?` | new, or over the row with its key; it also brings back a deleted one. Not for a key that is `computed` |
+| `Prefs.patch(member, PrefsPatch { opt_out: .Some(true) })?` | only what is given, new or not. For a table without `soft_delete` whose fields all start with a value |
+| `Favorite.delete(FavoriteFilter { ... })?` | how many it took away. A filter without a field is refused |
+
+Each is one statement and fails with `Refused`: to answer it your way, write `fn refusal(why: Refused) -> http.Response`. A row without a `Json` field can be the answer of a route. Anything else, such as a join or `clicks = clicks + 1`, is SQL of yours.
 
 **Who calls**: write `authenticate` and it guards every generated table and every `Live` layer, instead of `UserRole`, `/users` and `API_KEY`.
 
@@ -104,6 +132,7 @@ pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs
 }
 ```
 
+- `id` may be `str`, such as a uuid, in an app whose tables all have `existing`.
 - The `Err` is the answer: 401, 403 for a missing scope (`req.method()`, `req.path()`) or CSRF header, 503. A cookie: `http.Cookie.get(req.header("cookie") ?? "", "session")`.
 - `db` holds PostgreSQL settings, applied with `set_config(name, value, true)` in every statement and transaction of the request and gone after it: `role` and what your row level security policies read. `[]` for none. A single statement then costs a transaction. `authenticate` itself and `Public` layers use the plain connection; a `Public` one scopes itself with `provide { DbAs([("role", "app_user")]) } { ... }`.
 - `Caller.id()` and `Caller.principal()` in rules and routes. `owner: true` compares `owner_id` with `Principal.id`. The database role needs rights on the generated tables: `ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;` in your first file.

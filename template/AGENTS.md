@@ -11,7 +11,7 @@ One folder per subject of the business, with everything of it inside: a new subj
 | `orders/orders_tests.blood` | what must happen, over the real API and PostgreSQL |
 | `auth/model.blood` | the roles of the users |
 
-Only for what tables and rules cannot say ([llms/api.md](llms/api.md), By hand): `orders/routes.blood`, your own routes; `auth/authenticate.blood`, who calls; `providers/<name>.blood`, the calls to one outside service; `jobs/<name>.blood`, work that cron runs; `migrations/*.sql`, SQL of yours.
+Only for what tables and rules cannot say ([llms/api.md](llms/api.md), By hand): `orders/routes.blood`, your own routes; `auth/authenticate.blood`, who calls; `providers/<name>.blood`, the calls to one outside service; `jobs/<name>.blood`, work that cron runs; `migrations/*.sql`, SQL of yours. A database that already has its tables: `@Table(existing: ...)` in `model.blood` gives you their SQL.
 A route about two subjects goes to the one its path names, and a test next to what it tests.
 vein reads the `.blood` files of every folder, and no name of a folder changes the API. Two names are special: SQL runs only from the `migrations/` of the root, and Blood keeps a folder `tests/` out of the server, so only `*_tests.blood` may be in one. An app that keeps `model.blood`, `rules/` and `scenarios_tests.blood` in its root works the same: follow the layout you find.
 

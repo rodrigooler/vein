@@ -36,15 +36,16 @@ KEYS = {"name": "create_idempotency_keys", "up": "CREATE TABLE idempotency_keys(
 FIELD_TYPE = r"(str|int|money|bool|date|timestamp|enum|ref)(?:\(([^()]*)\))?"
 BLOOD_WORDS = set("""break const continue else enum false fn for if let loop match move mut namespace priv recur region
 requires ensures return self struct test true while""".split())
-# PostgreSQL reserved words, then names Postgres or the generated code already uses.
-RESERVED = BLOOD_WORDS | set("""all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate
+# PostgreSQL reserved words: as the name of a column they need quotes, or "user" reads the role of the connection.
+SQL_WORDS = set("""all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate
 collation column concurrently constraint create cross current_catalog current_date current_role current_schema
 current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign
 freeze from full grant group having ilike in initially inner intersect into is isnull join lateral leading left like
 limit localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary
 references returning right select session_user similar some symmetric system_user table tablesample then to trailing
-true union unique user using variadic verbose when where window with
-id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle idempotency_keys by""".split())
+true union unique user using variadic verbose when where window with""".split())
+# Those, then names Postgres or the generated code already uses.
+RESERVED = BLOOD_WORDS | SQL_WORDS | set("""id created_at updated_at owner_id ctid oid tableoid xmin xmax cmin cmax app migrations schema_migrations key main handle idempotency_keys by""".split())
 # Action names that would clash with a generated function or path.
 TAKEN = BLOOD_WORDS | set("list get create update delete remove once lock settle handle new str int money bool date timestamp enum ref".split())
 HOOK_TYPES = "Principal Caller SignedIn DbAs".split()
@@ -402,7 +403,7 @@ def parse(text, where=None, tables_needed=True, hook=False, inputs=None):
 
 # What app.model needs to compile. The compiler checks names and types, bin/vein reads the values.
 MODEL = '''
-/// On the struct: table, path, auth, owner, key, read, create, update, delete, write, freeze, limit, check, reserve. On a field: unique, filter, computed, formula, min, max.
+/// On the struct: table, path, auth, owner, key, read, create, update, delete, write, freeze, limit, check, reserve%kept%. On a field: unique, filter, computed, formula, min, max.
 pub struct TableAttrs {
 %table%}
 
@@ -439,6 +440,16 @@ pub trait Action { fn marker() -> bool }
 ON_FIELD = {"unique": "bool", "filter": "bool", "computed": "bool", "formula": "str", "min": "i64", "max": "i64"}
 ON_TABLE = {"table": "str", "path": "str", "auth": "bool", "owner": "bool", "key": "bool", **dict.fromkeys(("read", "create", "update", "delete", "write", "freeze", "limit", "check", "reserve"), "str")}
 ON_ACTION = {"roles": "str", "change": "str"}
+# A table that the database already has: only its SQL is generated.
+ON_KEPT = {"existing": "str", "table": "str", "order": "str", "soft_delete": "str", "touch": "str"}
+# Only in the model of an app that has one.
+MODEL_KEPT = '''
+/// "6f1c2c0e-3b1a-4a35-9a53-0d6a2c1a9f10"
+pub struct Uuid { text: str }
+
+/// A document: Json { text: "[]" }
+pub struct Json { text: str }
+'''
 # Only in the model of an app that declares an input.
 MODEL_INPUT = '''
 /// On the struct: check. On a field: min, max, format.
@@ -488,8 +499,13 @@ class Reader:
         return found
 
     def value(self):
-        """A literal as text. An enum value keeps its dot: ".Open"."""
+        """A literal as text. An enum value keeps its dot: ".Open". A document is Json { text: "[]" }."""
         token = "." if self.skip(".") else self.take()
+        if token == "Json" and self.skip("{"):
+            self.take("text"), self.take(":")
+            token = self.value()
+            self.take("}")
+            return token
         if token[0] == '"':
             return json.loads(token)
         if token == "." or self.skip("."):
@@ -556,17 +572,19 @@ def settings(attributes, trait, known, at):
 
 
 def spec_of(files):
-    """Model files -> the lines that parse() reads, and where each one comes from."""
+    """Model files -> the lines that parse() reads, where each one comes from, and the tables with existing: for kept_file()."""
     items = {}
     for path, text in files.items():
         for item in Reader(path, text).items():
             need(item["name"] not in items, f"{item['at']}: {item['name']} is declared twice")
             items[item["name"]] = item
     derived = lambda trait: [i for i in items.values() if i["kind"] == "struct" and trait in i["attributes"].get("derive", {})]
-    tables, actions, inputs = {t["name"]: t for t in derived("Table")}, derived("Action"), derived("Input")
+    kept = [t for t in derived("Table") if "existing" in t["attributes"].get("Table", {})]
+    tables, actions, inputs = {t["name"]: t for t in derived("Table") if t not in kept}, derived("Action"), derived("Input")
     for i in items.values():
-        need(i["kind"] == "enum" or i in actions or i in inputs or i["name"] in tables, f"{i['at']}: put @derive(Table), @derive(Action) or @derive(Input) above struct {i['name']}")
+        need(i["kind"] == "enum" or i in actions or i in inputs or i in kept or i["name"] in tables, f"{i['at']}: put @derive(Table), @derive(Action) or @derive(Input) above struct {i['name']}")
         need(i["kind"] == "struct" or all(pascal(snake(v)) == v for v in i["parts"]), f"{i['at']}: enum values are PascalCase: InTransit is in_transit in JSON")
+    need(tables or not actions, f"{actions and actions[0]['at']}: an action changes a row of a table of vein, and this model has none: write a //@route")
     lines, done, used = [], [], {"UserRole"}
 
     def field(owner, f, trait, known):
@@ -643,12 +661,197 @@ def spec_of(files):
         lines.extend((f"  check {part.strip()}", i["at"]) for part in settings(i["attributes"], "Input", {"check": "str"}, i["at"]).get("check", "").split(";") if part.strip())
     unused = [i for i in items.values() if i["kind"] == "enum" and i["name"] not in used]
     need(not unused, f"{unused and unused[0]['at']}: no field uses enum {unused and unused[0]['name']}")
-    return [text for text, _ in lines], [at for _, at in lines]
+    return [text for text, _ in lines], [at for _, at in lines], [kept_table(t) for t in kept]
 
 
-def model_file(inputs=()):
+def model_file(inputs=(), kept=()):
     attrs = lambda known: "".join(f"    pub {k}: {t} = {dict(bool='false', i64='0', str=chr(34) * 2)[t]},\n" for k, t in known.items())
-    return fill(MODEL, table=attrs({**ON_TABLE, **ON_FIELD}), action=attrs({**ON_ACTION, **{k: ON_FIELD[k] for k in ("min", "max")}})) + (fill(MODEL_INPUT, input=attrs({"check": "str", **ON_INPUT})) if inputs else "")
+    return fill(MODEL, kept=", or existing, table, order, soft_delete, touch" * bool(kept), table=attrs({**ON_TABLE, **(ON_KEPT if kept else {}), **ON_FIELD}), action=attrs({**ON_ACTION, **{k: ON_FIELD[k] for k in ("min", "max")}})) + (fill(MODEL_INPUT, input=attrs({"check": "str", **ON_INPUT})) if inputs else "") + MODEL_KEPT * bool(kept)
+
+
+# ---- tables that the database already has ----
+
+# What the database may call it, how a statement writes it, how it reads it. to_char makes NULL of 'infinity', which a put would then write.
+KEPT_TYPES = {
+    "str": ("text,character varying", "%s", "%s"),
+    "i64": ("bigint,integer,smallint", "%s", "%s::bigint AS %s"),
+    "bool": ("boolean", "%s", "%s"),
+    "Uuid": ("uuid", "%s::uuid", "%s::text AS %s"),
+    "Json": ("jsonb", "%s::text::jsonb", "%s::text AS %s"),
+    "Date": ("date", "%s::date", "%s::text AS %s"),
+    "Timestamp": ("timestamp with time zone", "%s::timestamptz", """coalesce(to_char(%s AT TIME ZONE 'UTC', 'YYYY-MM-DD\\"T\\"HH24:MI:SS.US\\"Z\\"'), %s::text) AS %s"""),
+}
+KEPT = '''
+/// A row of %table%, which the database already had.
+@derive(%json%sql.Row, Eq, Show)
+pub struct %P% {
+%fields%}
+
+/// Every field given must be equal.
+@derive(Eq, Show)
+pub struct %P%Filter {
+%params%}
+
+fn cols_%name%() -> sql.Query { sql.frag("%cols%") }
+
+fn where_%name%(q: %P%Filter) -> sql.Query {
+    sql.and_all([
+        sql"%live%",
+%predicates%    ])
+}
+
+/// The row with this key, if there is one.
+pub fn %P%.get(%key_params%) -> Option<%P%> needs { sql.Db } fails { Refused } {
+    db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE %by_key%".query_opt<%P%>())?
+}
+
+/// Every row that matches, with no limit.
+pub fn %P%.list(q: %P%Filter) -> Vec<%P%> needs { sql.Db } fails { Refused } {
+    db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE ${where_%name%(q)} ORDER BY %order%".query_as<%P%>())?
+}
+
+/// The first n rows that match.
+pub fn %P%.first(n: i64, q: %P%Filter) -> Vec<%P%> needs { sql.Db } fails { Refused } {
+    db(try sql"SELECT ${cols_%name%()} FROM %table% WHERE ${where_%name%(q)} ORDER BY %order% LIMIT $n".query_as<%P%>())?
+}
+
+pub fn %P%.count(q: %P%Filter) -> i64 needs { sql.Db } fails { Refused } {
+    db(try sql"SELECT count(*) FROM %table% WHERE ${where_%name%(q)}".scalar<i64>())?
+}
+
+/// Takes the rows that match away and says how many. A filter without a field is every row, so it is refused.
+pub fn %P%.delete(q: %P%Filter) -> i64 needs { sql.Db } fails { Refused } {
+    if q == (%P%Filter {}) { fail Refused.Invalid }
+    db(try sql"%delete% WHERE ${where_%name%(q)}".exec())?
+}
+
+/// A new row. A Conflict when there is one with its key, or a reference has no row.
+pub fn %P%.create(row: %P%)%created% needs { sql.Db } fails { Refused } {
+    %insert%
+}
+'''
+KEPT_PUT = '''
+/// The row as given, new or over the one with its key.
+pub fn %P%.put(row: %P%) needs { sql.Db } fails { Refused } {
+    let _ = db(try sql"INSERT INTO %table%(%names%) VALUES(%values%) ON CONFLICT (%key%) DO %over%".exec())?
+}
+'''
+# Not with soft_delete: it would change a row that no other function sees.
+KEPT_PATCH = '''
+@derive(Eq, Show)
+pub struct %P%Patch {
+%parts%}
+
+/// Changes the fields given in one statement and leaves the others. Without a row, one with the values that the model starts with.
+pub fn %P%.patch(%key_params%, set: %P%Patch) needs { sql.Db } fails { Refused } {
+    let _ = db(try sql"INSERT INTO %table%(%names%) VALUES(%started%) ON CONFLICT (%key%) DO UPDATE SET %patched%".exec())?
+}
+'''
+# Compares the model with the schema that migrations/ made. No row means that they agree.
+KEPT_TESTS = '''
+test "the tables of the model with existing: are those of the database" {
+    provide { Fresh } {
+        let wrong = (try sql"SELECT coalesce(string_agg(w.place || ': ' || w.tab || CASE WHEN c.column_name IS NULL THEN ' has no column ' || w.col
+                    WHEN NOT c.data_type = ANY(string_to_array(w.types, ',')) THEN '.' || w.col || ' is ' || c.data_type
+                    WHEN c.is_nullable = 'YES' THEN '.' || w.col || ' may be null: write Option' ELSE '.' || w.col || ' is never null: ' || w.never END, E'\\n'), '')
+                FROM (VALUES %columns%) w(place, tab, col, types, nullable, never)
+                LEFT JOIN information_schema.columns c ON c.table_schema = current_schema() AND c.table_name = w.tab AND c.column_name = w.col
+                WHERE c.column_name IS NULL OR w.types <> '' AND NOT c.data_type = ANY(string_to_array(w.types, ',')) OR w.nullable <> '' AND c.is_nullable <> w.nullable".scalar<str>()).ok() ?? "no answer"
+        // The key is one that ON CONFLICT takes: not of a part of the rows, of an expression, or checked at the end of the transaction.
+        let loose = (try sql"SELECT coalesce(string_agg(w.place || ': ' || w.tab || ' has no primary key or unique index on ' || w.cols, E'\\n'), '')
+                FROM (VALUES %keys%) w(place, tab, cols)
+                WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = to_regclass(quote_ident(w.tab)) AND i.indisunique AND i.indimmediate AND i.indpred IS NULL AND i.indexprs IS NULL
+                    AND (SELECT string_agg(a.attname::text, ', ' ORDER BY a.attname) FROM generate_series(0, i.indnkeyatts - 1) k JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k]) = w.cols)".scalar<str>()).ok() ?? "no answer"
+        let said = "$wrong\\n$loose"
+        let fits = said == "\\n"
+        if !fits { std.sys.Stdio.eprintln(said) }
+        assert fits
+    }
+}
+'''
+
+
+def kept_table(t):
+    """A struct with @Table(existing: "its, key") -> what kept_file() needs."""
+    at = t["at"]
+    args = settings(t["attributes"], "Table", ON_KEPT, at)
+    listed = lambda key: [x.strip() for x in args.get(key, "").split(",") if x.strip()]
+    r = {"at": at, "name": snake(t["name"]), "P": t["name"], "table": args.get("table", plural(snake(t["name"]))), "fields": [], "order": listed("order"), "gone": args.get("soft_delete"), "touch": args.get("touch")}
+    for name in [r["table"], r["gone"], r["touch"]]:
+        need(name is None or re.fullmatch(r"[a-z_][a-z0-9_]*", name), f"{at}: bad name {name!r}: write it as the database has it, in lowercase")
+    for f in t["parts"]:
+        need(f["type"] in KEPT_TYPES, f"{f['at']}: unknown type {f['type']} in a table that the database already has: use {', '.join(KEPT_TYPES)} or Option of one of them")
+        marks = settings(f["attributes"], "Table", {k: ON_FIELD[k] for k in ("filter", "computed")}, f["at"])
+        need(f["start"] is None or not (f["optional"] or marks.get("computed")) and f["type"] in ("str", "i64", "bool", "Json"), f"{f['at']}: only a str, i64, bool or Json that is always there can start with a value")
+        need(f["name"] not in [x["name"] for x in r["fields"]], f"{f['at']}: field {f['name']!r} repeats")
+        need(f["name"] not in BLOOD_WORDS, f"{f['at']}: {f['name']!r} is a word of Blood: leave the column out and read it with your own SQL")
+        r["fields"].append({**f, "start": f["start"] and f["start"].replace("$$", "$"), "filter": "filter" in marks, "computed": "computed" in marks})
+    named = {f["name"]: f for f in r["fields"]}
+    r["key"] = [named.get(name) for name in listed("existing")]
+    need(r["key"] and all(r["key"]), f'{at}: existing names the fields of its primary key: existing: "member_id, product_id"')
+    need(not any(f["optional"] or f["start"] is not None for f in r["key"]), f"{at}: a field of the key is always given: no Option and no starting value")
+    need(all(re.fullmatch(r"[a-z_][a-z0-9_]*( asc| desc)?", x) for x in r["order"]), f'{at}: order is: order: "created_at desc, id"')
+    need(not {r["gone"], r["touch"]} & {*named}, f"{at}: soft_delete and touch name columns that the generated SQL writes: leave them out of the fields")
+    return r
+
+
+def sql_name(name):
+    """A name of the database, for the SQL inside a string of Blood."""
+    return f'\\"{name}\\"' if name in SQL_WORDS else name
+
+
+def kept_file(r):
+    """The SQL of one existing table."""
+    table, named = sql_name(r["table"]), lambda fields: ", ".join(sql_name(f["name"]) for f in fields)
+    write = lambda f, value: KEPT_TYPES[f["type"]][1] % f"${{{value}}}"
+    read = lambda f: KEPT_TYPES[f["type"]][2].replace("%s", sql_name(f["name"]))
+    held = lambda f: {"i64": "i64", "bool": "bool"}.get(f["type"], "str")
+    start = lambda f: f["start"] if held(f) != "str" else blood_text(f["start"])
+    start_sql = lambda f: f["start"] if held(f) != "str" else "'" + blood_text(f["start"].replace("'", "''"))[1:-1] + "'" + "::jsonb" * (f["type"] == "Json")
+    empty = {"str": '""', "i64": "0", "bool": "false"}
+
+    def field(f):
+        if f["optional"]:
+            return f"    {f['name']}: Option<{held(f)}> = .None,\n"
+        return f"    {f['name']}: {held(f)}" + (f" = {start(f)}" if f["start"] is not None else f" = {empty[held(f)]}" if f["computed"] else "") + ",\n"
+
+    key, given = r["key"], [f for f in r["fields"] if not f["computed"]]
+    rest = [f for f in given if f not in key]
+    filters = [f for f in r["fields"] if f in key or f["filter"]]
+    gone, touch = (r[k] and sql_name(r[k]) for k in ("gone", "touch"))
+    live = f"{gone} IS NULL" if gone else ""
+    touched = [f"{touch} = now()"] * bool(touch)
+    names, now = ", ".join(filter(None, [named(given), touch])), ["now()"] * bool(touch)
+    values = ", ".join([write(f, "row." + f["name"]) for f in given] + now)
+    insert = f"INSERT INTO {table}({names}) VALUES({values})" if names else f"INSERT INTO {table} DEFAULT VALUES"
+    filled = any(f["computed"] for f in r["fields"])
+    over = [f"{sql_name(f['name'])} = EXCLUDED.{sql_name(f['name'])}" for f in rest] + touched + [f"{gone} = NULL"] * bool(gone)
+    common = {
+        "P": r["P"], "name": r["name"], "table": table, "key": named(key), "names": names, "values": values,
+        "key_params": ", ".join(f"{f['name']}: {held(f)}" for f in key)}
+    out = HEAD + fill(
+        KEPT, json="std.Json, " * all(f["type"] != "Json" for f in r["fields"]), fields="".join(map(field, r["fields"])), cols=", ".join(map(read, r["fields"])), live=live or "true",
+        params="".join(f"    {f['name']}: Option<{held(f)}> = .None,\n" for f in filters),
+        predicates="".join(f"        sql.opt(q.{f['name']}, |v| sql\"{sql_name(f['name'])} = {write(f, 'v')}\"),\n" for f in filters),
+        by_key=" AND ".join([f"{sql_name(f['name'])} = {write(f, f['name'])}" for f in key] + [live] * bool(live)), order=", ".join(f"{table}." + re.sub(r"^\w+", lambda m: sql_name(m[0]), x) for x in r["order"] or [f["name"] for f in key]),
+        delete=f"UPDATE {table} SET {gone} = now()" if gone else f"DELETE FROM {table}", created=f" -> {r['P']}" * filled,
+        insert=f'db(try sql"{insert} RETURNING ${{cols_{r["name"]}()}}".returning_one<{r["P"]}>())?' if filled else f'let _ = db(try sql"{insert}".exec())?', **common)
+    if all(f in given for f in key):
+        out += fill(KEPT_PUT, over="UPDATE SET " + ", ".join(over) if over else "NOTHING", **common)
+        if rest and not gone and all(f["start"] is not None for f in rest):
+            sent = lambda f: write(f, "set." + f["name"])
+            out += fill(KEPT_PATCH, parts="".join(f"    {f['name']}: Option<{held(f)}> = .None,\n" for f in rest),
+                        started=", ".join([write(f, f["name"]) if f in key else f"coalesce({sent(f)}, {start_sql(f)})" for f in given] + now),
+                        patched=", ".join([f"{sql_name(f['name'])} = coalesce({sent(f)}, {table}.{sql_name(f['name'])})" for f in rest] + touched), **common)
+    return out
+
+
+def kept_tests(kept):
+    row = lambda *values: "(" + ", ".join("'" + v.replace("'", "''") + "'" for v in values) + ")"
+    a_time = KEPT_TYPES["Timestamp"][0]
+    columns = [row(f["at"], r["table"], f["name"], KEPT_TYPES[f["type"]][0], "YES" if f["optional"] else "NO", "write it without Option") for r in kept for f in r["fields"]]
+    columns += [row(r["at"], r["table"], name.split()[0], types, null, "soft_delete is null in a row that is there") for r in kept for name, types, null in [*((x, "", "") for x in r["order"]), (r["gone"], a_time, "YES"), (r["touch"], a_time, "")] if name]
+    return HEAD + fill(KEPT_TESTS, columns=", ".join(columns), keys=", ".join(row(r["at"], r["table"], ", ".join(sorted(f["name"] for f in r["key"]))) for r in kept))
 
 
 # ---- migrations ----
@@ -821,12 +1024,12 @@ struct VeinRows { n: i64 }
 HOOK = '''
 /// Who sends the request, as authenticate said. A rule reads it after adding Caller to its needs.
 pub service Caller {
-    fn id() -> i64
+    fn id() -> %id%
     fn principal() -> Principal
 }
 
 pub layer SignedIn(who: Principal): Caller {
-    fn id() -> i64 { who.id }
+    fn id() -> %id% { who.id%own% }
     fn principal() -> Principal { who.clone() }
 }
 
@@ -2122,6 +2325,13 @@ def used_modules(files):
     return dict(sorted(blood.items())), scripts
 
 
+def caller_type(files):
+    """The type of Principal.id: i64, or str for an account that is a uuid or the like."""
+    found = next((m for text in files.values() if (m := re.search(r"\bstruct\s+Principal\s*\{([^}]*)\}", re.sub(r"//.*", "", text)))), None)
+    kind = re.search(r"\bid\s*:\s*(\w+)", found[1]) if found else None
+    return "str" if kind and kind[1] == "str" else "i64"
+
+
 def columns_file(files):
     """cols<T>() in these files -> the Blood that writes the column list of each T once, at compile time."""
     bare = [re.sub(r"(?m)^\s*//.*$", "", text) for text in files.values()]
@@ -2938,9 +3148,9 @@ def test_section(r, roles, layers, strict):
 
 def plan(spec, lock, files):
     """Pure: (spec text or None to read the model files, old lock, existing files) -> files to write. Raises before anything is written."""
-    where = None
+    where, kept = None, []
     if spec is None:
-        lines, where = spec_of({path: text for path, text in files.items() if not path.startswith("gen/") and re.search(rf"^\s*namespace\s+{NAMESPACE}\.model\b", text, re.M)})
+        lines, where, kept = spec_of({path: text for path, text in files.items() if not path.startswith("gen/") and re.search(rf"^\s*namespace\s+{NAMESPACE}\.model\b", text, re.M)})
         spec = "\n".join(lines)
     sources = {path: text for path, text in sorted(files.items()) if path.endswith(".blood") and not path.startswith("gen/")}
     production = {path: text for path, text in sources.items() if not path.endswith("_tests.blood")}
@@ -2964,6 +3174,12 @@ def plan(spec, lock, files):
     for route in own:
         need(route["public"] or hook or roles, f"{route['at']}: {route['layer']} needs a caller, and nothing says who that is: write authenticate (llms/api.md), or answer anyone with {'//@public' if route in declared else 'a layer named ' + route['S'] + 'Public'}")
         need(not (route["public"] and "Caller" in route["needs"]), f"{route['at']}: {route['layer']} answers anyone, so it has no Caller")
+    need(not kept or own or resources, f"{kept and kept[0]['at']}: no route yet, and this table brings none: write one with //@route (llms/api.md)")
+    need(not kept or scripts, f"{kept and kept[0]['at']}: vein check needs the SQL that makes this table: put it in migrations/")
+    clash = {r["table"] + end for r in kept for end in ("", "_table")} & {r["table"] for r in resources} or [r["table"] for r in kept if [x["table"] for x in kept].count(r["table"]) > 1]
+    need(not clash, f"{kept and kept[0]['at']}: two structs have the table {', '.join(sorted(clash))}")
+    owner_type = caller_type(production) if hook else "i64"
+    need(owner_type == "i64" or not resources, f"{hook and hook['at']}: Principal.id is {owner_type}, and {resources and resources[0]['P']} is a table of vein, which keeps an i64: use id: i64, or only tables with existing:")
     users = [users_table(roles)] if roles else []
     # vein.lock is in git and gen/ is not: gen/ may come from another branch, so only the lock says whether it was edited.
     need(lock.get("tables") or "sql.Migration {" not in files.get("gen/migrations.blood", ""), "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
@@ -3009,7 +3225,7 @@ def plan(spec, lock, files):
         APP, param="(key: str)" * auth, services=", ".join(["sql.Db"] * bool(roles or hook or "sql.Db" in asked) + [r["S"] for r in shared] + [S for S in shared_state if S in asked] + system),
         mounts="".join(f'    @http.mount(path: "{path}")\n    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response\n' for name, path, S, _ in mounts),
         handlers="".join(f'    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response {{\n{body}    }}\n' for name, _, S, body in mounts),
-    ) + declared_blood + HAS_KEY * auth + COUNTED * any(r["limits"] for r in resources) + HOOK * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources + inputs for f in r["fields"])
+    ) + declared_blood + HAS_KEY * auth + COUNTED * any(r["limits"] for r in resources) + fill(HOOK, id=owner_type, own=".clone()" * (owner_type != "i64")) * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources + inputs for f in r["fields"])
     layers_in_tests = layers + '("test-key")' * auth
     sections = samples = ""
     if roles:
@@ -3024,8 +3240,8 @@ def plan(spec, lock, files):
     # vein has no credentials that the app's authenticate accepts: there the scenarios of the app are the test.
     if resources and not hook:
         out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
-    out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap, re.findall(r"^CREATE TABLE (\w+)", "\n".join(module_scripts.values()), re.M))
-    out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file(inputs)
+    out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap, [sql_name(r["table"]) for r in kept], re.findall(r"^CREATE TABLE (\w+)", "\n".join(module_scripts.values()), re.M))
+    out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file(inputs, kept)
     migrate_steps = MAIN_FILES * bool(scripts) + "                let _ = sql.migrate(migrations())?\n" * bool(new["migrations"])
     def says(name):
         return any(re.search(rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*u64\b", text, re.M) for text in production.values())
@@ -3067,6 +3283,10 @@ def plan(spec, lock, files):
     if taken:
         # Only vein's own table: "public." marks the other one, and ready parts mean theirs.
         out.update({path: re.sub(r"(?<!public\.)\bidempotency_keys\b", keys, text) for path, text in out.items() if path not in ("vein.lock", "gen/migrations.blood") and not path.startswith("gen/use_")})
+    # After that: an idempotency_keys here is the app's own. The name of the file is that of no other: gen/app.blood, or a table ab_tests.
+    out.update({f"gen/{r['table']}_table.blood": kept_file(r) for r in kept})
+    if kept:
+        out["gen/existing_tests.blood"] = kept_tests(kept)
     return out
 
 
@@ -3176,6 +3396,12 @@ SCENE_TRY = '''        while !sql"SELECT pg_try_advisory_lock(7)".scalar<bool>()
 
 SCENE_FILES = '''        if apply_sql_files() is .Some(problem) {
             std.sys.Stdio.eprintln(problem)
+            fail std.NotFound {}
+        }
+'''
+# The model may name a table that no migration makes: this statement is the first to use it.
+SCENE_KEPT = '''        if (try %empty%).is_err() {
+            if sql.pg.Pg.last_server_error() is .Some(e) { std.sys.Stdio.eprintln("a table of the model with existing: is not in the database: ${e.message}") }
             fail std.NotFound {}
         }
 '''
@@ -3338,15 +3564,16 @@ def world_row(r, roles):
     return out
 
 
-def world_file(resources, roles, layers, system=(), hook=False, files=False, generated=True, wrap="", more=()):
+def world_file(resources, roles, layers, system=(), hook=False, files=False, generated=True, wrap="", kept=(), more=()):
     """What the tests of the app use: gen/world_tests.blood, which no build includes."""
     db = pool_calls("run", "run_batch", "exec_script", "begin", "commit", "rollback", "run_savepoint")
     env = "std.sys.Env" in system
     services = lambda *more: ", ".join(dict.fromkeys([*more, *NET.split(", "), *(n for n in system if n != "std.sys.Env")]))
-    tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources) + ["public." * (t == "idempotency_keys") + t for t in more]
-    return HEAD + fill(WORLD, wrap=wrap, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * files), world=services("std.sys.Stdio", *["std.sys.Env"] * env).replace(", std.tasks.Tasks", ""), live=services("std.sys.Env", *["std.sys.Stdio"] * files), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
+    tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources) + ["public." * (t == "idempotency_keys") + t for t in [*kept, *more]]
+    empty = f'sql"TRUNCATE {", ".join(tables)} RESTART IDENTITY CASCADE".exec()'
+    return HEAD + fill(WORLD, wrap=wrap, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * (files or bool(kept))), world=services("std.sys.Stdio", *["std.sys.Env"] * env).replace(", std.tasks.Tasks", ""), live=services("std.sys.Env", *["std.sys.Stdio"] * (files or bool(kept))), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
                        user=", user: i64 = 0" * (not hook), turn=SCENE_TRY if files else SCENE_TURN, migrate=SCENE_FILES * files + "        let _ = sql.migrate(migrations())?\n" * generated,
-                       empty=f'        let _ = sql"TRUNCATE {", ".join(tables)} RESTART IDENTITY CASCADE".exec()?\n' * bool(tables),
+                       empty=SCENE_KEPT.replace("%empty%", empty) if kept else f"        let _ = {empty}?\n" * bool(tables),
                        users="".join(f"        let _ = scene_user(UserRole.{pascal(role)})?\n" for role in roles)) + WORLD_USERS * bool(roles) + WORLD_HOOK * hook + fill(WORLD_ENV, net=services()) * env + "".join(world_row(r, roles) for r in resources)
 
 
@@ -3484,7 +3711,7 @@ pub struct PayEntry { @Action(max: 9) why: Option<str> }
 @derive(Table) @Table(read: "any", write: "any", key: false)
 pub struct Company { name: str }
 """
-    lines, where = spec_of({"model.blood": model})
+    lines, where, _ = spec_of({"model.blood": model})
     assert [x.rstrip() for x in lines] == [
         "roles clerk shop_boss", "resource company companies read=any write=any key=false", "  name str required",
         "resource entry entries owner read=any write=clerk,shop_boss", "  company_id ref(company) required", "  a int required min=-1 max=1000", "  b int filter",
@@ -3533,6 +3760,48 @@ fn list(id: i64, req: http.Request, q: VisitPage) -> VisitList {
         assert before in asks
         accepted = not refused(None, {"model.blood": asks.replace(before, after), "a.blood": visits.replace(before, after)})
         assert accepted == (after == "NewVisits"), f"wrong verdict: {after}"
+    # A table that the database already has: its SQL, and nothing in the lock, the routes or the other tables.
+    had = """namespace app.model
+@derive(Table) @Table(existing: "member_id, product_id", order: "added desc", soft_delete: "deleted_at", touch: "seen")
+pub struct Wish { member_id: Uuid, product_id: str, cents: i64 = 0, note: str = "a'$$b" }
+@derive(Table) @Table(existing: "id", table: "logs")
+pub struct Log { @Table(computed: true) id: i64, @Table(filter: true) kind: Option<str>, props: Json }
+"""
+    schema = {"migrations/1.sql": "CREATE TABLE wishes(x INT)", "a.blood": "namespace app\n//@public GET /x\nfn x() -> str {\n}\n"}
+    text = run(None, {"model.blood": had, **schema})
+    wish, log = text["gen/wishes_table.blood"], text["gen/logs_table.blood"]
+    for part in ("SET deleted_at = now() WHERE ${where_wish(q)}", "ON CONFLICT (member_id, product_id) DO UPDATE SET cents = EXCLUDED.cents, note = EXCLUDED.note, seen = now(), deleted_at = NULL", "ORDER BY wishes.added desc LIMIT $n", "INTO wishes(member_id, product_id, cents, note, seen) VALUES(${row.member_id}::uuid, ${row.product_id}, ${row.cents}, ${row.note}, now())",
+                 'note: str = "a\'$$b"', "WHERE member_id = ${member_id}::uuid AND product_id = ${product_id} AND deleted_at IS NULL", "@derive(std.Json, sql.Row, Eq, Show)"):
+        assert part in wish, f"missing: {part}"
+    for part in ("pub fn Log.create(row: Log) -> Log needs", "INSERT INTO logs(kind, props) VALUES(${row.kind}, ${row.props}::text::jsonb) RETURNING ${cols_log()}", "DELETE FROM logs WHERE", "kind: Option<str> = .None,", "    props: str,", "@derive(sql.Row, Eq, Show)"):
+        assert part in log, f"missing: {part}"
+    assert "Wish.patch(" not in wish, "a patch would change a row that was taken away"
+    def kept_as(name, *changes, **more):
+        model = had
+        for before, after in changes:
+            assert before in model
+            model = model.replace(before, after)
+        return run(None, {"model.blood": model, **schema, **more})[f"gen/{name}_table.blood"]
+    assert "coalesce(${set.note}, 'a''$$b'), now()) ON CONFLICT" in kept_as("wishes", (', soft_delete: "deleted_at"', ""))
+    # A word of SQL is a name only in quotes.
+    words = kept_as("order", ('table: "logs"', 'table: "order", order: "user desc"'), ("kind:", "user:"))
+    for part in ('INTO \\"order\\"(\\"user\\", props)', '"id::bigint AS id, \\"user\\", props::text', 'sql"\\"user\\" = ${v}"', 'ORDER BY \\"order\\".\\"user\\" desc', "    user: Option<str>"):
+        assert part in words, f"missing: {part}"
+    # A table with the name of a file of gen/, or of a table of vein, stays the app's own.
+    assert "INSERT INTO app(" in kept_as("app", ('"logs"', '"app"')) and "INSERT INTO idempotency_keys(" in kept_as("idempotency_keys", ('"logs"', '"idempotency_keys"'), **{
+        "migrations/2.sql": "CREATE TABLE idempotency_keys(x INT)", "things/model.blood": 'namespace app.model\n@derive(Table) @Table(read: "any", write: "any")\npub struct Thing { name: str }\n'})
+    assert "INSERT INTO logs DEFAULT VALUES" in kept_as("logs", ("@Table(filter: true) kind: Option<str>, props: Json", ""))
+    assert "existing" not in run(base, {})["gen/model.blood"], "an app without such a table keeps its model"
+    assert "Log.put(" not in log and "Log.patch(" not in log and json.loads(text["vein.lock"])["tables"] == {} and "wishes" not in text["gen/app.blood"] and "TRUNCATE wishes, logs" in text["gen/world_tests.blood"]
+    for before, after in (('existing: "id"', 'existing: "nope"'), ('existing: "id"', 'existing: ""'), ("props: Json", "props: Blob"), ('order: "added desc"', 'order: "added; drop"'), ('touch: "seen"', 'touch: "cents"'), ("kind: Option<str>", "id: str"), ("member_id: Uuid", "member_id: Option<Uuid>"),
+                          ('table: "logs"', 'table: "wishes"'), ('table: "logs"', 'table: "Logs"'), ('table: "logs"', 'auth: true'), ("cents: i64", "cents: Option<i64>"), ("filter: true", "unique: true")):
+        assert before in had and refused(None, {"model.blood": had.replace(before, after), **schema}), f"accepted: {after}"
+    assert refused(None, {"model.blood": had, "a.blood": schema["a.blood"]}), "nothing makes the tables that vein check needs"
+    assert refused(None, {"model.blood": had, "migrations/1.sql": ""}), "no route"
+    assert refused(None, {"model.blood": had + "@derive(Action)\npub struct CloseLog {}\n", **schema}), "an action that nobody would see"
+    who = "namespace app\npub struct Principal { db: Vec<(str, str)>, id: str }\npub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {\n}\n//@route GET /me\nfn me() -> str needs { Caller } {\n}\n"
+    assert "fn id() -> str { who.id.clone() }" in run(None, {"a.blood": who})["gen/app.blood"] and "fn id() -> i64 { who.id }" in run(base, {"a.blood": who.replace("id: str", "id: i64")})["gen/app.blood"]
+    assert refused(base, {"a.blood": who}), "a table of vein keeps the caller as an i64"
     # add_<field> for every required number, so a rule never needs start= to move one safely.
     numbers = run("resource item items\n  qty int required\n  spare int\n  name str required\n")["gen/items.blood"]
     assert ".add_qty(" in numbers and ".add_spare(" not in numbers and ".add_name(" not in numbers
@@ -3870,7 +4139,8 @@ def failure(output):
     blocks = [re.sub(r"^app\.(.*) \(depth .*", r'test "\1"', re.sub(r"^  fail cases=\d+: ", "  fail\n", b, flags=re.M)) for b in blocks]
     for block in [b for b in blocks if re.search(r"^  fail$|blood trap", b, re.M)] or [output]:
         lines = [x for x in block.split("\n") if x.strip() and not x.startswith(("VEIN-", "  rerun", "  fail", "query-v2", "listed=", "ok ", "blood failure: assert failed"))]
-        out += list(dict.fromkeys(lines))[:8]
+        lines = list(dict.fromkeys(lines))
+        out += lines[:8] + [f"... and {len(lines) - 8} more lines"] * (len(lines) > 8)
         if at := re.search(r"\(((?:gen|rules)/\w+\.blood|\w+\.blood):(\d+)\)", block):
             out.append(f"{at[1]}:{at[2]}: {(ROOT / at[1]).read_text().split(chr(10))[int(at[2]) - 1].strip()}")
         if requests := re.findall(r"^VEIN-SAW (.*)$", block, re.M):
