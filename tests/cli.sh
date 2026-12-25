@@ -330,6 +330,7 @@ restarted() {
     out="$(cat dev.log)"; bad "$1: dev did not restart"
 }
 save() { n="$(starts)"; sed "$2" "$1" >"$tmp/saved" && ! cmp -s "$1" "$tmp/saved" || bad "nothing to save: $2"; cp "$tmp/saved" "$1"; }
+logged() { for _ in $(seq 100); do grep -qF "$1" dev.log && return; sleep 0.1; done; out="$(cat dev.log)"; bad "dev did not say: $1"; }
 says() { out="$(curl -s -m 5 -w ' %{http_code}' "$@")"; }
 cp rules/item.blood "$tmp/item.blood"
 start_dev
@@ -339,21 +340,25 @@ says -X POST -H 'Idempotency-Key: b' "$url/items/1/take"; says "$url/items/1"
 echo "$out" | grep -q '"stock":6.* 200$' || bad "a saved rule: the new rule on the old row"
 save rules/item.blood 's/old.id/old.idd/'; sleep 0.5
 says "$url/items/1"; [ "$out" = " 000" ] || bad "a save that does not compile: the old version answered"
-for _ in $(seq 100); do grep -q 'typecheck failed' dev.log && break; sleep 0.1; done
-out="$(cat dev.log)"; echo "$out" | grep -qF "rules/item.blood:4" || bad "a save that does not compile: no line"
+logged "rules/item.blood:4"
 save rules/item.blood 's/old.idd/old.id/'; want 0 "vein check: ok" "$vein" check; restarted "a fixed rule, with a check at the same time"
 cp model.blood "$tmp/model.blood"; cp vein.lock "$tmp/vein.lock"
 save model.blood 's/^    @Table(min: 0) stock/    shelf: Option<str>,\n&/'; restarted "a new field"
 says "$url/items/1"; echo "$out" | grep -q '"shelf":null.*"stock":6.* 200$' || bad "a new field: on the old row"
 mkdir -p migrations; n="$(starts)"; echo 'CREATE TABLE one (id BIGINT);' >migrations/1.sql; restarted "a new migration"
-says "$url/items/1"; echo "$out" | grep -q ' 200$' || bad "a new migration: the rows are gone"
+echo 'CREATE TABLE late (id BIGNT);' >migrations/2.sql; logged 'migrations/2.sql failed: type "bignt" does not exist'
+save migrations/2.sql 's/BIGNT/BIGINT/'; restarted "a corrected migration"
+echo 'SELECT pg_sleep(600);' >migrations/3.sql; sleep 3; n="$(starts)"; rm migrations/3.sql; restarted "a save while the server starts"
+printf '// caf\351\n' >odd.blood; logged "can't decode byte"; n="$(starts)"; rm odd.blood; restarted "a file that is not UTF-8"
+says "$url/items/1"; echo "$out" | grep -q ' 200$' || bad "new migrations: the rows are gone"
 save migrations/1.sql 's/one/two/'; restarted "a changed migration"
 says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a changed migration: not a new database"
 save rules/item.blood 's/old.id/old.idd/'; sleep 0.5
 want 0 "vein dev: stopped" "$vein" dev stop
 left $dev "dev stop while nothing compiles" "$url/items"
 [ -e .vein/dev.json ] && bad "dev stop while nothing compiles: the record stayed"
-rm migrations/1.sql; cp "$tmp/item.blood" rules/item.blood; cp "$tmp/model.blood" model.blood; cp "$tmp/vein.lock" vein.lock
+want 1 "typecheck failed" "$vein" dev
+rm migrations/1.sql migrations/2.sql; cp "$tmp/item.blood" rules/item.blood; cp "$tmp/model.blood" model.blood; cp "$tmp/vein.lock" vein.lock
 
 # Start over, as AGENTS.md says it: for an app that never ran outside check and dev.
 printf 'namespace app\n\ntest "sample" {\n    assert NewItem.sample().stock == 1\n}\n' >rules/item_tests.blood
