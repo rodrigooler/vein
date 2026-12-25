@@ -1,0 +1,147 @@
+namespace app
+
+// A hash that another program made: 64 KiB, one pass.
+const LEGACY_HASH: str = r"$argon2id$v=19$m=64,t=1,p=1$q3CRD1L5GGNkkR/0S+iP0HVBjrS6I/m2gJS2d9F+mNc$ast8rCWi3TMbFtux2rS92e55XgukxbfHBxfIY93ZEZE"
+
+fn named(name: str) -> MemberFilter { MemberFilter { token: .Some(name.clone()) } }
+
+fn ran(q: sql.Query) needs { TestWorld } { assert (try q.exec()).ok() == .Some(1) }
+
+test "a hash from before still opens, and only with its password" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let bia = joined("bia")
+        ran(sql"UPDATE members SET password_hash = $LEGACY_HASH WHERE id = $ana::uuid")
+        assert Member.with_password(named("ana"), "segura123")?.is_some()
+        assert Member.with_password(named("ana"), "segura124")? is .None && Member.with_password(named("ana"), "")? is .None
+        // No password, nobody of that name, everybody, somebody who left.
+        assert Member.with_password(named("bia"), "")? is .None && Member.with_password(named("eva"), "segura123")? is .None
+        assert (try Member.with_password(MemberFilter {}, "segura123")) is .Err(.Invalid) && (try Member.set_password(MemberFilter {}, "x")) is .Err(.Invalid)
+        assert (Member.set_password(named("ana"), "outra senha")? ?? Member { token: "" }).id == ana
+        assert Member.with_password(named("ana"), "segura123")? is .None && Member.with_password(named("ana"), "outra senha")?.is_some()
+        assert Member.with_password(named("bia"), "outra senha")? is .None
+        // Two rows match: neither is opened, neither is changed.
+        for who in [ana.clone(), bia.clone()] { ran(sql"UPDATE members SET referred_by = $ana::uuid, password_hash = $LEGACY_HASH WHERE id = $who::uuid") }
+        let both = MemberFilter { referred_by: .Some(ana.clone()) }
+        assert Member.with_password(both, "segura123")? is .None && Member.set_password(both, "x")? is .None && Member.with_password(named("bia"), "segura123")?.is_some()
+        ran(sql"UPDATE members SET deleted_at = now() WHERE id = $ana::uuid")
+        assert Member.with_password(named("ana"), "segura123")? is .None && Member.set_password(named("ana"), "x")? is .None
+    }
+}
+
+test "a session lasts until its time, its end or that of its member" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let one = Session.start(ana)?
+        let two = Session.start(ana)?
+        assert one != two && one.len() == 64
+        // The table holds no secret, and what it holds opens nothing.
+        let kept = Session.list(SessionFilter { member_id: .Some(ana.clone()) })?
+        assert kept.len() == 2 && kept.all { s => s.token != one && s.token != two && s.token.len() == 64 }
+        assert Session.holder([kept[0].token.clone(), kept[1].token.clone()])? is .None && Session.holder([])? is .None && Session.holder([""])? is .None
+        let held = Session.holder(["old", one.clone()])? ?? return
+        assert held.id == ana && held.token == "ana" && held.secret == one
+        assert Session.stop([one.clone()])? == 1 && Session.holder([one.clone()])? is .None && Session.holder([two.clone()])?.is_some()
+        ran(sql"UPDATE sessions SET expires_at = now() - interval '1 second'")
+        assert Session.holder([two.clone()])? is .None
+        ran(sql"UPDATE sessions SET expires_at = now() + interval '1 hour'")
+        ran(sql"UPDATE members SET deleted_at = now() WHERE id = $ana::uuid")
+        assert Session.holder([two.clone()])? is .None
+    }
+}
+
+test "only a renewed session starts its days again, once a day" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let sent: Vec<str> = [Session.start(ana)?]
+        for (left, after) in [("29 days 1 hour", "29 days 1 hour"), ("28 days 23 hours", "30 days")] {
+            ran(sql"UPDATE sessions SET expires_at = now() + $left::interval, seen_at = 'epoch'")
+            assert Session.holder(sent)?.is_some()
+            assert sql"SELECT seen_at > 'epoch' FROM sessions".scalar<bool>()? == (left != after)
+            assert sql"SELECT abs(extract(epoch FROM expires_at - now() - $after::interval)) < 60 FROM sessions".scalar<bool>()?
+        }
+        let visit: Vec<str> = [GuestVisit.start(ana)?]
+        ran(sql"UPDATE visits_by_link SET expires_at = now() + interval '1 hour'")
+        assert GuestVisit.holder(visit)?.is_some() && sql"SELECT expires_at < now() + interval '61 minutes' FROM visits_by_link".scalar<bool>()?
+    }
+}
+
+test "a new session has the values that the model starts with" {
+    provide { Fresh } {
+        let _ = GuestVisit.start(joined("ana"))?
+        assert sql"SELECT device FROM visits_by_link".scalar<str>()? == "it's $$5"
+    }
+}
+
+test "live sessions of two people open neither" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let eva = joined("eva")
+        let mine = Session.start(ana)?
+        let hers = Session.start(eva)?
+        assert Session.holder([mine.clone(), hers.clone()])? is .None && Session.holder([hers.clone(), mine.clone()])? is .None
+        assert TestCall { method: "GET", path: "/who" }.by([("cookie", "sid=$hers; sid=$mine")]).status() == 401
+        assert (Session.holder([mine.clone(), Session.start(ana)?])? ?? return).id == ana
+        // One that ended, or whose member left, is nobody.
+        ran(sql"UPDATE sessions SET expires_at = now() WHERE member_id = $eva::uuid")
+        assert (Session.holder([mine.clone(), hers.clone()])? ?? return).secret == mine
+        ran(sql"UPDATE sessions SET expires_at = now() + interval '40 days' WHERE member_id = $eva::uuid")
+        ran(sql"UPDATE members SET deleted_at = now() WHERE id = $eva::uuid")
+        assert (Session.holder([mine.clone(), hers.clone()])? ?? return).secret == mine
+    }
+}
+
+test "a one-time secret works once, and not when it is old" {
+    provide { Fresh } {
+        let secret = ResetLink.issue("ana@example.com", "JBSWY3DP")?
+        assert sql"SELECT changed_at > 'epoch' FROM reset_links".scalar<bool>()?
+        ran(sql"UPDATE reset_links SET changed_at = 'epoch'")
+        assert ResetLink.redeem("$secret ")? is .None
+        let link = ResetLink.redeem(secret)? ?? ResetLink { token: "", email: "", secret: "" }
+        assert link.email == "ana@example.com" && link.secret == "JBSWY3DP"
+        assert sql"SELECT changed_at > 'epoch' FROM reset_links".scalar<bool>()?
+        assert ResetLink.redeem(secret)? is .None
+        let old = ResetLink.issue("bia@example.com", "")?
+        ran(sql"UPDATE reset_links SET expires_at = now() WHERE used_at IS NULL")
+        assert ResetLink.redeem(old)? is .None
+    }
+}
+
+test "in, who and out over HTTP" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        assert Member.set_password(named("ana"), "segura123")?.is_some()
+        assert TestCall { method: "POST", path: "/login", body: "{\"name\":\"ana\",\"password\":\"nope\"}" }.status() == 401 && Session.count(SessionFilter {})? == 0
+        assert TestCall { method: "POST", path: "/login", body: "{\"name\":\"ana\",\"password\":\"segura123\"}" }.status() == 204 && Session.count(SessionFilter {})? == 1
+        let one = Session.start(ana)?
+        let asked = TestCall { method: "GET", path: "/who" }
+        assert asked.status() == 401 && asked.by([("cookie", "xsid=$one; sid=")]).status() == 401
+        // A dead cookie beside the live one, and an app without cookies.
+        assert asked.by([("cookie", "sid=dead; a=b; sid=$one")]).answer().body == "ana" && asked.by([("authorization", "Bearer $one")]).answer().body == "ana"
+        assert TestCall { method: "POST", path: "/logout" }.by([("cookie", "sid=$one")]).status() == 204 && asked.by([("cookie", "sid=$one")]).status() == 401
+        assert Session.count(SessionFilter {})? == 1
+    }
+}
+
+fn time_of_refusal(name: str) -> u64 needs { sql.Db, std.sys.Clock } fails { Refused } {
+    let start = std.sys.Clock.now()
+    assert Member.with_password(named(name), "segura123")? is .None
+    std.sys.Clock.now() - start
+}
+
+test "a hash that is no argon2id takes as long to refuse as an unknown name" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        ran(sql"UPDATE members SET password_hash = '$$2b$$10$$abcdefghijklmnopqrstuv' WHERE id = $ana::uuid")
+        // Without the second check it is a thousand times faster.
+        assert time_of_refusal("ana")? * 4 > time_of_refusal("eva")?
+    }
+}
+
+test "a session written by the program before still opens" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        ran(sql"INSERT INTO sessions(token, member_id, expires_at, seen_at) VALUES(encode(sha256('from-before'), 'hex'), $ana::uuid, now() + interval '1 day', now())")
+        assert Session.holder(["from-before"])?.is_some()
+    }
+}

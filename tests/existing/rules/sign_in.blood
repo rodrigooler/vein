@@ -1,0 +1,21 @@
+namespace app
+
+// Sign-in over the tables that were there: vein checks the password and keeps the sessions, the answers are the app's.
+
+@derive(std.Json)
+struct Credentials { name: str, password: str }
+
+//@public POST /login
+fn log_in(sent: Credentials) -> http.Response needs { sql.Db, std.sys.Random } fails { Refused } {
+    let member = Member.with_password(MemberFilter { token: .Some(sent.name.clone()) }, sent.password)? ?? return http.Response.status(401)
+    http.Response.no_content().with_added_header("set-cookie", "sid=${Session.start(member.id)?}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000")
+}
+
+//@public GET /who
+fn who(req: http.Request) -> http.Response needs { sql.Db } fails { Refused } {
+    let holder = Session.holder(secrets_of(req, "sid"))? ?? return http.Response.status(401)
+    http.Response.text(200, holder.token)
+}
+
+//@public POST /logout
+fn log_out(req: http.Request) needs { sql.Db } fails { Refused } { let _ = Session.stop(secrets_of(req, "sid"))? }
