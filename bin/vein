@@ -237,8 +237,7 @@ def parse_rule(r, words):
             held = field_of(r, amount)
             need(held["type"] in ("int", "money") and held["required"], f"the amount of a reserve is an i64 that is not Option: {amount} is not one")
             need(held.get("min", -1) >= 0, f"a negative {amount} would add to {to['P']}.{stock}: write @Table(min: 1) {amount}: i64")
-        # Two references to one table: each reserve would lock its rows in an order of its own, and two requests could wait for each other.
-        need(all(x["per"]["target"] is not to or x["per"] is parent and x["of"] is not of for x in r["reserves"]), f"one table reserves from {to['P']} through one reference, and each field once")
+        need(of not in [x["of"] for x in r["reserves"]], f"one table reserves {to['P']}.{stock} once")
         r["reserves"].append({"per": parent, "of": of, "amount": held or amount, "until": condition(r, words[5]) if len(words) == 6 else None})
     else:
         m = re.fullmatch(r"([a-z][a-z0-9_]*)(<=|>=|<|>)([a-z][a-z0-9_]*|-?[0-9]{1,18})", "".join(words[1:]), re.ASCII)
@@ -254,6 +253,10 @@ def parse_rule(r, words):
         kinds = [{"money": "int"}.get(f["type"], f["type"]) for f in (left, right)]
         need(left is not right and kinds[0] == kinds[1] and kinds[0] in ("int", "date", "timestamp"), "a check compares two different fields, both numbers, both date or both timestamp")
         r["checks"].append((left, right, strict) if m[2][0] == ">" else (right, left, strict))
+    # Through two references the rows of one table would be locked in two orders, and two requests could wait for each other.
+    for x in r.get("reserves", []):
+        need(all(y["per"] is x["per"] or y["per"]["args"] != x["per"]["args"] for y in r["reserves"] + r["limits"]),
+             f"one table reserves from {x['per']['target']['P']}, and limits it, through one reference")
 
 
 def formula_rule(r, f):
@@ -275,17 +278,18 @@ def formula_rule(r, f):
             need(node.value < 2**63, f"{node.value} does not fit in an i64")
             return f"{node.value}i64"
         if isinstance(node, ast.Name):
-            return "input." + number(r, node.id)
+            return "input." + number(r, node.id[:-1])
         need(isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name), 'a formula is: formula: "product.price_cents * quantity", with +, -, * and parentheses')
-        link = node.value.id
+        link = node.value.id[:-1]
         ref = next((x for x in from_client(r) if x["name"] == link + "_id" and x["type"] == "ref"), None)
         need(ref and ref["required"], f"a formula reads the row of a reference: {link} is not one of {r['P']}, or is Option")
         rows[link] = ref["target"]
-        return f"{link}_row.{number(ref['target'], node.attr, parent=True)}"
+        return f"{link}_row.{number(ref['target'], node.attr[:-1], parent=True)}"
 
     need(f["type"] in ("int", "money") and f["required"], f"a formula gives an i64 that is not Option: {f['name']} is another type")
     try:
-        value = term(ast.parse(f["formula"].strip(), mode="eval").body)
+        # A field may have a name that Python keeps for itself, such as class: with the "_" none is.
+        value = term(ast.parse(re.sub(r"\b[A-Za-z]\w*", r"\g<0>_", f["formula"].strip()), mode="eval").body)
     except (SyntaxError, ValueError):
         raise SpecError(f"bad formula {f['formula']!r}: write it like \"product.price_cents * quantity\", with +, -, * and parentheses") from None
     found = "".join(f"    let {link}_row = {target['P']}.find(input.{link}_id)?\n" for link, target in rows.items())
@@ -961,11 +965,11 @@ pub layer Transaction(lost: %stop%): sql.Db needs { sql.Db } fails { %stop% } {
 
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
     fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { sql.Db.run(.In(id), kind, s, params, stmt_id)? }
-    // One transaction, whole: a second one inside it, or its end, is an error.
     fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
-    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
-    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
-    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    // One inside it is a savepoint. They end in reverse order, and the database takes the newest of a name, so one name does.
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.run_savepoint(id, .Save, 1)?; 1 }
+    fn commit(_tx_id: u64) fails { sql.Error } { sql.Db.run_savepoint(id, .Release, 1)? }
+    fn rollback(_tx_id: u64) fails { sql.Error } { sql.Db.run_savepoint(id, .Rollback, 1)?; sql.Db.run_savepoint(id, .Release, 1)? }
 }
 
 fn open_transaction(lost: %stop%) -> u64 needs { sql.Db } fails { %stop% } { (try sql.Db.begin(.Immediate)).ok() ?? fail lost.clone() }
@@ -1199,15 +1203,28 @@ pub fn %P%.lock(id: i64) -> %P% needs { %needs% } fails { Refused } {
 
 /// Writes every field. A Conflict when the row changed since it was read, so a stale copy never overwrites.
 pub fn %P%.save(row: %P%) -> %P% needs { %save_needs% } fails { Refused } {
-%row_checks%%row_refs%%save_old%    let saved = db(try sql"UPDATE %table% SET %row_sets%, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at}%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
-    %settle_old%saved ?? fail Refused.Conflict%settled%
-}
+%save%}
 
 /// The same checks and rules as POST, inside the current transaction.
 pub fn %P%.create(input: New%P%) -> %P% needs { %all_needs% } fails { Refused } {
-    validate_%name%(input)?
+%create%}
+'''
+
+SAVE = '''%row_checks%%row_refs%%save_old%    let saved = db(try sql"UPDATE %table% SET %row_sets%, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at}%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
+    %settle_old%saved ?? fail Refused.Conflict%settled%
+'''
+
+CREATE = '''    validate_%name%(input)?
     create_%name%(input)?
-}
+'''
+
+# A row that stayed after its reserve was refused would give back what it never took. Inside a transaction, begin is a savepoint.
+WHOLE = '''    let tx = db(try sql.Db.begin(.Immediate))?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    let written = provide { sql.InTx(tx) } {
+%body%    }
+    db(try sql.Db.commit(tx))?
+    written
 '''
 
 ADD = '''
@@ -1272,13 +1289,17 @@ LIMIT = '''    %parent%
     }
 '''
 
-# Only the difference moves. Of two parents the lower id goes first: requests that swap parents would wait for each other.
+# Only the difference moves. Of two parents the lower id goes first, with its limits: requests that swap parents would wait for each other.
 RESERVE = '''    {
-        let (from, had) = if old is .Some(was)%was_held% { (was.%per%, %had%) } else { (row.%per%, 0i64) }
-        let has = %has%
-        let moves: Vec<(i64, i64)> = if from == row.%per% { [(from, had - has)] } else if from < row.%per% { [(from, had), (row.%per%, -has)] } else { [(row.%per%, -has), (from, had)] }
-        for (id, by) in moves { if by != 0 { let _ = %parent%.add_%of%(id, by)? } }
+        let from = if old is .Some(was) { was.%per% } else { row.%per% }
+        let parents: Vec<i64> = if from == row.%per% { [from] } else if from < row.%per% { [from, row.%per%] } else { [row.%per%, from] }
+        for id in parents {
+%moves%        }
     }
+'''
+
+MOVE = '''            let by_%of% = if old is .Some(was) && was.%per% == id%was_held% { %had% } else { 0i64 } - if row.%per% == id%holding% { %has% } else { 0i64 }
+            if by_%of% != 0 { let _ = %parent%.add_%of%(id, by_%of%)? }
 '''
 
 ACTION_ROUTE = '''
@@ -2301,9 +2322,11 @@ def helpers(r, needs, params, predicates, settle):
     row_refs = "".join(own_ref(f, at="row", linked="" if r["owner"] else f" OR id = (SELECT {f['name']} FROM {r['table']} WHERE id = ${{row.id}})") for f in r["fields"])
     common = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": own, "save_needs": "sql.Db, Caller" if knows_caller(r) else "sql.Db", **settle}
     scope = " AND owner_id = ${Caller.id()}" * r["owner"]
-    out = fill(HELPERS, row_refs=row_refs, all_needs=needs, scope=scope, save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
-               row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
-               row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
+    save = fill(SAVE, row_refs=row_refs, scope=scope, save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
+                row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
+                row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
+    save, create = (fill(WHOLE, body=re.sub("(?m)^(?=.)", "    ", text)) if r["reserves"] else text for text in (save, fill(CREATE, **common)))
+    out = fill(HELPERS, save=save, create=create, all_needs=needs, scope=scope, **common)
     for f in r["fields"]:
         if f["type"] in ("int", "money") and f["required"]:
             bounds = " || ".join(f"sum {op} {f[k]}" for k, op in (("min", "<"), ("max", ">")) if k in f)
@@ -2322,24 +2345,24 @@ def held(r, x, at):
 def settle_file(r):
     if not (r["checks"] or r["limits"] or r["reserves"]):
         return ""
-    reserves = first = last = ""
-    for x in r["reserves"]:
-        (had, was_held), (has, holding) = held(r, x, "was"), held(r, x, "row")
-        reserves += fill(RESERVE, per=x["per"]["name"], parent=x["per"]["target"]["P"], of=x["of"]["name"], had=had, was_held=f" && {was_held}" if was_held else "",
-                         has=f"if {holding} {{ {has} }} else {{ 0i64 }}" if holding else has)
-    for limit in r["limits"]:
-        per, where = limit["per"], limit["where"]
-        was = f"old is .Some(was) && was.{per['name']} == row.{per['name']}" + (f" && {holds(r, where, 'was')}" if where else "")
-        text = fill(LIMIT, per=per["name"], parent=f"{{\n        let parent = row.{per['name']}" if per["required"] else f"if row.{per['name']} is .Some(parent) {{", was=was, now=f"{holds(r, where, 'row')} && " if where else "",
-                    parents=per["args"][0], table=r["table"], max=limit["max"], over=limit["max"] + 1,
-                    where=f" AND {where[0]['name']} IN ({', '.join(sql_value(where[0], v) for v in where[1])})" if where else "")
-        # A limit locks only the new parent, so where a reserve locks rows of the same table, it goes first and keeps its order.
-        if per["args"] in [x["per"]["args"] for x in r["reserves"]]:
-            last += text
-        else:
-            first += text
+    rules = ""
+    # Every table locks its parents in the same order, so two requests never wait for each other.
+    for per in sorted({x["per"]["name"]: x["per"] for x in r["limits"] + r["reserves"]}.values(), key=lambda f: (f["args"][0], f["name"])):
+        name, moves, limits = per["name"], "", ""
+        for x in r["reserves"]:
+            if x["per"] is per:
+                (had, was_held), (has, holding) = held(r, x, "was"), held(r, x, "row")
+                moves += fill(MOVE, per=name, parent=per["target"]["P"], of=x["of"]["name"], had=had, was_held=f" && {was_held}" * bool(was_held), has=has, holding=f" && {holding}" * bool(holding))
+        start = f"if id == row.{name} {{\n        let parent = id" if moves else f"{{\n        let parent = row.{name}" if per["required"] else f"if row.{name} is .Some(parent) {{"
+        for limit in r["limits"]:
+            if limit["per"] is per:
+                where = limit["where"]
+                was = f"old is .Some(was) && was.{name} == row.{name}" + (f" && {holds(r, where, 'was')}" if where else "")
+                limits += fill(LIMIT, per=name, parent=start, was=was, now=f"{holds(r, where, 'row')} && " if where else "", parents=per["args"][0], table=r["table"], max=limit["max"], over=limit["max"] + 1,
+                               where=f" AND {where[0]['name']} IN ({', '.join(sql_value(where[0], v) for v in where[1])})" if where else "")
+        rules += fill(RESERVE, per=name, moves=moves + re.sub("(?m)^(?=.)", "        ", limits)) if moves else limits
     return fill(SETTLE, P=r["P"], name=r["name"], save_needs="sql.Db, Caller" if any(knows_caller(x["per"]["target"]) for x in r["reserves"]) else "sql.Db",
-                old="old" if r["limits"] or r["reserves"] else "_old", rules="".join(compare(c, "row") for c in r["checks"]) + first + reserves + last)
+                old="old" if r["limits"] or r["reserves"] else "_old", rules="".join(compare(c, "row") for c in r["checks"]) + rules)
 
 
 def settle_after(r, rule, settle):
@@ -2392,7 +2415,7 @@ def resource_file(r, needs, roles=(), own_sql=False):
     alone_update = alone and not frozen and "before_update" not in rules
     alone_delete = not frozen and "before_delete" not in rules and not r["reserves"]
     released = ""
-    for x in r["reserves"]:
+    for x in sorted(r["reserves"], key=lambda x: x["per"]["args"][0]):
         amount, holding = held(r, x, "row")
         some = " && ".join([holding] * bool(holding) + [f"{amount} != 0"] * (not isinstance(x["amount"], str)))
         back = f"let _ = {x['per']['target']['P']}.add_{x['of']['name']}(row.{x['per']['name']}, {amount})?"
@@ -3525,19 +3548,23 @@ pub enum OrderStatus { Open, Cancelled, Lost }
     by_hand = "pub fn Product.compute_sum(input: NewProduct) -> i64 { 1 }\n"
     generated = lambda model, more="": run(None, {"model.blood": model, "a.blood": by_hand + more})
     orders = generated(stocked)["gen/orders.blood"]
-    assert "let _ = Product.add_stock(id, by)?" in orders and "product_row.price_cents.checked_mul(input.quantity) ?? fail Refused.Invalid" in orders and "row.quantity != 0 { let _ = Product.add_stock(row.product_id, row.quantity)? }" in body(orders, "delete_order")
+    assert "let _ = Product.add_stock(id, by_stock)?" in orders and "product_row.price_cents.checked_mul(input.quantity) ?? fail Refused.Invalid" in orders and "row.quantity != 0 { let _ = Product.add_stock(row.product_id, row.quantity)? }" in body(orders, "delete_order")
     assert generated(stocked)["vein.lock"] == generated(stocked.replace(' @Table(reserve: "quantity from product.stock until status=cancelled,lost")', "").replace('formula: "product.price_cents * quantity"', "computed: true"), "pub fn Order.compute_total_cents(input: NewOrder) -> i64 { 1 }\n")["vein.lock"], "a reserve or a formula changed the schema"
     assert "Order.save(row)?" in orders and "TestProduct { stock: 1000000000000 }" in generated(stocked)["gen/world_tests.blood"] and "SET stock = 1000000000000, kept = 100 " in generated(stocked)["gen/app_tests.blood"]
     pure = generated(stocked.replace("product.price_cents * quantity", "2 * (quantity - 1) + delta"))["gen/orders.blood"]
     assert "pure_compute_total_cents_order(input)?" in pure and "((2i64.checked_mul((input.quantity.checked_sub(1i64) ?? fail" in pure
+    assert "input.class.checked_add(input.quantity)" in generated(stocked.replace("delta", "class").replace("product.price_cents * quantity", "class + quantity"))["gen/orders.blood"], "a word of python"
     # Read twice, fetched once. A rule that may write the row itself makes the write look at it again.
     assert generated(stocked.replace("* quantity\"", "* quantity + product.stock\""))["gen/orders.blood"].count("let product_row = ") == 1
     assert "settle_order(.Some(old), " in body(orders, "update_order") and "settle_order(.Some(lock_order(id)?), " in body(generated(stocked, "pub fn Order.before_update(old: Order, input: NewOrder) needs { sql.Db } {}\n")["gen/orders.blood"], "update_order")
-    # The limit on the parent of the reserve locks that parent too, so it comes after.
+    # The limit on the parent of the reserve locks that parent too, so it waits for its turn in the same loop.
     limited = generated(stocked.replace("(reserve:", '(limit: "5 per product", reserve:'))["gen/orders.blood"].split("fn settle_order(")[1]
-    assert limited.index("Product.add_stock") < limited.index("SELECT count(*)")
+    assert limited.index("for id in parents") < limited.index("Product.add_stock") < limited.index("if id == row.product_id {") < limited.index("SELECT count(*)")
     # Whoever writes a row of an owner, however far away, needs to know who calls.
     owned = parse("resource a aas owner\n  x int\n  n int start=0 min=0\nresource b bs\n  a_id ref(a) required\n  n int start=0 min=0\n  reserve 1 from a_id.n\nresource c cs\n  b_id ref(b) required\n  reserve 1 from b_id.n\nresource d ds\n  b_id ref(b) required\n", hook=True)[0]
+    # Two tables that take from the same parents lock them in one order, whatever their models say.
+    order = lambda *of: parse("resource a aas\n  x int\n  n int start=0 min=0\nresource b bs\n  x int\n  n int start=0 min=0\nresource c cs\n  a_id ref(a) required\n  b_id ref(b) required\n" + "".join(f"  reserve 1 from {x}_id.n\n" for x in of), hook=True)[0][2]
+    assert settle_file(order("a", "b")) == settle_file(order("b", "a")) and settle_file(order("a", "b")).index("A.add_n") < settle_file(order("a", "b")).index("B.add_n")
     assert [knows_caller(x) for x in owned] == [True, True, True, False] and "needs { sql.Db, Caller }" in settle_file(owned[2])
     assert not refused("resource item items\n  reserve int required\n"), "a field named reserve"
     reserve, formula = "quantity from product.stock until status=cancelled,lost", "product.price_cents * quantity"
@@ -3546,7 +3573,7 @@ pub enum OrderStatus { Open, Cancelled, Lost }
                                (reserve, "quantity from product.name", "Product.name is another type"), (reserve, "quantity from product.spare", "is another type, Option"), (reserve, "quantity from product.code", "unique or computed"), (reserve, "quantity from product.sum", "unique or computed"),
                                (reserve, "quantity from product.free", "Product.free has no min"), ("stock: i64 = 0, @Table(min: 0) kept", "stock: i64, @Table(min: 0) kept", "a PUT of Product would write over what is left of stock"), (reserve, "0 from product.stock", "a whole number of 1 or more"), (reserve, "-1 from product.stock", "a whole number of 1 or more"), (reserve, "1.5 from product.stock", "a whole number of 1 or more"),
                                (reserve, "maybe from product.stock", "maybe is not one"), (reserve, "note from product.stock", "note is not one"), (reserve, "delta from product.stock", "a negative delta would add"), (reserve, "quantity from product.stock until status=gone", "bad condition"),
-                               (reserve, "quantity from product.stock; 1 from product.stock", "each field once"), ("other: Option<Product>", "other: Shelf", None), (reserve, "quantity from product.stock; 1 from product.kept", None), (reserve, "extra from product.stock", None), (reserve, "3 from product.stock", None),
+                               (reserve, "quantity from product.stock; 1 from product.stock", "one table reserves Product.stock once"), ("other: Option<Product>", "other: Shelf", None), (reserve, "quantity from product.stock; 1 from product.kept", None), (reserve, "extra from product.stock", None), (reserve, "3 from product.stock", None),
                                (formula, "product.price_cents / quantity", "does not divide"), (formula, "quantity // 2", "does not divide"), (formula, "quantity % 2", "does not divide"), (formula, "product.spare + 1", "Product.spare is not one"), (formula, "maybe + 1", "Order.maybe is not one"), (formula, "other.price_cents", "other is not one of Order, or is Option"),
                                (formula, "extra + 1", "extra has a starting value or is computed"), (formula, "total_cents + 1", "total_cents has a starting value or is computed"), (formula, "note + 1", "Order.note is not one"), (formula, "product.name * 2", "Product.name is not one"), (formula, "shelf.a * 2", "shelf is not one of Order"),
                                (formula, "nope + 1", "no field 'nope'"), (formula, "quantity ** 2", "a formula is:"), (formula, "-quantity", "a formula is:"), (formula, "quantity * 1.5", "a formula is:"), (formula, "quantity + 9223372036854775808", "does not fit"), (formula, "quantity quantity", "bad formula"), (formula, "quantity +", "bad formula"),
@@ -3559,7 +3586,7 @@ pub enum OrderStatus { Open, Cancelled, Lost }
         else:
             assert why is None, f"accepted: {after}"
     twice = stocked.replace("other: Option<Product>", "second: Product")
-    assert not refused(None, {"model.blood": twice, "a.blood": by_hand}) and refused(None, {"model.blood": twice.replace(reserve, "1 from product.stock; 1 from second.kept"), "a.blood": by_hand}), "two references to one table"
+    assert not refused(None, {"model.blood": twice, "a.blood": by_hand}) and refused(None, {"model.blood": twice.replace(reserve, "1 from product.stock; 1 from second.kept"), "a.blood": by_hand}) and refused(None, {"model.blood": twice.replace("(reserve:", '(limit: "5 per second", reserve:'), "a.blood": by_hand}), "two references to one table"
     try:
         generated(stocked, "pub fn Order.compute_total_cents(input: NewOrder) -> i64 { 1 }\n")
     except SpecError as e:

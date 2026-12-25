@@ -113,5 +113,25 @@ test "a transaction keeps everything or nothing" {
         let (ana, _) = accounts()
         assert TestCall { method: "POST", path: "/v1/notes/10", headers: ana.clone() }.answer().body.contains("too_late") && get("/v1/verifications").by(ana).answer().body == "[]"
         assert TestCall { method: "POST", path: "/v1/notes/1", headers: ana.clone() }.answer().body == "true" && get("/v1/verifications").by(ana).answer().body.contains("\"subject\":\"note\"")
+        // One inside it, and one inside that: each undoes only its own.
+        provide { DbAs(tenant(1)), Transaction(Stop { status: 503, code: "no_database" }) } {
+            let kept = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(kept) } {
+                note_as("kept")?
+                let lost = sql.Db.begin(.Immediate)?
+                provide { sql.InTx(lost) } { note_as("lost")? }
+                sql.Db.rollback(lost)?
+            }
+            sql.Db.commit(kept)?
+            let lost = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(lost) } { note_as("lost")? }
+            sql.Db.rollback(lost)?
+            note_as("last")?
+        }
+        assert sql"SELECT string_agg(subject, ' ' ORDER BY id) FROM verifications".scalar<str>()? == "note kept last"
     }
+}
+
+fn note_as(subject: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO verifications(subject) VALUES($subject)".exec()?
 }

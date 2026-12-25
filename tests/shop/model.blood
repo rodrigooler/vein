@@ -8,6 +8,7 @@ pub struct Product {
     name: str,
     price_cents: i64,
     @Table(min: 0) stock: i64 = 0,
+    @Table(min: 0) kept: i64 = 0,
 }
 
 @derive(Action) @Action(roles: "manager")
@@ -53,6 +54,15 @@ pub struct Crate {
     product: Product,
     @Table(min: 1) capacity: i64,
     @Table(min: 0) slots: i64 = 0,
+}
+
+// Two reserves and a limit on one parent. An amount of zero, or done=true from the client, moves nothing there.
+@derive(Table)
+@Table(read: "any", write: "any", limit: "50 per product", reserve: "extra from product.stock; 1 from product.kept until done=true")
+pub struct Pallet {
+    product: Product,
+    @Table(min: 0) extra: i64,
+    done: bool,
 }
 
 @derive(Table)

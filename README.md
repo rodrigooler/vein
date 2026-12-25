@@ -23,6 +23,11 @@ pub struct Order {
     @Table(formula: "product.price_cents * quantity") total_cents: i64,
     status: OrderStatus = .Open,
 }
+
+@derive(Action) @Action(change: "status=open -> cancelled", roles: "any")
+pub struct CancelOrder {
+    @Action(max: 200) reason: str,
+}
 ```
 
 ```blood

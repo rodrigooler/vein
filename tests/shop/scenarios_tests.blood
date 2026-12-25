@@ -150,6 +150,56 @@ test "orders that swap products do not wait for each other" {
     }
 }
 
+test "an amount that comes or goes in a swap does not make them wait either" {
+    provide { Fresh } {
+        let a = TestProduct { stock: 100, kept: 100 }.made()
+        let b = TestProduct { stock: 100, kept: 100 }.made()
+        let pallets: Vec<Pallet> = []
+        for i in 0..8 { pallets.push(TestPallet { product_id: if i % 2 == 0 { a.id } else { b.id }, extra: 0, done: false }.made()) }
+        for round in 0i64..16 {
+            let swaps: Vec<TestCall> = []
+            for x in pallets {
+                let now = x.now()
+                let turn = x.id + round
+                swaps.push(Pallet { product_id: a.id + b.id - now.product_id, extra: turn / 2 % 2, done: round % 4 > 1 && turn / 4 % 2 == 0, ..now }.http_put())
+            }
+            assert TestCall.together(swaps) == "8x200"
+            for p in [a.now(), b.now()] {
+                let stock = 100i64
+                let kept = 100i64
+                for x in Pallet.all() { if x.product_id == p.id { stock -= x.extra; if !x.done { kept -= 1 } } }
+                assert p.stock == stock && p.kept == kept
+            }
+        }
+    }
+}
+
+test "a write that a rule gives up leaves nothing" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 1 }.made()
+        let ana = test_user(.Manager)
+        let c = TestCrate { product_id: p.id, capacity: 9, slots: 5, by: ana }.made()
+        let x = TestParcel { crate_id: c.id, size: 2, by: ana }.made()
+        provide { SignedIn(User { id: ana, name: "Ana", role: UserRole.Manager, active: true }) } {
+            give_up_parcels(x.now())
+            assert c.now().slots == 3 && x.now().size == 2 && Parcel.all().len() == 1
+            let tx = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(tx) } {
+                give_up_parcels(x.now())
+                let _ = Parcel.create(NewParcel { crate_id: c.id, size: 3 })?
+            }
+            sql.Db.commit(tx)?
+            assert c.now().slots == 0 && x.now().size == 2 && Parcel.all().len() == 2
+        }
+    }
+}
+
+fn give_up_parcels(x: Parcel) needs { sql.Db, Caller } {
+    assert (try Parcel.create(NewParcel { crate_id: x.crate_id, size: 9 })).err() == .Some(Refused.Conflict)
+    assert (try Parcel.save(Parcel { size: 9, ..x.clone() })).err() == .Some(Refused.Conflict)
+    assert (try Parcel.add_size(x.id, 9)).err() == .Some(Refused.Conflict)
+}
+
 test "a total that does not fit is refused, and the server lives" {
     provide { Fresh } {
         let p = TestProduct { price_cents: 9223372036854775807, stock: 9 }.made()
