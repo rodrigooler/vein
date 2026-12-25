@@ -99,7 +99,8 @@ test "a read says 401, then 403, then what it found" {
         let asks: Vec<(str, u16)> = [("/entries/${e.id}", 200), ("/entries", 200), ("/entries?after=${e.id}", 200), ("/entries/999", 404), ("/entries?limit=0", 422), ("/entries?nope=1", 422)]
         for (path, ok) in asks {
             let ask = TestCall { method: "GET", path: path.clone() }
-            assert ask.by(ana).status() == ok && ask.by(boss).status() == 403 && ask.by(999).status() == 401
+            assert ask.by(ana).status() == ok && ask.by(999).status() == 401
+            assert ask.by(boss).status() == 403 && ask.by(boss).answer().body == "{\"title\":\"Forbidden\",\"status\":403}"
         }
         assert TestCall { method: "GET", path: "/entries" }.by(bia).answer().body == "{\"items\":[],\"next\":null}" && e.http_get().by(bia).status() == 404
         let _ = sql"UPDATE users SET token_hash = NULL WHERE id = $ana".exec()?

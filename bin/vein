@@ -2827,7 +2827,7 @@ def plan(spec, lock, files):
         if hook:
             return fill(HOOK_MOUNT, S=r["S"], layer=r["S"] + "Sql")
         if roles and r not in users:
-            refuse = may(r["access"]["read"], "user.role", "return http.Response.status(403)")
+            refuse = may(r["access"]["read"], "user.role", "return http.Response.status_problem(403)")
             return fill(READ_MOUNT + USER_MOUNT, S=r["S"], layer=r["S"] + "Sql", may=refuse and "    " + refuse)
         return guard * r["auth"] + f"        {r['S']}.handle(mut r)\n"
 
@@ -3383,7 +3383,7 @@ fn list(id: i64, req: http.Request, q: VisitPage) -> VisitList {
         reads = body(three[f"gen/{table}.blood"].split("Sql: ")[1], "get") + body(three[f"gen/{table}.blood"].split("Sql: ")[1], "list")
         assert reads.count(seen) == 2 and "Caller" not in reads and "if items.is_empty() && " in reads, reads
     only = run(shop.replace("read=any write=boss", "read=boss write=boss", 1))
-    assert "token_hash = $hash AND role IN ('boss'))" in body(only["gen/products.blood"].split("Sql: ")[1], "get") and "if user.role != UserRole.Boss { return http.Response.status(403) }" in body(only["gen/app.blood"].split("ApiLive")[1], "products")
+    assert "token_hash = $hash AND role IN ('boss'))" in body(only["gen/products.blood"].split("Sql: ")[1], "get") and "if user.role != UserRole.Boss { return http.Response.status_problem(403) }" in body(only["gen/app.blood"].split("ApiLive")[1], "products")
     # Only what finds one row by its key may share a message with other requests.
     assert sorted(line.split("FROM ")[1].split(" =")[0] for path, text in three.items() if path.startswith("gen/") for line in text.split("\n") if 'sql"/* by key */ ' in line) == ["products WHERE id", "sales WHERE id", "users WHERE token_hash"]
     assert "VeinGathered(pool, gate)" in one["gen/main.blood"] and "gate" not in run(None, {"a.blood": "namespace app\n//@public GET /x\nfn x() -> http.Response {\n}\n"})["gen/main.blood"]
