@@ -78,7 +78,7 @@ pub struct CancelOrder {
 - A POST to a table with money needs an `Idempotency-Key`, so that a retry cannot count twice. `key: false` drops that (a catalog with prices), `key: true` asks for it anywhere.
 - `freeze: "status=paid"`: PUT, DELETE and actions that do not change `status` answer 409.
 - `limit: "10 per product where status=open"`: the 11th answers 409, also under simultaneous requests.
-- `reserve: "quantity from product.stock until status=cancelled"`: a row takes its `quantity` (or a number, `1 from session.seats`) and gives it back on that state, PUT or DELETE. Below the `min` of `stock` answers 409, also under simultaneous requests. Write no rule for it. Added to a table with rows, it gives back for those too: if no rule took it before, correct the stock once.
+- `reserve: "quantity from product.stock until status=cancelled"`: a row takes its `quantity` (or a number, `1 from session.seats`) and gives it back on that state, PUT or DELETE. Below the `min` of `stock` answers 409, also under simultaneous requests. Write no rule for it. `stock` has a starting value, so that no PUT writes over what is left: an action adds to it. Added to a table with rows, it gives back for those too: if no rule took it before, correct the stock once.
 - `check: "ends_on > starts_on; beds >= 1"`: 422. Two limits, checks, freezes or reserves go in one string, with `;`.
 - An action is named verb plus table. `change` moves an enum and refuses other states with 409; without it, write its rule.
 

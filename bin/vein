@@ -230,7 +230,8 @@ def parse_rule(r, words):
         to = parent["target"]
         of, held = field_of(to, stock), None
         need(of["type"] in ("int", "money") and of["required"] and not (of["unique"] or of["computed"]), f"a reserve takes from an i64: {to['P']}.{stock} is another type, Option, unique or computed")
-        need("min" in of, f"{to['P']}.{stock} has no min, so nothing would stop a reserve: write @Table(min: 0) {stock}: i64")
+        need("min" in of, f"{to['P']}.{stock} has no min, so nothing would stop a reserve: write @Table(min: 0) {stock}: i64 = 0")
+        need("start" in of, f"a PUT of {to['P']} would write over what is left of {stock}: give it a starting value, {stock}: i64 = 0, and an action that adds to it")
         if not re.fullmatch(r"[1-9][0-9]{0,17}", amount, re.ASCII):
             need(not re.match(r"[0-9-]", amount), "a reserve takes a field, or a whole number of 1 or more")
             held = field_of(r, amount)
@@ -3543,7 +3544,7 @@ pub enum OrderStatus { Open, Cancelled, Lost }
     for before, after, why in ((reserve, "quantity of product.stock", "a reserve is:"), (reserve, "quantity from product", "a reserve is:"), (reserve, "quantity from product.stock while status=open", "a reserve is:"),
                                (reserve, "quantity from note.stock", "note is not one"), (reserve, "quantity from other.stock", "other_id is not one, or is Option"), (reserve, "quantity from shelf.stock", "no field 'shelf'"), (reserve, "quantity from product.nope", "no field 'nope'"),
                                (reserve, "quantity from product.name", "Product.name is another type"), (reserve, "quantity from product.spare", "is another type, Option"), (reserve, "quantity from product.code", "unique or computed"), (reserve, "quantity from product.sum", "unique or computed"),
-                               (reserve, "quantity from product.free", "Product.free has no min"), (reserve, "0 from product.stock", "a whole number of 1 or more"), (reserve, "-1 from product.stock", "a whole number of 1 or more"), (reserve, "1.5 from product.stock", "a whole number of 1 or more"),
+                               (reserve, "quantity from product.free", "Product.free has no min"), ("stock: i64 = 0, @Table(min: 0) kept", "stock: i64, @Table(min: 0) kept", "a PUT of Product would write over what is left of stock"), (reserve, "0 from product.stock", "a whole number of 1 or more"), (reserve, "-1 from product.stock", "a whole number of 1 or more"), (reserve, "1.5 from product.stock", "a whole number of 1 or more"),
                                (reserve, "maybe from product.stock", "maybe is not one"), (reserve, "note from product.stock", "note is not one"), (reserve, "delta from product.stock", "a negative delta would add"), (reserve, "quantity from product.stock until status=gone", "bad condition"),
                                (reserve, "quantity from product.stock; 1 from product.stock", "each field once"), ("other: Option<Product>", "other: Shelf", None), (reserve, "quantity from product.stock; 1 from product.kept", None), (reserve, "extra from product.stock", None), (reserve, "3 from product.stock", None),
                                (formula, "product.price_cents / quantity", "does not divide"), (formula, "quantity // 2", "does not divide"), (formula, "quantity % 2", "does not divide"), (formula, "product.spare + 1", "Product.spare is not one"), (formula, "maybe + 1", "Order.maybe is not one"), (formula, "other.price_cents", "other is not one of Order, or is Option"),
