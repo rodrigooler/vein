@@ -30,6 +30,17 @@ pub fn Order.before_create(input: NewOrder) needs { sql.Db } fails { Refused } {
 }
 ```
 
+Everything of a subject sits in its folder:
+
+```
+orders/      model.blood  rules.blood  routes.blood  orders_tests.blood
+products/    model.blood  rules.blood  products_tests.blood
+auth/        who may call
+providers/   outside services
+jobs/        scheduled work
+migrations/  SQL written by hand
+```
+
 That gives `GET`, `POST`, `PUT`, `DELETE /orders`, validation, ownership, idempotency and the migration. The complete example is in [template/AGENTS.md](template/AGENTS.md).
 
 Hand-written routes, SQL migrations and custom authentication stay available for what tables and rules cannot say: [template/llms/api.md](template/llms/api.md). Ready parts (login, TOTP, teams, API keys, webhooks, rate limits, audit, field encryption, e-mail and more) are one line each: [template/llms/modules.md](template/llms/modules.md).

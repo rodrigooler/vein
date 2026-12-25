@@ -314,7 +314,7 @@ def parse(text, where=None, tables_needed=True, hook=False, inputs=None):
                 types.add(t)
         except SpecError as e:
             raise SpecError(f"{where[number - 1] if where else number}: {e}") from None
-    need(resources or not (tables_needed or roles), "no table yet: write a struct with @derive(Table) in model.blood (see AGENTS.md)")
+    need(resources or not (tables_needed or roles), "no table yet: write a struct with @derive(Table) in <subject>/model.blood (see AGENTS.md)")
     need(not (hook and roles), "authenticate decides who may do what: drop enum UserRole")
     need(not (roles and app_auth), "with roles every table needs a user: drop app auth")
     paths = ["/users"] * bool(roles) + [r["path"] for r in resources]
@@ -607,7 +607,7 @@ def seal(lock):
 
 
 def read_lock(text):
-    need("\n<<<<<<< " not in "\n" + text, "vein.lock has a merge conflict: keep both sides in model.blood, run 'git checkout --ours vein.lock' "
+    need("\n<<<<<<< " not in "\n" + text, "vein.lock has a merge conflict: keep both sides in <subject>/model.blood, run 'git checkout --ours vein.lock' "
          "(--theirs if the other branch is the deployed one), then run vein check, which adds what is missing")
     try:
         lock = json.loads(text)
@@ -2808,7 +2808,7 @@ def plan(spec, lock, files):
     users = [users_table(roles)] if roles else []
     # vein.lock is in git and gen/ is not: gen/ may come from another branch, so only the lock says whether it was edited.
     need(lock.get("tables") or "sql.Migration {" not in files.get("gen/migrations.blood", ""), "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
-    need(lock == NO_LOCK or lock == seal(lock), "vein.lock was edited by hand: restore it from git, then change model.blood instead")
+    need(lock == NO_LOCK or lock == seal(lock), "vein.lock was edited by hand: restore it from git, then change <subject>/model.blood instead")
     # The app's own SQL may already have a table of that name.
     made = [m["name"] for m in lock["migrations"]]
     taken = "create_vein_idempotency_keys" in made or "create_idempotency_keys" not in made and any(re.search(r"\bidempotency_keys\b", text) for text in scripts.values())
@@ -3490,7 +3490,7 @@ USAGE = "usage: vein [check | dev | dev stop | new <dir> | selftest]"
 BLOOD = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
 DEV_TTL, DEV_RENEW_SECONDS = "2h", 600
 # What "new" copies. Only the framework repository has them.
-TEMPLATE = ("package.blood", "package.lock", ".gitignore", ".gitattributes", "model.blood", "AGENTS.md", "CLAUDE.md", "llms/api.md", "llms/modules.md")
+TEMPLATE = ("package.blood", "package.lock", ".gitignore", ".gitattributes", "customers/model.blood", "AGENTS.md", "CLAUDE.md", "llms/api.md", "llms/modules.md")
 GUIDES = ("language", "effects", "ownership", "std", "concurrency", "testing", "traps", "style", "naming", "perf", "bytes")
 
 
@@ -3719,7 +3719,7 @@ def check_app():
         served = answers(env)
     count = sum(len(re.findall(r"^\s*provide \{ Fresh\b", (ROOT / name).read_text(), re.M)) for name in app_sources() if name.endswith("_tests.blood"))
     print(f"vein check: ok ({count} scenario{'s' * (count != 1)} over HTTP and PostgreSQL; the server started and answered {served})" if count else
-          "vein check: ok, but no scenario ran, so the rules are untested: write a test with provide { Fresh } in scenarios_tests.blood")
+          "vein check: ok, but no scenario ran, so the rules are untested: write a test with provide { Fresh } in <subject>/<subject>_tests.blood")
     return 0
 
 
