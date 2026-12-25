@@ -436,39 +436,53 @@ pub shareable service Limits {
 
 pub layer LimitsOnce: Limits needs { std.sys.Random } {
     // Keyed hashing: the keys hold client addresses, which an attacker picks.
-    let windows: std.sync.Mutex<std.SecureMap<str, Window>> = new_windows()
+    let windows: std.sync.Mutex<Windows> = new_windows()
 
     fn hit(key: str, limit: i64, window_ms: i64, now_ms: i64) -> i64 {
         windows.with { mut all =>
-            if all.len() > 10000 { drop_expired(mut all, now_ms) }
-            let old = all.get_cloned_str(key) ?? Window { start: now_ms, count: 0, ms: window_ms }
+            if all.keys.len() >= all.sweep_at { drop_expired(mut all, now_ms) }
+            let old = all.keys.get_cloned_str(key) ?? Window { start: now_ms, count: 0, ms: window_ms }
             let open = if now_ms - old.start >= window_ms { Window { start: now_ms, count: 0, ms: window_ms } } else { old }
             let used = Window { count: open.count + 1, ..open }
             let wait = if used.count <= limit { 0 } else { std.num.max((used.start + window_ms - now_ms + 999) / 1000, 1) }
-            all.insert(key.clone(), used)
+            all.keys.insert(key.clone(), used)
             wait
         }
     }
 
     fn undo(key: str) {
         windows.with { mut all =>
-            let old = all.get_cloned_str(key) ?? return
-            if old.count > 0 { all.insert(key.clone(), Window { count: old.count - 1, ..old }) }
+            let old = all.keys.get_cloned_str(key) ?? return
+            if old.count > 0 { all.keys.insert(key.clone(), Window { count: old.count - 1, ..old }) }
         }
     }
 }
 
 struct Window { start: i64, count: i64, ms: i64 }
 
-fn new_windows() -> std.sync.Mutex<std.SecureMap<str, Window>> needs { std.sys.Random } {
-    std.sync.Mutex.new(std.SecureMap.with_key(std.crypto.SipKey.random() ?? std.crypto.SipKey.from_bytes([7u8; 16])))
+struct Windows { keys: std.SecureMap<str, Window>, sweep_at: u64 }
+
+fn new_windows() -> std.sync.Mutex<Windows> needs { std.sys.Random } {
+    std.sync.Mutex.new(Windows { keys: std.SecureMap.with_key(std.crypto.SipKey.random() ?? std.crypto.SipKey.from_bytes([7u8; 16])), sweep_at: 10000 })
 }
 
-fn drop_expired(mut all: std.SecureMap<str, Window>, now_ms: i64) {
-    for key in all.keys() {
-        let seen = all.get_cloned_str(key) ?? continue
-        if now_ms - seen.start >= seen.ms { let _ = all.remove(key) }
+/// The next sweep waits for the map to double, so a hit costs the same however many keys are live.
+fn drop_expired(mut all: Windows, now_ms: i64) {
+    for key in all.keys.keys() {
+        let seen = all.keys.get_cloned_str(key) ?? continue
+        if now_ms - seen.start >= seen.ms { let _ = all.keys.remove(key) }
     }
+    all.sweep_at = std.num.max(10000, all.keys.len() * 2)
+}
+
+test "a sweep drops what expired and waits for the map to double" {
+    let all = Windows { keys: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([7u8; 16])), sweep_at: 0 }
+    for i in 0..6000 { all.keys.insert("live-$i", Window { start: 0, count: 1, ms: 100 }) }
+    for i in 0..10 { all.keys.insert("old-$i", Window { start: 0, count: 1, ms: 10 }) }
+    drop_expired(mut all, 50)
+    assert all.keys.len() == 6000 && all.sweep_at == 12000
+    drop_expired(mut all, 100)
+    assert all.keys.len() == 0 && all.sweep_at == 10000
 }
 
 test "a limit counts, gives back and starts again" {

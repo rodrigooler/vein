@@ -339,5 +339,42 @@ want 0 "vein check: ok" "$vein" check
 awk '/^```blood /{f=$2; printf "" >f; next} /^```/{f=""} f{print >f}' AGENTS.md
 want 0 "vein check: ok (3 scenarios over HTTP" "$vein" check
 
+# Lookups of requests that arrive together share a message to the database: nobody may get the answer of another.
+start_dev
+out="$(python3 - "$url" .vein/api_key <<'EOF'
+import concurrent.futures, http.client, json, random, sys, time
+host, admin = sys.argv[1].removeprefix("http://"), open(sys.argv[2]).read()
+
+def ask(c, method, path, token, body=None, key=""):
+    c.request(method, path, json.dumps(body) if body else None, {"Authorization": f"Bearer {token}", "Content-Type": "application/json", **({"Idempotency-Key": key} if key else {})})
+    r = c.getresponse()
+    text = r.read()
+    return r.status, json.loads(text) if r.status < 300 else None
+
+c = http.client.HTTPConnection(host, timeout=20)
+ana, bia = (ask(c, "POST", "/users", admin, {"name": n, "role": "manager"})[1]["token"] for n in ("ana", "bia"))
+made = [ask(c, "POST", "/products", ana, {"name": f"p{i}", "price_cents": i}, f"p{i}")[1] for i in range(1, 41)]
+end = time.monotonic() + 3
+
+def reader(n):
+    c, asked, wrong = http.client.HTTPConnection(host, timeout=20), 0, []
+    while time.monotonic() < end:
+        p, who = random.choice(made), random.choice((ana, bia, "nobody"))
+        want = (200, p) if who != "nobody" else (401, None)
+        got = ask(c, "GET", f"/products/{p['id']}", who)
+        asked += 1
+        if got != want:
+            wrong.append((want, got))
+    return asked, wrong
+
+with concurrent.futures.ThreadPoolExecutor(24) as pool:
+    done = list(pool.map(reader, range(24)))
+wrong = [w for _, ws in done for w in ws]
+print("no answer crossed" if not wrong and sum(n for n, _ in done) > 500 else f"{len(wrong)} wrong of {sum(n for n, _ in done)}: {wrong[:2]}")
+EOF
+)"
+[ "$out" = "no answer crossed" ] || bad "lookups that share a message"
+want 0 "vein dev: stopped" "$vein" dev stop
+
 [ $failed = 0 ] && echo "cli: ok"
 exit $failed

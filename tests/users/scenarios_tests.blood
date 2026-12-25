@@ -52,3 +52,85 @@ test "a duplicate is refused, and a retry is not one" {
         assert Product.all().len() == 2
     }
 }
+
+test "a create and its key are kept together" {
+    provide { Fresh } {
+        let e = TestEntry { kind: EntryKind.Debit, amount_cents: 9007199254740993, settled: true, memo: .Some("a \"b\" ç\n"), seen_at: .Some("2026-05-01T10:00:00.5Z") }
+        let first = e.call().key("race")
+        assert first.times(8) == "8x201"
+        assert Entry.all().len() == 1
+        let row = Entry.all()[0].clone()
+        assert (try std.json.decode<Entry>(first.answer().body)).ok() == .Some(row.clone())
+        assert row.amount_cents == 9007199254740993 && row.memo == .Some("a \"b\" ç\n") && row.reply == .None && row.state == EntryState.New
+        assert TestEntry { product_id: row.product_id, amount_cents: 1 }.call().key("race").status() == 409
+        // A refused create gives its key back.
+        assert TestEntry { product_id: 9223372036854775807 }.call().key("free").status() == 409
+        assert TestEntry { product_id: row.product_id }.call().key("free").status() == 201
+        // The key of one user says nothing about another.
+        assert TestEntry { product_id: row.product_id, by: test_user(.Clerk) }.call().key("race").status() == 201
+        assert Entry.all().len() == 3
+    }
+}
+
+fn clerk(id: i64) -> User { User { id, name: "x", role: UserRole.Clerk, active: true } }
+
+test "add stays between min and max and on the caller's rows" {
+    provide { Fresh } {
+        let ana = test_user(.Clerk)
+        let e = TestEntry { by: ana }.made()
+        let shifts: Vec<(i64, u16, i64)> = [(11, 409, 0), (10, 200, 10), (1, 409, 10), (9223372036854775807, 409, 10), (-15, 200, -5), (-1, 409, -5), (-9223372036854775807, 409, -5)]
+        for (steps, status, level) in shifts {
+            assert e.http_shift(ShiftEntry { steps }).status() == status && e.now().level == level
+        }
+        provide { SignedIn(clerk(ana)) } {
+            assert (try Entry.add_count(e.id, 9223372036854775807)).is_ok() && (try Entry.add_count(e.id, 1)).err() == .Some(Refused.Conflict)
+        }
+        provide { SignedIn(clerk(test_user(.Clerk))) } { assert (try Entry.add_count(e.id, -1)).err() == .Some(Refused.Conflict) }
+        assert e.now().count == 9223372036854775807
+    }
+}
+
+test "a read says 401, then 403, then what it found" {
+    provide { Fresh } {
+        let ana = test_user(.Clerk)
+        let e = TestEntry { by: ana }.made()
+        let bia = test_user(.Clerk)
+        let boss = test_user(.Manager)
+        let asks: Vec<(str, u16)> = [("/entries/${e.id}", 200), ("/entries", 200), ("/entries?after=${e.id}", 200), ("/entries/999", 404), ("/entries?limit=0", 422), ("/entries?nope=1", 422)]
+        for (path, ok) in asks {
+            let ask = TestCall { method: "GET", path: path.clone() }
+            assert ask.by(ana).status() == ok && ask.by(999).status() == 401
+            assert ask.by(boss).status() == 403 && ask.by(boss).answer().body == "{\"title\":\"Forbidden\",\"status\":403}"
+        }
+        assert TestCall { method: "GET", path: "/entries" }.by(bia).answer().body == "{\"items\":[],\"next\":null}" && e.http_get().by(bia).status() == 404
+        let _ = sql"UPDATE users SET token_hash = NULL WHERE id = $ana".exec()?
+        assert e.http_get().by(ana).status() == 401 && TestCall { method: "GET", path: "/entries" }.by(ana).status() == 401
+    }
+}
+
+test "a role that left the model reads nothing" {
+    provide { Fresh } {
+        let p = TestProduct { sku: "pen" }.made()
+        let ana = test_user(.Clerk)
+        assert p.http_get().by(ana).status() == 200
+        let _ = sql"UPDATE users SET role = 'auditor' WHERE id = $ana".exec()?
+        assert p.http_get().by(ana).status() == 500 && TestCall { method: "GET", path: "/products" }.by(ana).status() == 500
+    }
+}
+
+fn ninety_by(n: i64, pool: sql.pg.Pool, gate: VeinGate) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { VeinGathered(pool, gate) } { (try sql"/* by key */ SELECT (90 / $n)::bigint".scalar<i64>()).ok() ?? -1 }
+}
+
+test "a lookup that fails breaks only its own request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = scene_open(scene_url()?)?
+        defer pool.close()
+        let gate = VeinGate.new()
+        defer gate.close()
+        let by: Vec<i64> = []
+        for i in 0..200 { by.push((i % 10).to_i64()) }
+        let got = std.tasks.par_map(by, |n| ninety_by(n, pool, gate))
+        for i in 0..by.len() { assert got[i] == (if by[i] == 0 { -1 } else { 90 / by[i] }) }
+    }
+}

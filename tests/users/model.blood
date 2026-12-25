@@ -43,3 +43,28 @@ pub struct PingOrder {}
 pub struct Ticket {
     customer: Customer,
 }
+
+pub enum EntryKind { Credit, Debit }
+pub enum EntryReply { Yes, No }
+pub enum EntryState { New, Old }
+
+// No rule, no limit and nobody else's row: a create and its key are one statement, with every type of column.
+@derive(Table) @Table(owner: true, read: "clerk", write: "any")
+pub struct Entry {
+    product: Product,
+    kind: EntryKind,
+    amount_cents: i64,
+    settled: bool,
+    due_on: Date,
+    sent_at: Timestamp,
+    memo: Option<str>,
+    reply: Option<EntryReply>,
+    seen_at: Option<Timestamp>,
+    @Table(min: -5, max: 10) level: i64 = 0,
+    count: i64 = 0,
+    state: EntryState = .New,
+    hidden: bool = false,
+}
+
+@derive(Action) @Action(roles: "any")
+pub struct ShiftEntry { steps: i64 }
