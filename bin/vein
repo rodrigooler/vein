@@ -4460,7 +4460,7 @@ USAGE = "usage: vein [check | dev | dev stop | new <dir> | selftest]"
 BLOOD = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
 DEV_TTL, DEV_RENEW_SECONDS = "2h", 600
 # What "new" copies. Only the framework repository has them.
-TEMPLATE = ("package.blood", "package.lock", ".gitignore", ".gitattributes", "customers/model.blood", "AGENTS.md", "CLAUDE.md", "llms/api.md", "llms/modules.md")
+TEMPLATE = ("package.blood", "package.lock", ".gitignore", ".gitattributes", "customers/model.blood", "AGENTS.md", "CLAUDE.md", "llms/api.md", "llms/modules.md", "llms/idioms.md")
 GUIDES = ("language", "effects", "ownership", "std", "concurrency", "testing", "traps", "style", "naming", "perf", "bytes")
 
 

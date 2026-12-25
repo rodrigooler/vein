@@ -20,6 +20,8 @@ Login, API keys, e-mail, webhooks, rate limits, audit and the like are ready par
 Run `vein check` after each change: it generates, typechecks, sends every request of the tests to the real API on a throwaway PostgreSQL database, then starts the server. Done means it passes: checking again with a server of your own and curl finds nothing new.
 `gen/` is generated and not in git: read it, never edit it. Commit `vein.lock`, never edit it.
 
+Before you write Blood by hand or port code: [llms/idioms.md](llms/idioms.md).
+
 Read when you need it: [llms/api.md](llms/api.md) (HTTP answers, users, migrations, running), [llms/blood/](llms/blood) (the language, from the installed compiler: `effects.md`, `std.md`, `traps.md`, `ownership.md`, `concurrency.md`...). Never guess Blood syntax.
 
 ## The model
