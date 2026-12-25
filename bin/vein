@@ -671,7 +671,7 @@ def model_file(inputs=(), kept=()):
 
 # ---- tables that the database already has ----
 
-# What the database may call it, how a statement writes it, how it reads it.
+# What the database may call it, how a statement writes it, how it reads it. to_char makes NULL of 'infinity', which a put would then write.
 KEPT_TYPES = {
     "str": ("text,character varying", "%s", "%s"),
     "i64": ("bigint,integer,smallint", "%s", "%s::bigint AS %s"),
@@ -679,7 +679,7 @@ KEPT_TYPES = {
     "Uuid": ("uuid", "%s::uuid", "%s::text AS %s"),
     "Json": ("jsonb", "%s::text::jsonb", "%s::text AS %s"),
     "Date": ("date", "%s::date", "%s::text AS %s"),
-    "Timestamp": ("timestamp with time zone", "%s::timestamptz", """to_char(%s AT TIME ZONE 'UTC', 'YYYY-MM-DD\\"T\\"HH24:MI:SS.US\\"Z\\"') AS %s"""),
+    "Timestamp": ("timestamp with time zone", "%s::timestamptz", """coalesce(to_char(%s AT TIME ZONE 'UTC', 'YYYY-MM-DD\\"T\\"HH24:MI:SS.US\\"Z\\"'), %s::text) AS %s"""),
 }
 KEPT = '''
 /// A row of %table%, which the database already had.

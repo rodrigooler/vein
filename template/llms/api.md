@@ -91,7 +91,7 @@ In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-
 
 **SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of the model. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `MIGRATE=off` starts without touching the schema, for a server whose role may not change it: apply the files first with one that may. `Fresh` empties only the tables of the model, those with `existing` too: a scenario empties your others with its own `TRUNCATE`.
 
-**Tables that the database already has**: `existing` names the primary key of a table that `migrations/*.sql` makes. vein writes its SQL and nothing else: no migration, no route, no `id`, `created_at` or `updated_at` of its own. `vein check` compares the struct with the real table and names each line that disagrees.
+**Tables that the database already has**: `existing` names the primary key of a table that `migrations/*.sql` makes. vein writes its SQL and nothing else: no migration, no route, no `id`, `created_at` or `updated_at` of its own. `vein check` compares the struct with the table that `migrations/*.sql` makes and names each line that disagrees; it never sees your production database, so keep those files equal to its schema.
 
 ```blood
 @derive(Table) @Table(existing: "member_id", table: "prefs", touch: "updated_at")
@@ -105,8 +105,8 @@ pub struct Prefs {
 pub struct Favorite { member_id: Uuid, product_id: str }
 ```
 
-- Declare only the columns that you use: a new row gets the defaults of the database for the others. `computed: true` on a field that the database fills, `filter: true` on one to filter by; the key always filters.
-- `order`: of the lists, the key when absent. `soft_delete`: the time a row was taken away; every function sees only the rows without it. `touch`: a time that `create`, `put` and `patch` set to now. A `Timestamp` comes back in UTC with microseconds, so it finds its own row.
+- Declare only the columns that you use: a new row gets the defaults of the database for the others, and one that is `NOT NULL` without a default makes `create`, `put` and `patch` fail. `computed: true` on a field that the database fills, `filter: true` on one to filter by; the key always filters.
+- `order`: of the lists, the key when absent. `soft_delete`: the time a row was taken away; every function sees only the rows without it. vein does not guess it: leave it out of a table that has such a column and you read the removed rows, and `delete` really deletes. `touch`: a time that `create`, `put` and `patch` set to now. A `Timestamp` comes back in UTC with microseconds, so it finds its own row.
 
 | Function | |
 |---|---|

@@ -88,5 +88,7 @@ test "every type goes in and comes out" {
         assert (try Alert.create(Alert { member_id: ana.clone(), kind: "other", max_cents: 0 })) is .Err(.Unavailable)
         assert Member.create(Member { token: "bia", referred_by: .Some(ana.clone()) })?.referred_by == .Some(ana.clone())
         assert Member.count(MemberFilter { referred_by: .Some(ana.clone()) })? == 1
+        let never = Alert.create(Alert { member_id: ana.clone(), kind: "search", max_cents: 0, seen_at: .Some("infinity") })?
+        assert never.seen_at == .Some("infinity") && Alert.get(never.id.clone())? == .Some(never)
     }
 }
