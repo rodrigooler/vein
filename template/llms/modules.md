@@ -11,6 +11,21 @@ namespace app
 - What a part marks `//@default` is yours to replace: define the same name in your own file, and vein leaves its own out. Any other name of a part is taken.
 - Their tables are migrations that run before yours, and `Fresh` empties them. `//@use kit (tables: mine)` leaves the migrations out, for a database that already has the tables.
 
+## fetch
+
+A call to another server with a deadline that gunzips what comes as `content-encoding: gzip`, for your own answers and checks. `kit` has its own, `Web`.
+
+```blood
+//@use fetch
+let got = fetch_get("https://api.example.com/v1/x", [("accept", "application/json")], 700) ?? return .None   // None: no answer
+let sent = fetch_post(url, body, [("authorization", "Bearer $key")], 5000)                                    // body is JSON text
+let page = fetch_url(url, FetchOptions { timeout_ms: 20000, max_bytes: 32000000, redirects: true })          // Err says why
+```
+
+- An `HttpReply` has `status`, `body: Vec<u8>` (gunzipped) and `headers` (`got.headers.get("etag")`). A status of 400 or more is an answer.
+- The caller needs `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`.
+- `FetchOptions` also has `headers`, `body`, `connect_ms` (5000) and `plain_http`. `max_bytes` (16000000) limits the body as sent and as gunzipped. `timeout_ms` is for each hop, not for the whole chain of redirects. Plain HTTP only to `http://127.0.0.1` unless `plain_http`, which opens no private address. With `redirects`, another host gets your headers too, such as `x-api-key`: only `authorization` and `cookie` are dropped. No retry. Never inside a transaction.
+
 ## kit
 
 JSON answers, checked bodies, rate limits, calls to other servers.

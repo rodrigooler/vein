@@ -92,3 +92,18 @@ test "every type goes in and comes out" {
         assert never.seen_at == .Some("infinity") && Alert.get(never.id.clone())? == .Some(never)
     }
 }
+
+test "a lenient input takes what has its type and refuses nothing" {
+    provide { Fresh } {
+        assert marked("{\"productId\":\"p1\",\"on\":false,\"name\":\" \",\"count\":7,\"brands\":[\"a\",1,\"b\"],\"sizes\":{\"z\":1.0}}") == "200 p1 false   7 [\"a\",\"b\"] {\"z\":1.0}"
+        assert marked("{\"productId\":1,\"on\":\"yes\",\"name\":null,\"count\":\"7\",\"brands\":\"a\",\"sizes\":null}") == "200 - true it's $$5 3 [] null"
+        assert marked("{\"on\":true,\"on\":false}") == "200 - false it's $$5 3 [] -"
+        assert marked("[1]") == "200 - true it's $$5 3 [] -"
+        assert marked("{") == "400 invalid_json"
+    }
+}
+
+fn marked(body: str) -> str needs { TestWorld } {
+    let answer = TestCall { method: "POST", path: "/marks", body: body.clone() }.answer()
+    "${answer.status} ${answer.body}"
+}

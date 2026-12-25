@@ -1,0 +1,8 @@
+namespace app
+
+//@public POST /marks
+fn mark(req: http.Request) -> http.Response {
+    let sent = mark_body(req) ?? return http.Response.text(400, "invalid_json")
+    let sizes = if sent.sizes is .Some(value) { value.encode() } else { "-" }
+    http.Response.text(200, "${sent.productId ?? "-"} ${sent.on} ${sent.name} ${sent.count} ${std.json.encode(sent.brands)} $sizes")
+}

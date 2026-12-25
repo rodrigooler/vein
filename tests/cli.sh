@@ -6,9 +6,12 @@ tmp="$(mktemp -d)"
 db="vein_cli_$$"
 vein="$root/bin/vein"
 holder=
+others=
 cleanup() {
     ( cd "$tmp/app" && "$vein" dev stop ) >/dev/null 2>&1
     [ -n "$holder" ] && kill "$holder" 2>/dev/null && wait "$holder" 2>/dev/null
+    for pid in $others; do kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; done
+    pgboxdb drop "${db}_late" >/dev/null 2>&1
     pgboxdb drop "$db" >/dev/null 2>&1
     pgboxdb drop "${db}_sql" >/dev/null 2>&1
     rm -rf "$tmp"
@@ -196,6 +199,95 @@ breaks rules/around.blood 's/, "x-request-id", id)$/, "x-other", id)/' "names ev
 breaks rules/verifications.blood 's/VerificationsLive/VerificationsPublic/' "VerificationsPublic answers anyone, so it has no Caller"
 breaks rules/verifications.blood 's/SharedLinksPublic/SharedLinksOpen/' "write one layer for SharedLinks: SharedLinksLive asks who the caller is, SharedLinksPublic answers anyone"
 breaks model.blood 's/key: true/auth: true/' "authenticate already guards every table: drop auth"
+
+# A server that starts without its database, and the ready part fetch against a stub.
+"$vein" new "$tmp/plumb" >/dev/null && cd "$tmp/plumb" && rm -r customers
+mkdir f && printf 'namespace app.model\n\n@derive(Input) @Input(lenient: false)\npub struct Extra { name: str }\n' >f/model.blood
+cat >app.blood <<'EOF'
+namespace app
+//@use fetch
+
+const START_WITHOUT_DATABASE: bool = true
+
+//@public GET /one
+fn one() -> http.Response needs { sql.Db } {
+    match try sql"SELECT 1::bigint".scalar<i64>() { .Ok(n) => http.Response.text(200, "$n"), .Err(_) => http.Response.text(503, "down") }
+}
+
+pub fn job_call(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if args.len() < 2 { return 0 }
+    let max = match args.len() { 2 => 16000000u64, _ => args[2].parse_u64() ?? 0u64 }
+    match fetch_url(args[0].clone(), FetchOptions { timeout_ms: 2000, redirects: args[1] == "follow", max_bytes: max }) {
+        .Ok(got) => {
+            let line = "${got.status} ${got.headers.get("x-seen") ?? "-"} "
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+            let _ = try std.sys.Stdio.write_out(got.body)
+            0
+        }
+        .Err(why) => { std.sys.Stdio.eprintln(why); 1 }
+    }
+}
+EOF
+cat >"$tmp/stub.py" <<'EOF'
+import gzip, http.server
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        zipped = "gzip" in self.headers.get("accept-encoding", "")
+        body = gzip.compress(b"a" * 2000 if self.path == "/big" else b"small") if zipped else b"plain"
+        if self.path == "/file.gz":
+            body = gzip.compress(b"x" * 100, mtime=0)
+        moved = self.path == "/moved"
+        self.send_response(302 if moved else 404 if self.path == "/no" else 200)
+        if moved:
+            self.send_header("location", "/")
+            body = b""
+        else:
+            self.send_header("x-seen", "yes")
+            if zipped and self.path != "/file.gz":
+                self.send_header("content-encoding", "gzip")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Stub)
+print(server.server_port, flush=True)
+server.serve_forever()
+EOF
+python3 "$tmp/stub.py" >stub.port &
+others="$!"
+python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])' >app.port
+{ "$vein" && "${BLOOD:-$HOME/.blood/bin/blood}" check && "${BLOOD:-$HOME/.blood/bin/blood}" build -o server; } >build.log 2>&1 || { out="$(cat build.log)"; bad "the app of the plumbing does not build"; }
+while [ ! -s stub.port ]; do sleep 0.1; done
+stub="http://127.0.0.1:$(cat stub.port)"
+late() { ( DATABASE_URL="$(pgboxdb url "$db" | sed "s/$db/${db}_late/")"; export DATABASE_URL; exec "$@" ); }
+here() { ( DATABASE_URL="$(pgboxdb url "$db")"; export DATABASE_URL; "$@" ); }
+# The first bytes of the body after "200 yes ", in hex.
+piped() { here ./server call "$1" no | tail -c +9 | head -c 4 | od -An -tx1; }
+want 0 "200 yes small" here ./server call "$stub/" no
+want 0 "404 yes small" here ./server call "$stub/no" no
+want 0 "302 -" here ./server call "$stub/moved" no
+want 0 "200 yes small" here ./server call "$stub/moved" follow
+# max_bytes is the limit of the gunzipped body too, and only what the server says is gzip is gunzipped.
+want 0 "200 yes aaaa" here ./server call "$stub/big" no 2000
+want 1 "over max_bytes (1999)" here ./server call "$stub/big" no 1999
+want 0 "200 yes small" here ./server call "$stub/" no 18446744073709551615
+want 0 "$(python3 -c 'import gzip,sys; sys.stdout.buffer.write(gzip.compress(b"x"*100, mtime=0)[:4])' | od -An -tx1)" piped "$stub/file.gz"
+want 1 "Connection refused" here ./server call "http://127.0.0.1:1/" no
+want 1 "cannot reach the database" late ./server call
+# Not through late(): $! has to be the server, or the cleanup leaves it running.
+DATABASE_URL="$(pgboxdb url "$db" | sed "s/$db/${db}_late/")" PORT="$(cat app.port)" ./server >server.log 2>&1 &
+others="$others $!"
+url="http://127.0.0.1:$(cat app.port)/one"
+want 0 "down 503" curl -s -w ' %{http_code}' --retry 50 --retry-delay 1 --retry-connrefused --max-time 30 "$url"
+pgboxdb create "${db}_late" --ttl 15m >/dev/null
+answers() { for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$(curl -s "$url")" = 1 ] && { echo back; return; }; sleep 1; done; return 1; }
+want 0 "back" answers
 
 # Routes and SQL of the app's own, and no model.blood.
 "$vein" new "$tmp/bare" >/dev/null && cd "$tmp/bare" && rm -r customers && mkdir migrations

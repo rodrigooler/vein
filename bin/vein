@@ -452,6 +452,11 @@ pub struct Uuid { text: str }
 /// A document: Json { text: "[]" }
 pub struct Json { text: str }
 '''
+# Only in the model of an app with a lenient input and no existing table, which brings its own.
+MODEL_JSON = '''
+/// A field that holds whatever was sent.
+pub struct Json { text: str }
+'''
 # Only in the model of an app that declares an input.
 MODEL_INPUT = '''
 /// On the struct: check. On a field: min, max, format.
@@ -462,6 +467,57 @@ pub struct InputAttrs {
 pub trait Input { fn marker() -> bool }
 '''
 ON_INPUT = {"min": "i64", "max": "i64", "format": "str"}
+# @Input(lenient: true): a typed reading of a body, for an app that answers for the rules itself.
+LENIENT_READS = {"str": "v.as_str()", "i64": "v.as_i64()", "bool": "v.as_bool()", "Json": ".Some(v.clone())", "Vec<str>": "input_strings(v)"}
+LENIENT = '''
+fn input_sent<T>(from: std.json.Value, name: str, read: std.json.Value -> Option<T>) -> Option<T> {
+    if from.get_view(name) is .Some(found) { return read(found) }
+    .None
+}
+
+fn input_strings(sent: std.json.Value) -> Option<Vec<str>> {
+    if !sent.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..sent.len() { if sent.at_view(i) is .Some(one) { if one.as_str() is .Some(text) { out.push(text) } } }
+    .Some(out)
+}
+'''
+LENIENT_INPUT = '''
+pub struct %P% {
+%fields%}
+
+pub fn %name%_of(from: std.json.Value) -> %P% {
+    %P% { %values% }
+}
+
+/// None: the body is not JSON. A field that is absent or of another type has the value of the struct.
+pub fn %name%_body(req: http.Request) -> Option<%P%> {
+    let from = (try std.json.Value.parse_bytes(req.body_bytes())).ok() ?? return .None
+    .Some(%name%_of(from))
+}
+'''
+
+
+def read_as_sent(inputs):
+    """Those of spec_of's lenient list that say true."""
+    return [i for i in inputs if i["attributes"]["Input"]["lenient"] == "true"]
+
+
+def lenient_file(i):
+    """The struct of a lenient input and the functions that read it. It has no rules, so no field is ever wrong."""
+    fields, values = "", []
+    for f in i["parts"]:
+        kind, at, start = f["type"], f["at"], f["start"]
+        need(re.fullmatch(r"[a-z]\w*", f["name"]) and f["name"] not in BLOOD_WORDS, f"{at}: a field of a lenient input has the name of the key in the body, such as productId")
+        need(not f["attributes"] and kind in LENIENT_READS, f"{at}: a field of a lenient input is str, i64, bool, Vec<str> or Json, without rules")
+        quoted = (f["said"] or "").startswith('"')
+        good = start is not None and {"str": quoted, "i64": not quoted and bool(re.fullmatch("-?[0-9]+", start)), "bool": not quoted and start in ("true", "false"), "Vec<str>": f["said"] == "[", "Json": False}[kind]
+        need(start is None if f["optional"] else good, f"{at}: write Option<{kind}>, or the value that stands for an absent one, such as str = \"\", bool = false or Vec<str> = [] (a Json is Option)")
+        said = "" if start is None else json.dumps(start, ensure_ascii=False) if kind == "str" else start
+        T = "std.json.Value" if kind == "Json" else kind
+        fields += f"    {f['name']}: " + (f"Option<{T}>" if f["optional"] else f"{T} = {said}") + ",\n"
+        values.append(f'{f["name"]}: input_sent(from, "{f["name"]}") {{ v => {LENIENT_READS[kind]} }}' + f" ?? {said}" * (not f["optional"]))
+    return fill(LENIENT_INPUT, P=i["name"], name=snake(i["name"]), fields=fields, values=", ".join(values))
 SCALARS = {"str": "str", "i64": "int", "bool": "bool", "Date": "date", "Timestamp": "timestamp"}
 MODEL_TOKEN = re.compile(r'//[^\n]*|("(?:[^"\\\n]|\\.)*"|[A-Za-z_]\w*|-?[0-9][0-9_]*|[^\w\s])')
 
@@ -548,8 +604,17 @@ class Reader:
         if optional:
             self.take("<")
             kind = self.name()
+        if kind == "Vec" and self.skip("<"):
+            kind = f"Vec<{self.name()}>"
             self.take(">")
-        return {"name": name, "at": at, "attributes": attributes, "type": kind, "optional": optional, "start": self.value() if self.skip("=") else None}
+        if optional:
+            self.take(">")
+        start = said = None
+        if self.skip("="):
+            said = self.tokens[self.next][0]
+            start = self.take("[") + self.take("]") if said == "[" else self.value()
+        # said: the first token of the start, to tell "5" from 5.
+        return {"name": name, "at": at, "attributes": attributes, "type": kind, "optional": optional, "start": start, "said": said}
 
     def items(self):
         self.take("namespace")
@@ -656,20 +721,27 @@ def spec_of(files):
     for t in tables.values():
         table(t, [])
     # After the tables: an input may refer to them.
+    lenient = []  # Every input that writes the key, false too.
     for i in inputs:
         need(pascal(snake(i["name"])) == i["name"], f"{i['at']}: name the struct in PascalCase")
+        args = settings(i["attributes"], "Input", {"check": "str", "lenient": "bool"}, i["at"])
+        if "lenient" in i["attributes"].get("Input", {}):
+            lenient.append(i)
+        if args.get("lenient"):
+            need("check" not in args, f"{i['at']}: a lenient input has no rules")
+            continue
         lines.append((f"input {i['name']}", i["at"]))
         lines.extend(("  " + text, at) for text, at in (field(i["name"], f, "Input", ON_INPUT) for f in i["parts"]))
-        lines.extend((f"  check {part.strip()}", i["at"]) for part in settings(i["attributes"], "Input", {"check": "str"}, i["at"]).get("check", "").split(";") if part.strip())
+        lines.extend((f"  check {part.strip()}", i["at"]) for part in args.get("check", "").split(";") if part.strip())
     unused = [i for i in items.values() if i["kind"] == "enum" and i["name"] not in used]
     need(not unused, f"{unused and unused[0]['at']}: no field uses enum {unused and unused[0]['name']}")
-    return [text for text, _ in lines], [at for _, at in lines], [kept_table(t) for t in kept]
+    return [text for text, _ in lines], [at for _, at in lines], [kept_table(t) for t in kept], lenient
 
 
-def model_file(inputs=(), kept=()):
+def model_file(inputs=(), kept=(), lenient=()):
     attrs = lambda known: "".join(f"    pub {k}: {t} = {dict(bool='false', i64='0', str=chr(34) * 2)[t]},\n" for k, t in known.items())
     sign_in = ON_SIGN_IN if any(r[k] for r in kept for k in ON_SIGN_IN) else {}
-    return fill(MODEL, kept=", or existing, table, order, soft_delete, touch" * bool(kept) + "".join(f", {k}" for k in sign_in), table=attrs({**ON_TABLE, **(ON_KEPT if kept else {}), **sign_in, **ON_FIELD}), action=attrs({**ON_ACTION, **{k: ON_FIELD[k] for k in ("min", "max")}})) + (fill(MODEL_INPUT, input=attrs({"check": "str", **ON_INPUT})) if inputs else "") + MODEL_KEPT * bool(kept)
+    return fill(MODEL, kept=", or existing, table, order, soft_delete, touch" * bool(kept) + "".join(f", {k}" for k in sign_in), table=attrs({**ON_TABLE, **(ON_KEPT if kept else {}), **sign_in, **ON_FIELD}), action=attrs({**ON_ACTION, **{k: ON_FIELD[k] for k in ("min", "max")}})) + (fill(MODEL_INPUT, input=attrs({"check": "str", **ON_INPUT, **({"lenient": "bool"} if lenient else {})})) if inputs or lenient else "") + MODEL_KEPT * bool(kept) + MODEL_JSON * (bool(read_as_sent(lenient)) and not kept)
 
 
 # ---- tables that the database already has ----
@@ -2053,11 +2125,7 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
             fail std.NotFound {}
         }
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
-            // The pool connects on the first query.
-            if (try sql"SELECT 1::bigint".scalar<i64>()).is_err() { give_up(unreachable) }
-        }
-%jobs%        provide { sql.pg.Pooled(pool) } {
+%ping%%jobs%        provide { sql.pg.Pooled(pool) } {
 %migrate%        }
         let Result.Ok(listener) = (try http.listen_on(bind ?? http.LOOPBACK, port.to_u16())) else {
             give_up("cannot listen on ${address}:${port}: is the port in use, or the address not of this machine? See PORT and LISTEN_ADDR")
@@ -2109,6 +2177,12 @@ layer VeinWorker(pool: sql.pg.Pool%gate_param%, routes: http.Router%key_param%%e
 fn vein_answer(pool: sql.pg.Pool%gate_param%, routes: http.Router, mut req: http.Request%key_param%) -> http.Response%fn_needs% {
     provide { %db%, %layers%, Api.App%wrap% } { http.dispatch(routes, mut req) }
 }
+'''
+
+PING = '''        provide { sql.pg.Pooled(pool) } {
+            // The pool connects on the first query.
+            if (try sql"SELECT 1::bigint".scalar<i64>()).is_err() { give_up(unreachable) }
+        }
 '''
 
 MAIN_BOOT = '''        // The server only, before anything connects: a job checks what it needs itself.
@@ -2698,7 +2772,7 @@ def refusal_of(functions):
     return params[0][1] if len(params) == 1 and returns == "http.Response" else None
 
 
-def declared_routes(files, once=(), inputs=()):
+def declared_routes(files, once=(), inputs=(), lenient=()):
     """The functions under a "//@route" or "//@public" line -> (routes like own_routes gives, the Blood of their services and layers)."""
     functions, layers, found = app_functions(files), {}, []
     for text in files.values():
@@ -2726,6 +2800,8 @@ def declared_routes(files, once=(), inputs=()):
             # An input of the model is read from the request here, so that a refusal can name its fields.
             sent = next(((p, t) for p, t in rest if t in inputs), None)
             asked = [x for x in params if x != sent]
+            raw = next((t for _, t in rest if t in lenient), None)
+            need(not raw, f"{at}: {name} takes {raw}, a lenient input: take the http.Request and call {snake(raw or '')}_body(req)")
             if sent and not any(t == "http.Request" for _, t in rest):
                 asked.append(("sent_req", "http.Request"))
             for p, t in [x for x in asked if x[0] not in named]:
@@ -3462,9 +3538,9 @@ def test_section(r, roles, layers, strict):
 
 def plan(spec, lock, files):
     """Pure: (spec text or None to read the model files, old lock, existing files) -> files to write. Raises before anything is written."""
-    where, kept = None, []
+    where, kept, lenient = None, [], []
     if spec is None:
-        lines, where, kept = spec_of({path: text for path, text in files.items() if not path.startswith("gen/") and re.search(rf"^\s*namespace\s+{NAMESPACE}\.model\b", text, re.M)})
+        lines, where, kept, lenient = spec_of({path: text for path, text in files.items() if not path.startswith("gen/") and re.search(rf"^\s*namespace\s+{NAMESPACE}\.model\b", text, re.M)})
         spec = "\n".join(lines)
     sources = {path: text for path, text in sorted(files.items()) if path.endswith(".blood") and not path.startswith("gen/")}
     production = {path: text for path, text in sources.items() if not path.endswith("_tests.blood")}
@@ -3479,7 +3555,7 @@ def plan(spec, lock, files):
     once, around = app_layers(production)
     shared_state = [o["S"] for o in once]
     hook, own = app_functions(production).get(("", "authenticate")), own_routes(production, shared_state)
-    declared, declared_blood = declared_routes(production, shared_state, re.findall(r"^input (\w+)", spec, re.M))
+    declared, declared_blood = declared_routes(production, shared_state, re.findall(r"^input (\w+)", spec, re.M), [i["name"] for i in read_as_sent(lenient)])
     own += declared
     inputs = []
     resources, roles = parse(spec, where, tables_needed=not (own or scripts), hook=bool(hook), inputs=inputs)
@@ -3487,6 +3563,8 @@ def plan(spec, lock, files):
         need(("", f"is_{f['format']}") in app_functions(production), f"{f['at']}: format {f['format']} asks a function of yours or of a ready part: fn is_{f['format']}(value: str) -> bool")
     if inputs:
         declared_blood += fill(INPUTS, refusal=INVALID_INPUT * (("", "invalid_input") not in app_functions(production))) + "".join(input_file(r, f"query_{r['name']}(" in declared_blood) for r in inputs)
+    if sent := read_as_sent(lenient):
+        declared_blood += LENIENT + "".join(map(lenient_file, sent))
     for route in own:
         need(route["public"] or hook or roles, f"{route['at']}: {route['layer']} needs a caller, and nothing says who that is: write authenticate (llms/api.md), or answer anyone with {'//@public' if route in declared else 'a layer named ' + route['S'] + 'Public'}")
         need(not (route["public"] and "Caller" in route["needs"]), f"{route['at']}: {route['layer']} answers anyone, so it has no Caller")
@@ -3557,7 +3635,7 @@ def plan(spec, lock, files):
     if resources and not hook:
         out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
     out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap, [sql_name(r["table"]) for r in kept], re.findall(r"^CREATE TABLE (\w+)", "\n".join(module_scripts.values()), re.M))
-    out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file(inputs, kept)
+    out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file(inputs, kept, lenient)
     migrate_steps = MAIN_FILES * bool(scripts) + "                let _ = sql.migrate(migrations())?\n" * bool(new["migrations"])
     def says(name):
         return any(re.search(rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*u64\b", text, re.M) for text in production.values())
@@ -3571,6 +3649,11 @@ def plan(spec, lock, files):
         need(not f["fails"], f"{f['at']}: {name} has nobody to fail to: handle the error inside")
         if name != "background":
             need(re.match(r"\s*_?\w+\s*:\s*Vec<str>\s*,?\s*\)\s*->\s*u8\b", f["head"]), f"{f['at']}: write fn {name}(args: Vec<str>) -> u8, the exit code")
+    ping = PING
+    if any(re.search(r"^\s*(?:pub\s+)?const\s+START_WITHOUT_DATABASE\s*:\s*bool\s*=\s*true\b", text, re.M) for text in production.values()):
+        # A job and a migration cannot work without the database, so they still ask first.
+        asks = ["std.os.args().len() > 0"] * bool(jobs) + ['(std.sys.Env.var("MIGRATE") ?? "") != "off"'] * bool(migrate_steps)
+        ping = f"        if {' || '.join(asks)} {{\n" + "".join(f"    {x}\n" for x in PING.splitlines()) + "        }\n" if asks else ""
     apart = needs_of(background["head"]) if background else []
     boots = sorted(name for owner, name in functions if not owner and name.startswith("boot_"))
     for name in boots:
@@ -3586,6 +3669,7 @@ def plan(spec, lock, files):
         gate="        let gate = VeinGate.new()\n        defer gate.close()\n" * bool(resources),
         once="".join(f", {S}Once" for S in shared_state), needs=f" needs {{ {', '.join(n for n in held if n != 'std.sys.Env')} }}", fn_needs=f" needs {{ {', '.join(held)} }}",
         jobs=fill(MAIN_JOBS, once="".join(f", {S}Once" for S in shared_state), names=", ".join(jobs), arms="".join(f'                    "{word}" => {name}(rest),\n' for word, (name, _) in jobs.items())) * bool(jobs),
+        ping=ping,
         background=f"                let beside = fork {{ vein_background(pool{', std.sys.Env.snapshot()' * ('std.sys.Env' in apart)}) }}\n                defer std.tasks.Task.join_ok<()>(move beside)\n" * bool(background),
         served=' ?? give_up("the server stopped")' if background else "?",
         boot=fill(MAIN_BOOT, checks="".join(f"            if {name}() is .Some(why) {{ give_up(why) }}\n" for name in boots)) * bool(boots),
@@ -4030,7 +4114,7 @@ pub struct PayEntry { @Action(max: 9) why: Option<str> }
 @derive(Table) @Table(read: "any", write: "any", key: false)
 pub struct Company { name: str }
 """
-    lines, where, _ = spec_of({"model.blood": model})
+    lines, where, *_ = spec_of({"model.blood": model})
     assert [x.rstrip() for x in lines] == [
         "roles clerk shop_boss", "resource company companies read=any write=any key=false", "  name str required",
         "resource entry entries owner read=any write=clerk,shop_boss", "  company_id ref(company) required", "  a int required min=-1 max=1000", "  b int filter",
@@ -4348,6 +4432,21 @@ fn refusal(why: Stop) -> http.Response {
     rows = run(base, {"a.blood": 'namespace app\n//@use kit\n\n@derive(sql.Row, std.Json)\nstruct T {\n    id: i64,\n    // when\n    created_at: str,\n    @sql.Row(column: "due_on") due: Option<str>,\n}\n\nfn f() -> sql.Query { cols<T>() }'})["gen/columns.blood"]
     assert 'impl Columns for T {' in rows and '\\"id\\", to_char(\\"created_at\\" AT TIME ZONE' in rows and '\\"due_on\\"::text AS \\"due_on\\""' in rows and "gen/columns.blood" not in mine
     assert refused(base, {"a.blood": "namespace app\n//@use kit\nfn f() -> sql.Query { cols<Gone>() }"}), "cols<T>() of no row struct"
+    def model(text, app="", spec_files={"migrations/1.sql": "CREATE TABLE t(id INT);"}):
+        return run(None, {**spec_files, "model.blood": "namespace app.model\n" + text, "a.blood": "namespace app\n" + app})
+    inputs = "@derive(Input) @Input(lenient: %s) pub struct Extra { %s }\n"
+    assert "pub lenient: bool" in model(inputs % ("false", "name: str"))["gen/model.blood"], "lenient: false does not compile"
+    for field in ("a: str = []", "a: str = 5", "a: str = true", 'a: Vec<str> = "[]"', 'a: i64 = "5"', 'a: bool = "true"'):
+        assert refused(None, {"migrations/1.sql": "", "model.blood": "namespace app.model\n" + inputs % ("true", field)}), f"accepted: {field}"
+    assert not refused(None, {"migrations/1.sql": "", "model.blood": "namespace app.model\n" + inputs % ("true", 'a: str = "[]", b: Vec<str> = []')})
+    try:
+        model(inputs % ("true", "name: str = \"\""), "//@public POST /x\nfn x(input: Extra) {\n}\n")
+        assert False, "accepted: a lenient input on a route"
+    except SpecError as e:
+        assert str(e).startswith("a.blood:2: ") and "lenient" in str(e), e
+    # START_WITHOUT_DATABASE still asks the database first when there is something to migrate.
+    late = run(base, {"a.blood": "namespace app\nconst START_WITHOUT_DATABASE: bool = true\n"})["gen/main.blood"]
+    assert 'if (std.sys.Env.var("MIGRATE") ?? "") != "off" {\n            provide' in late, "a migration starts without asking the database"
     print("vein selftest: ok")
 
 
