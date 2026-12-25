@@ -12,6 +12,7 @@ One folder per subject of the business, with everything of it inside: a new subj
 | `auth/model.blood` | the roles of the users |
 
 Only for what tables and rules cannot say ([llms/api.md](llms/api.md), By hand): `orders/routes.blood`, your own routes; `auth/authenticate.blood`, who calls; `providers/<name>.blood`, the calls to one outside service; `jobs/<name>.blood`, work that cron runs; `migrations/*.sql`, SQL of yours.
+A route about two subjects goes to the one its path names, and a test next to what it tests.
 vein reads every folder and no name of a folder changes the API. An app that keeps `model.blood`, `rules/` and `scenarios_tests.blood` in its root works the same: follow the layout you find.
 
 Login, API keys, e-mail, webhooks, rate limits, audit and the like are ready parts that one line switches on: [llms/modules.md](llms/modules.md). Look there before you write one.
