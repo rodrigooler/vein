@@ -3565,7 +3565,7 @@ def migrated():
 
 
 def serve(env, name, seen, compiled):
-    """Runs the server until a save, a signal or its own end -> did it start."""
+    """Runs the server until a save, a signal or its own end -> did it start, its last lines when it ended."""
     with (ROOT / ".vein/server.lock").open("a") as alive:
         try:
             fcntl.flock(alive, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3580,22 +3580,44 @@ def serve(env, name, seen, compiled):
         if listening:
             print(f"http://localhost:{env['PORT']}", flush=True)
             until_saved(name, seen, lambda: server.poll() is None)
-        if server.poll() is not None:
-            reader.join(1)
-            print(f"vein dev: the server stopped\n{redact(''.join(tail), env['DATABASE_URL']).strip()}", file=sys.stderr, flush=True)
-        return listening
+        if server.poll() is None:
+            return listening, ""
+        reader.join(1)
+        said = redact("".join(tail), env["DATABASE_URL"]).strip()
+        print(f"vein dev: the server stopped\n{said}", file=sys.stderr, flush=True)
+        return listening, said
     finally:
         kill_group(server.pid, server.poll)
 
 
-def make_key(env):
-    """A new API_KEY for a server that asks for one, the same until "dev" stops."""
+def dev_key():
+    """The API_KEY of a server that asks for one, the same until "dev" stops."""
     key_file = ROOT / ".vein/api_key"
-    if 'env.var("api_key")' in (ROOT / "gen/main.blood").read_text().lower() and not key_file.exists():
-        env["API_KEY"] = os.urandom(32).hex()
+    if 'env.var("api_key")' not in (ROOT / "gen/main.blood").read_text().lower():
+        return {}
+    if not key_file.exists():
         with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            f.write(env["API_KEY"])
+            f.write(os.urandom(32).hex())
         print(f"API_KEY is in {key_file}", flush=True)
+    return {"API_KEY": key_file.read_text()}
+
+
+def serve_saved(env, name, seen, has):
+    """Compiles what was saved and serves it until the next save -> did it start, the migrations of the database."""
+    with alone() as compiled:
+        generate()
+        typecheck()
+        now = migrated()
+        if not has <= now:
+            print("vein dev: a migration changed, so the database is new", flush=True)
+            drop(name)
+            pgboxdb("create", name, "--ttl", DEV_TTL)
+        listening, said = serve({**env, **dev_key()}, name, seen, compiled)
+    if "changed after it was applied" in said:
+        # It ran in a start that then failed, so it is not in has.
+        return serve_saved(env, name, seen, {None})
+    # A migration that failed is not in the database: its correction keeps the rows.
+    return listening, now if listening else has
 
 
 def dev():
@@ -3616,20 +3638,10 @@ def dev():
         record.write_text(json.dumps({"database": name}))
         with database(name, DEV_TTL) as env["DATABASE_URL"]:
             while True:
+                seen = saved()
                 try:
-                    with alone() as compiled:
-                        seen = saved()
-                        generate()
-                        typecheck()
-                        make_key(env)
-                        if not has <= migrated():
-                            print("vein dev: a migration changed, so the database is new", flush=True)
-                            drop(name)
-                            pgboxdb("create", name, "--ttl", DEV_TTL)
-                        now = migrated()
-                        # A migration that failed is not in the database: its correction keeps the rows.
-                        if serve(env, name, seen, compiled):
-                            has, started = now, True
+                    listening, has = serve_saved(env, name, seen, has)
+                    started = started or listening
                 except (SpecError, OSError, UnicodeDecodeError) as e:
                     if not started:
                         raise
