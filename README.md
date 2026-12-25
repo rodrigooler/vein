@@ -1,8 +1,13 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/cover-dark.svg">
+  <img src="docs/img/cover-light.svg" width="100%" alt="vein: write the business, vein writes the backend. Tables and rules go in; SQL, migrations, routes, validation, users, transactions and tests come out.">
+</picture>
+
 # vein
 
-**Write the business. vein writes the backend.**
-
 vein is a code generator for [Blood](https://blood-lang.org/). An app holds only `.blood` files: tables, business rules and what must happen. vein generates SQL, migrations, routes, validation, users, transactions and their tests into a git-ignored `gen/`.
+
+A generator, not a framework or a library: the output is plain Blood that you can read, with no vein runtime layer under your app.
 
 > Pre-alpha. Blood is young and its TLS and cryptography are unaudited. Know that risk before you put real data or money behind it.
 
