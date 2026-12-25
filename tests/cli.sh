@@ -76,6 +76,13 @@ printf 'fn f() {\n' >loose.blood
 want 1 "cannot format this" "$vein" fmt
 [ "$(cat loose.blood)" = "fn f() {" ] || bad "vein fmt wrote a file that it cannot read"
 rm loose.blood
+printf 'def f():\n    pass\n' >loose.py
+want 1 "usage" "$vein" fmt loose.py
+printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\nn * 2\n}\n' >loose.txt
+chmod 644 loose.txt && ln -s loose.txt loose.blood
+want 0 "vein fmt: wrote loose.txt" "$vein" fmt loose.blood
+[ -L loose.blood ] && [ -n "$(find loose.txt -perm 644)" ] || bad "vein fmt replaced a link or changed a mode"
+rm loose.blood loose.txt loose.py
 
 scenario() { printf 'namespace app\n\ntest "take" {\n    provide { Fresh } {\n        let i = TestItem { stock: 1 }.made()\n        assert i.http_take().status() == 200 && i.now().stock == 0\n        %s\n    }\n}\n' "$1" >scenarios_tests.blood; }
 scenario 'assert i.http_take().status() == 409'
