@@ -1,0 +1,102 @@
+namespace app
+
+/// A clock that stands still.
+layer At(ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { ns }
+    ..
+}
+
+const SECOND: u64 = 1000000000
+
+fn an_alert(member: str, at: str) needs { TestWorld } {
+    assert (try sql"INSERT INTO alerts(member_id, kind, created_at) VALUES($member::uuid, 'brand', $at::timestamptz)".exec()).is_ok()
+}
+
+fn brands() -> i64 needs { Cached, sql.Db, std.sys.Clock } { (try with_alerts_by_kind() { all => all.lookup("brand") ?? -1 }).ok() ?? -2 }
+
+test "a kept value is read again when its stamp or its time says so" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        an_alert(ana, "2026-01-02")
+        provide { CachedOnce } {
+            provide { At(SECOND) } { assert brands() == 1 }
+            an_alert(ana, "2026-01-01")
+            // The newest alert is the same one.
+            provide { At(900 * SECOND) } { assert brands() == 1 }
+            // A request whose clock was read before the value was kept.
+            provide { At(0) } { assert brands() == 1 }
+            provide { At(901 * SECOND) } { assert brands() == 2 }
+            an_alert(ana, "2026-01-03")
+            provide { At(902 * SECOND) } { assert brands() == 3 }
+        }
+        // Another process keeps its own.
+        an_alert(ana, "2026-01-01")
+        provide { CachedOnce } { assert brands() == 4 }
+    }
+}
+
+test "a failure is not kept, and the next one loads again" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        provide { CachedOnce, At(SECOND) } {
+            assert brands() == 0
+            assert (try sql"ALTER TABLE alerts RENAME COLUMN kind TO hidden".exec()).is_ok()
+            an_alert_hidden(ana)
+            assert brands() == -2 && brands() == -2
+            assert (try sql"ALTER TABLE alerts RENAME COLUMN hidden TO kind".exec()).is_ok()
+            assert brands() == 1
+        }
+    }
+}
+
+fn an_alert_hidden(member: str) needs { TestWorld } { assert (try sql"INSERT INTO alerts(member_id, hidden) VALUES($member::uuid, 'brand')".exec()).is_ok() }
+
+/// Whether a request that finds this stamp is the one that reads.
+fn loads(stamp: str, now: u64) -> bool needs { Cached } {
+    if Cached.alerts_by_kind_kept(stamp, now) is .Some(held) {
+        std.sync.Shared.release(move held)
+        return false
+    }
+    true
+}
+
+test "while one request loads the next value, the others get the one before" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        provide { CachedOnce, At(SECOND) } {
+            // Nothing before the first value: everybody loads.
+            assert loads("a", 0) && loads("a", 0) && brands() == 0
+            an_alert(ana, "2026-01-02")
+            // This request is the one that loads.
+            assert loads("newer", SECOND) && !loads("newer", SECOND)
+            assert brands() == 0
+            // It failed.
+            Cached.alerts_by_kind_free()
+            assert brands() == 1
+        }
+    }
+}
+
+test "one value per list of parameters, and no more than most" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        for id in ["ab-c", "abc"] { assert (try Favorite.put(Favorite { member_id: ana.clone(), product_id: id.clone() })).is_ok() }
+        provide { CachedOnce, At(SECOND) } {
+            assert cached_favorites_like("ab", "")? == 2 && cached_favorites_like("a", "b-")? == 1
+            assert Favorite.put(Favorite { member_id: ana.clone(), product_id: "ab-d" })? == ()
+            assert cached_favorites_like("ab", "")? == 2 && cached_favorites_like("a", "b-")? == 1
+            // "a" and "b-" are not "ab" and "-", and a third value empties a cache of two.
+            assert cached_favorites_like("ab", "-")? == 2 && cached_favorites_like("ab", "")? == 3
+            assert Favorite.put(Favorite { member_id: ana.clone(), product_id: "ab-e" })? == ()
+            provide { At(60 * SECOND) } { assert cached_favorites_like("ab", "")? == 3 }
+            provide { At(61 * SECOND) } { assert cached_favorites_like("ab", "")? == 4 }
+        }
+    }
+}
+
+test "a route reads kept values" {
+    provide { Fresh } {
+        an_alert(joined("ana"), "2026-01-01")
+        assert TestCall { method: "GET", path: "/kinds/brand" }.answer().body == "1 0" && TestCall { method: "GET", path: "/kinds/other" }.status() == 404
+    }
+}

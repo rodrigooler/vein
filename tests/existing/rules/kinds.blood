@@ -1,0 +1,24 @@
+namespace app
+
+// Values that requests share: what is slow to read is read again only when it may be another.
+
+//@cached stamp: newest_alert, seconds: 900
+fn alerts_by_kind() -> Map<str, i64> needs { sql.Db } fails { Refused } {
+    let out: Map<str, i64> = []
+    for kind in ["brand", "search"] { out.insert(kind.clone(), Alert.count(AlertFilter { kind: .Some(kind.clone()) })?) }
+    out
+}
+
+fn newest_alert() -> str needs { sql.Db } fails { Refused } { db(try sql"SELECT coalesce(max(created_at), 'epoch')::text FROM alerts".scalar<str>())? }
+
+//@cached seconds: 60, most: 2
+/// How many favorites start with these two words, one after the other.
+fn favorites_like(brand: str, line: str) -> i64 needs { sql.Db } fails { Refused } {
+    db(try sql"SELECT count(*) FROM favorites WHERE starts_with(product_id, $brand || $line)".scalar<i64>())?
+}
+
+//@public GET /kinds/{kind}
+fn kind_count(kind: str) -> http.Response needs { Cached, sql.Db, std.sys.Clock } fails { Refused } {
+    let n = with_alerts_by_kind() { all => all.lookup(kind) }? ?? return http.Response.status(404)
+    http.Response.text(200, "$n ${cached_favorites_like(kind, "")?}")
+}

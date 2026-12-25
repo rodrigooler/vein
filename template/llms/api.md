@@ -119,6 +119,52 @@ pub struct Favorite { member_id: Uuid, product_id: str }
 
 Each is one statement and fails with `Refused`: to answer it your way, write `fn refusal(why: Refused) -> http.Response`. A row without a `Json` field can be the answer of a route. Anything else, such as a join or `clicks = clicks + 1`, is SQL of yours.
 
+**Sign-in over tables that the database already has**: three more settings of `existing`. The answers, the cookie and the limit of tries stay yours.
+
+```blood
+@derive(Table) @Table(existing: "id", soft_delete: "deleted_at", password: "password_hash")
+pub struct Member { @Table(computed: true) id: Uuid, @Table(filter: true) email: str }
+
+@derive(Table) @Table(existing: "token", session: "member_id of Member until expires_at for 30 days renewed")
+pub struct Session { token: str, @Table(filter: true) member_id: Uuid }
+
+@derive(Table) @Table(existing: "token", one_time: "used_at until expires_at for 30 minutes")
+pub struct ResetLink { token: str, email: str }
+```
+
+| Function | |
+|---|---|
+| `Member.with_password(MemberFilter { email: .Some(email) }, password)?` | `Option<Member>`: the one row that matches, when this is its password. An unknown row costs the time of a check |
+| `Member.set_password(MemberFilter { ... }, password)?` | the row, or `.None` when not exactly one matches. It ends no session: `Session.delete(SessionFilter { member_id: .Some(id) })?` does |
+| `Session.start(member_id)?` | the secret for the cookie. The table keeps only its SHA-256 |
+| `Session.holder(secrets_of(req, "sid"))?` | `Option<SessionHolder>`: the fields of `Member` and `secret`, while the session lasts and the member is there. For `authenticate` |
+| `Session.stop(secrets_of(req, "sid"))?` | signs out, says how many sessions ended |
+| `ResetLink.issue(email)?`, `ResetLink.redeem(secret)?` | the secret for the link; its row, once and in time |
+
+- The key of the last two is a `text` column with the SHA-256 of the secret in lowercase hex, so rows of the program before keep working when it wrote that. The columns named in the settings stay out of the struct. No other column ends a session: if yours has a `revoked_at`, join it in your own SQL instead.
+- Passwords are argon2id in the `$argon2id$v=19$...` form, whatever its cost. The time of a refused login hides which rows exist only when their hashes cost what vein's do, `m=65536,t=2,p=1`: a cheaper one answers sooner until its person gets a new password. Blood has no bcrypt or scrypt: such a hash never opens, so those people need a reset link.
+- Mail a link to the address in the row, never to the one typed: two addresses that differ may match one row once in lowercase.
+- `renewed`: a use starts the days again, with at most one write a day. `secrets_of(req, "sid")` gives every cookie of that name, then the bearer token.
+
+**Values that requests share**: a line above a function keeps what it returns.
+
+```blood
+//@cached seconds: 900, stamp: newest_price
+fn lowest_prices() -> Map<str, i64> needs { sql.Db } fails { Refused } { ... }
+
+fn newest_price() -> i64 needs { sql.Db } fails { Refused } { ... }   // asked every time: keep it cheap
+
+//@cached seconds: 60, most: 2000
+fn page_of(brand: str, page: i64) -> str needs { sql.Db } fails { Refused } { ... }
+```
+
+- `seconds`: read again after that. `stamp`: a function with the same parameters that returns a `str`, `i64` or `u64`, such as a newest id or the time a file was written; read again when it gives another. One or both.
+- Without parameters: `with_lowest_prices() { all => all.lookup(id) }?` reads the value in place; nothing in the block may fail. `cached_lowest_prices()?` gives a `std.sync.Shared` for several reads: `defer std.sync.Shared.release(move x)`. While one request reads it again, the others get the value before.
+- With parameters (`str`, `i64`, `u64`, `bool`): `cached_page_of(brand, 2)?` is a copy, one value for each list of parameters. At `most`, 1000 when absent, all are dropped.
+- The caller needs `Cached`, what both functions need, and `std.sys.Clock` when there are `seconds`. A failure is not kept. Calling the function itself always reads.
+- One value goes to everybody. When `authenticate` gives `db` settings, the first caller's row level security would decide what is read, so vein refuses a function or stamp that needs `sql.Db` or a service there. When its rows are the same for every caller, end the line with `, shared: true`; a tenant comes as a parameter, the one of `Caller`. Not inside a transaction either: it would keep rows that a rollback takes away.
+- Each process has its own. In a scenario so has each `TestCall`; `provide { CachedOnce } { ... }` keeps one for a block.
+
 **Who calls**: write `authenticate` and it guards every generated table and every `Live` layer, instead of `UserRole`, `/users` and `API_KEY`.
 
 ```blood
@@ -151,7 +197,7 @@ pub layer AppAround: http.App needs { http.App } {
 
 **More than 10 requests at once**: the server runs as many requests at the same time as the pool has connections, 10; the others wait for their turn. `const WORKERS: u64 = 32` in any of your files moves that. Do it only when requests spend their time waiting for another server: with more workers than connections, those that query wait up to 5 s for one and then fail. An API that mostly answers `GET /items/{id}` and never holds a transaction for long also gains from a few more, such as 14: reads by id that arrive together share one message to the database, except when `authenticate` gives `db` settings.
 
-**State that requests share** (a rate limiter, a cache): `pub shareable service Hits { fn next() -> u64 }` with `pub layer HitsOnce: Hits { let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64) ... }`. The server makes it once; `Live`, `Public`, `authenticate` and `AppAround` may need `Hits`. Use `Atomic` or `Mutex`: requests run at the same time. Each process has its own, and in a scenario so has each request.
+**State that requests share** (a rate limiter; for values read again use `//@cached`): `pub shareable service Hits { fn next() -> u64 }` with `pub layer HitsOnce: Hits { let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64) ... }`. The server makes it once; `Live`, `Public`, `authenticate` and `AppAround` may need `Hits`. Use `Atomic` or `Mutex`: requests run at the same time. Each process has its own, and in a scenario so has each request.
 
 **Jobs**: `pub fn job_send_mail(args: Vec<str>) -> u8` in any of your files is `<app> send-mail <args>`, run instead of the server by cron or by hand; the `u8` is the exit code. It may need `sql.Db`, `sql.pg.Pg` (the message of a refused statement), `std.tasks.Tasks`, `std.sys.*` and your `Once` services, has no `Caller`, never migrates, and handles its own errors (no `fails`). `DATABASE_URL` is its login: give a job that reads every tenant its own. Two runs may overlap: claim rows with `FOR UPDATE SKIP LOCKED`.
 
