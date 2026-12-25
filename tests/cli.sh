@@ -202,6 +202,7 @@ breaks model.blood 's/key: true/auth: true/' "authenticate already guards every 
 
 # A server that starts without its database, and the ready part fetch against a stub.
 "$vein" new "$tmp/plumb" >/dev/null && cd "$tmp/plumb" && rm -r customers
+mkdir f && printf 'namespace app.model\n\n@derive(Input) @Input(lenient: false)\npub struct Extra { name: str }\n' >f/model.blood
 cat >app.blood <<'EOF'
 namespace app
 //@use fetch
@@ -215,10 +216,12 @@ fn one() -> http.Response needs { sql.Db } {
 
 pub fn job_call(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if args.len() < 2 { return 0 }
-    match fetch_url(args[0].clone(), FetchOptions { timeout_ms: 2000, redirects: args[1] == "follow" }) {
+    let max = match args.len() { 2 => 16000000u64, _ => args[2].parse_u64() ?? 0u64 }
+    match fetch_url(args[0].clone(), FetchOptions { timeout_ms: 2000, redirects: args[1] == "follow", max_bytes: max }) {
         .Ok(got) => {
-            let line = "${got.status} ${got.headers.get("x-seen") ?? "-"} ${std.text.from_utf8_lossy(got.body)}\n"
+            let line = "${got.status} ${got.headers.get("x-seen") ?? "-"} "
             let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+            let _ = try std.sys.Stdio.write_out(got.body)
             0
         }
         .Err(why) => { std.sys.Stdio.eprintln(why); 1 }
@@ -231,7 +234,10 @@ import gzip, http.server
 
 class Stub(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = gzip.compress(b"small" if "gzip" in self.headers.get("accept-encoding", "") else b"plain")
+        zipped = "gzip" in self.headers.get("accept-encoding", "")
+        body = gzip.compress(b"a" * 2000 if self.path == "/big" else b"small") if zipped else b"plain"
+        if self.path == "/file.gz":
+            body = gzip.compress(b"x" * 100, mtime=0)
         moved = self.path == "/moved"
         self.send_response(302 if moved else 404 if self.path == "/no" else 200)
         if moved:
@@ -239,6 +245,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             body = b""
         else:
             self.send_header("x-seen", "yes")
+            if zipped and self.path != "/file.gz":
+                self.send_header("content-encoding", "gzip")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -254,15 +262,22 @@ EOF
 python3 "$tmp/stub.py" >stub.port &
 others="$!"
 python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])' >app.port
-{ "$vein" && "${BLOOD:-$HOME/.blood/bin/blood}" build -o server; } >build.log 2>&1 || { out="$(cat build.log)"; bad "the app of the plumbing does not build"; }
+{ "$vein" && "${BLOOD:-$HOME/.blood/bin/blood}" check && "${BLOOD:-$HOME/.blood/bin/blood}" build -o server; } >build.log 2>&1 || { out="$(cat build.log)"; bad "the app of the plumbing does not build"; }
 while [ ! -s stub.port ]; do sleep 0.1; done
 stub="http://127.0.0.1:$(cat stub.port)"
 late() { ( DATABASE_URL="$(pgboxdb url "$db" | sed "s/$db/${db}_late/")"; export DATABASE_URL; exec "$@" ); }
 here() { ( DATABASE_URL="$(pgboxdb url "$db")"; export DATABASE_URL; "$@" ); }
+# The first bytes of the body after "200 yes ", in hex.
+piped() { here ./server call "$1" no | tail -c +9 | head -c 4 | od -An -tx1; }
 want 0 "200 yes small" here ./server call "$stub/" no
 want 0 "404 yes small" here ./server call "$stub/no" no
 want 0 "302 -" here ./server call "$stub/moved" no
 want 0 "200 yes small" here ./server call "$stub/moved" follow
+# max_bytes is the limit of the gunzipped body too, and only what the server says is gzip is gunzipped.
+want 0 "200 yes aaaa" here ./server call "$stub/big" no 2000
+want 1 "over max_bytes (1999)" here ./server call "$stub/big" no 1999
+want 0 "200 yes small" here ./server call "$stub/" no 18446744073709551615
+want 0 "$(python3 -c 'import gzip,sys; sys.stdout.buffer.write(gzip.compress(b"x"*100, mtime=0)[:4])' | od -An -tx1)" piped "$stub/file.gz"
 want 1 "Connection refused" here ./server call "http://127.0.0.1:1/" no
 want 1 "cannot reach the database" late ./server call
 # Not through late(): $! has to be the server, or the cleanup leaves it running.

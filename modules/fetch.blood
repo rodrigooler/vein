@@ -1,10 +1,10 @@
 namespace app
 
-// Calls another server with one deadline, and gunzips what it answers: the Blood client does not.
+// Calls another server with a deadline, and gunzips what it answers as gzip: the Blood client does not.
 
 pub struct HttpReply { status: u16, body: Vec<u8>, headers: http.ClientHeaders }
 
-/// With a body the call is a POST of this JSON, without one a GET.
+/// With a body the call is a POST of this JSON, without one a GET. timeout_ms is for each hop of a redirect.\n/// max_bytes limits the body as sent and as gunzipped.
 pub struct FetchOptions {
     headers: Vec<(str, str)> = [],
     body: Option<str> = .None,
@@ -15,7 +15,7 @@ pub struct FetchOptions {
     plain_http: bool = false,
 }
 
-/// Err says why there is no answer. A status of 400 or more is an answer. Plain HTTP and private addresses only for a stub on this machine, unless plain_http.
+/// Err says why there is no answer. A status of 400 or more is an answer. Plain HTTP only to 127.0.0.1 unless plain_http; no private address but 127.0.0.1, with it too.
 fn fetch_url(url: str, move options: FetchOptions) -> Result<HttpReply, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let FetchOptions { headers, body, timeout_ms, connect_ms, max_bytes, redirects, plain_http } = move options
     let local = url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/")
@@ -39,8 +39,12 @@ fn fetch_sent(url: str, move body: Option<str>, sent: http.RequestOptions, max_b
     match done {
         .Ok(res) => {
             let raw = res.bytes()
-            let gzipped = raw.len() > 2 && raw[0] == 31u8 && raw[1] == 139u8
-            let whole = if gzipped { (try std.compress.gzip.decompress(raw, max_bytes * 2)).ok() ?? return .Err("bad gzip") } else { raw.to_vec() }
+            let gzipped = raw.len() > 0 && res.headers.get("content-encoding") == .Some("gzip")
+            let whole = if gzipped {
+                try { std.compress.gzip.decompress(raw, max_bytes)? } catch {
+                    e => return .Err(if e == .OutputTooLarge { "the gunzipped answer is over max_bytes (${max_bytes})" } else { "bad gzip: $e" }),
+                }
+            } else { raw.to_vec() }
             .Ok(HttpReply { status: res.status, body: move whole, headers: res.headers.clone() })
         }
         .Err(e) => .Err("$e"),
