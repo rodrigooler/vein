@@ -1,0 +1,79 @@
+namespace app
+
+fn joined(token: str) -> str needs { TestWorld } {
+    let made = (try Member.create(Member { token: token.clone() })).ok() ?? Member { token: "" }
+    assert made.id.len() == 36
+    made.id.clone()
+}
+
+test "the routes know an account by its uuid" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let _ = joined("bia")
+        let list = TestCall { method: "GET", path: "/me/favorites" }
+        assert list.status() == 401
+        for id in ["old", "new"] { assert TestCall { method: "PUT", path: "/me/favorites/$id" }.by([("authorization", "Bearer ana")]).status() == 204 }
+        assert list.by([("authorization", "Bearer ana")]).answer().body == "[{\"member_id\":\"$ana\",\"product_id\":\"new\"},{\"member_id\":\"$ana\",\"product_id\":\"old\"}]"
+        assert list.by([("authorization", "Bearer bia")]).answer().body == "[]"
+    }
+}
+
+test "a row that is taken away comes back when it is put again" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let one = Favorite { member_id: ana.clone(), product_id: "p1" }
+        let mine = FavoriteFilter { member_id: .Some(ana.clone()) }
+        assert Favorite.put(one)? == () && Favorite.put(one)? == ()
+        assert Favorite.count(mine)? == 1 && Favorite.get(ana, "p1")? == .Some(one.clone())
+        assert Favorite.delete(FavoriteFilter { product_id: .Some("p1"), ..mine.clone() })? == 1 && Favorite.delete(mine)? == 0
+        assert Favorite.get(ana, "p1")? is .None && Favorite.list(mine)?.is_empty()
+        assert (try Favorite.create(one)) is .Err(.Conflict)
+        assert Favorite.put(one)? == () && Favorite.count(mine)? == 1
+        // Without soft_delete the row is gone, and a table that is only a key has nothing to write over.
+        let no = Dismissed { member_id: ana.clone(), product_id: "p1" }
+        assert Dismissed.put(no)? == () && Dismissed.put(no)? == ()
+        assert Dismissed.delete(DismissedFilter { member_id: .Some(ana.clone()) })? == 1 && Dismissed.get(ana, "p1")? is .None
+        assert Dismissed.create(no)? == () && (try Dismissed.create(no)) is .Err(.Conflict)
+    }
+}
+
+test "a filter that asks nothing deletes nothing" {
+    provide { Fresh } {
+        let _ = joined("ana")
+        assert (try Member.delete(MemberFilter {})) is .Err(.Invalid) && Member.count(MemberFilter {})? == 1
+    }
+}
+
+test "a patch leaves what was not sent, also on the first write" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        assert Prefs.get(ana)? is .None
+        assert Prefs.patch(ana, PrefsPatch { sizes: .Some("[\"38\"]"), most_cents: .Some(9900) })? == ()
+        assert Prefs.get(ana)? == .Some(Prefs { member_id: ana.clone(), sizes: "[\"38\"]", most_cents: 9900 })
+        assert Prefs.patch(ana, PrefsPatch { department: .Some("f"), opt_out: .Some(true) })? == ()
+        assert Prefs.get(ana)? == .Some(Prefs { member_id: ana.clone(), sizes: "[\"38\"]", most_cents: 9900, department: "f", opt_out: true })
+        assert Prefs.patch(ana, PrefsPatch { department: .Some("") })? == () && (Prefs.get(ana)? ?? Prefs { member_id: "", department: "x" }).department == ""
+        assert sql"SELECT updated_at >= now() - interval '1 minute' FROM prefs".scalar<bool>()?
+        assert Prefs.put(Prefs { member_id: ana.clone() })? == () && Prefs.get(ana)? == .Some(Prefs { member_id: ana.clone() })
+    }
+}
+
+fn ids(rows: Vec<Alert>) -> Vec<str> { rows.map { a => a.id.clone() } }
+
+test "every type goes in and comes out" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let made = Alert.create(Alert { member_id: ana.clone(), kind: "brand", max_cents: 5, starts_on: .Some("2026-02-28"), seen_at: .Some("2026-02-28T12:00:00.250Z") })?
+        assert made.filter == "{\"q\": \"it's $$5\"}" && made.max_cents == 5 && made.created_at.ends_with("Z") && made.created_at.len() == 24
+        assert made.starts_on == .Some("2026-02-28") && made.seen_at == .Some("2026-02-28T12:00:00.250Z")
+        let bare = Alert.create(Alert { member_id: ana.clone(), kind: "search", max_cents: 0 })?
+        assert bare.starts_on is .None && bare.seen_at is .None && bare.id != made.id
+        assert ids(Alert.list(AlertFilter { member_id: .Some(ana.clone()) })?) == [bare.id.clone(), made.id.clone()]
+        assert ids(Alert.first(1, AlertFilter {})?) == [bare.id.clone()] && ids(Alert.list(AlertFilter { starts_on: .Some("2026-02-28") })?) == [made.id.clone()]
+        // A reference without a row is a Conflict, a value that the table refuses is no secret of the client.
+        assert (try Alert.create(Alert { member_id: "6f1c2c0e-3b1a-4a35-9a53-0d6a2c1a9f10", kind: "brand", max_cents: 0 })) is .Err(.Conflict)
+        assert (try Alert.create(Alert { member_id: ana.clone(), kind: "other", max_cents: 0 })) is .Err(.Unavailable)
+        assert Member.create(Member { token: "bia", referred_by: .Some(ana.clone()) })?.referred_by == .Some(ana.clone())
+        assert Member.count(MemberFilter { referred_by: .Some(ana.clone()) })? == 1
+    }
+}

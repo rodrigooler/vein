@@ -1,0 +1,22 @@
+namespace app
+
+/// An account whose id is no number.
+pub struct Principal { id: str, db: Vec<(str, str)> }
+
+pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {
+    let found = (try Member.list(MemberFilter { token: .Some(req.bearer() ?? "") })).ok() ?? return .Err(http.Response.status(503))
+    if found.is_empty() { return .Err(http.Response.status(401)) }
+    .Ok(Principal { id: found[0].id.clone(), db: [] })
+}
+
+fn refusal(why: Refused) -> http.Response { http.Response.error_json(http.Status.status(why), "refused", "") }
+
+//@route GET /me/favorites
+fn my_favorites() -> Vec<Favorite> needs { sql.Db, Caller } fails { Refused } {
+    Favorite.first(500, FavoriteFilter { member_id: .Some(Caller.id()) })?
+}
+
+//@route PUT /me/favorites/{product_id}
+fn add_favorite(product_id: str) needs { sql.Db, Caller } fails { Refused } {
+    Favorite.put(Favorite { member_id: Caller.id(), product_id: product_id.clone() })?
+}

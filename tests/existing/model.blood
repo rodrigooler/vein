@@ -1,0 +1,36 @@
+// Tables that the database already had: vein writes their SQL, never their migrations or routes.
+namespace app.model
+
+@derive(Table) @Table(existing: "id", soft_delete: "deleted_at")
+pub struct Member {
+    @Table(computed: true) id: Uuid,
+    @Table(filter: true) token: str,
+    @Table(filter: true) referred_by: Option<Uuid>,
+}
+
+@derive(Table) @Table(existing: "member_id", table: "prefs", touch: "updated_at")
+pub struct Prefs {
+    member_id: Uuid,
+    sizes: Json = Json { text: "[]" },
+    department: str = "",
+    opt_out: bool = false,
+    most_cents: i64 = 0,
+}
+
+@derive(Table) @Table(existing: "member_id, product_id", order: "created_at desc", soft_delete: "deleted_at")
+pub struct Favorite { member_id: Uuid, product_id: str }
+
+@derive(Table) @Table(existing: "member_id, product_id", table: "dismissed")
+pub struct Dismissed { member_id: Uuid, product_id: str }
+
+@derive(Table) @Table(existing: "id", order: "created_at desc, id")
+pub struct Alert {
+    @Table(computed: true) id: Uuid,
+    @Table(filter: true) member_id: Uuid,
+    @Table(filter: true) kind: str,
+    filter: Json = Json { text: "{\"q\": \"it's $$5\"}" },
+    max_cents: i64,
+    @Table(filter: true) starts_on: Option<Date>,
+    seen_at: Option<Timestamp>,
+    @Table(computed: true) created_at: Timestamp,
+}
