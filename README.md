@@ -80,7 +80,7 @@ vein dev           # run it locally, again after each save
 `vein new` writes:
 
 - `AGENTS.md` (and a `CLAUDE.md` that points to it): how to write the app, with examples that the test suite runs.
-- `llms/api.md` and `llms/modules.md`: the generated API and the ready parts.
+- `llms/api.md`, `llms/modules.md` and `llms/idioms.md`: the generated API and the ready parts.
 - `llms/blood/`: the language guides **of the installed compiler**, written again after an upgrade, so an agent never guesses the syntax of another version.
 
 ## Numbers

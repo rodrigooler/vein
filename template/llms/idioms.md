@@ -1,6 +1,6 @@
 # The short way to write it
 
-Read this before you write Blood by hand, and before you port code from another language. A port written line by line came out about a fifth longer than the same code written from its behaviour.
+Read this before you write Blood by hand, and before you port code from another language. A port written line by line came out 14% to 30% longer than the same code written again from its behaviour.
 
 ## Porting an app
 
@@ -12,20 +12,27 @@ Read this before you write Blood by hand, and before you port code from another 
 
 | Instead of | Write |
 |---|---|
-| walking a JSON tree node by node | a struct with `@derive(std.Json)`, then `std.json.decode_bytes<T>(body)` |
+| walking a JSON tree node by node | a struct with `@derive(std.Json)`, then `std.json.decode_bytes<T>(body)?` |
 | building JSON out of strings | the same struct, then `std.json.encode(value)`; `std.json.object()` when the keys are not known |
-| a loop over bytes or characters | a `const` regex |
+| a loop over bytes or characters | a regex (below) |
 | an empty `Vec` filled in a loop | a comprehension, `find`, `any`, `retain`, `sort_by_key` |
-| `scope`, `fork`, `join` over a list | `std.tasks.par_map_dynamic(items, size, f)` |
 | get, change, insert on a map of lists | `map.push_entry(key, value)` |
-| find an index, then slice twice | `text.split_once("=")`, then `.before` and `.after` |
-| your own percent encoding | `std.url.encode_component` |
-| copying a struct to change two fields | `Point { x, ..old }` |
+| find an index, then slice twice | `text.split_once("=")?`, then `.before` and `.after` |
+| your own percent encoding | `std.url.encode_component(mut out, text)`: it appends to `out` |
+| copying a struct to change two fields | `Point { x, ..old.clone() }` |
 | a struct only to return two values | a tuple |
 | `if a == "x" \|\| a == "y"` | `match a { "x" \| "y" => .., _ => .. }` |
+| `scope`, `fork`, `join` for CPU work over a list | `std.tasks.par_map_dynamic(items, chunk_len, f)`: `f` cannot fail, the caller needs `std.tasks.Tasks`, not for rules |
+
+A regex needs its package (`blood pkg add regex`) and is compiled once, in a `const`:
+
+```
+const TAG: Result<regex.PcreMatcher, regex.Refused> = try regex.compile_pcre("<[^>]+>")
+// in the function: let .Ok(tag) = TAG else { ... }; tag.is_match(text)
+```
 
 A derived `Vec<T>` fails whole on one bad item: decode dirty input of others item by item.
-`std.Json` needs its four functions even on a type you only read.
+A `std.Json` written by hand (`impl`) needs `to_json`, `from_json`, `from_json_at` and `absent`, even on a type you only read: derive it.
 
 ```blood offers/rules.blood
 namespace app
@@ -48,7 +55,7 @@ pub fn cheap_sellers(body: [u8], max_cents: i64) -> Vec<str> fails { std.json.Ba
 namespace app
 
 test "only the offers within the budget" {
-    let body = "[{\"sellerId\":\"a\",\"priceCents\":90},{\"sellerId\":\"b\",\"priceCents\":200}]"
-    assert cheap_sellers(std.bytes.of_str(body).view_of(), 100)?.len() == 1
+    let body = "[{\"sellerId\":\"a\",\"priceCents\":100},{\"sellerId\":\"b\",\"priceCents\":101}]"
+    assert cheap_sellers(body, 100)? == ["a"]
 }
 ```
