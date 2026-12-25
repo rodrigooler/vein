@@ -1,6 +1,6 @@
 # The short way to write it
 
-Read this before you write Blood by hand, and before you port code from another language. A port written line by line came out 14% to 30% longer than the same code written again from its behaviour.
+Read this before you write Blood by hand, and before you port code from another language. Writing a line by line port again from its behaviour cut 14% to 30% of its lines.
 
 ## Porting an app
 

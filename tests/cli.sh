@@ -510,6 +510,7 @@ want 0 "vein check: ok" "$vein" check
 # The examples of AGENTS.md and llms/idioms.md are one app that passes.
 "$vein" new "$tmp/guide" >/dev/null && cd "$tmp/guide" && mkdir auth products orders offers
 awk '/^```blood /{f=$2; printf "" >f; next} /^```/{f=""} f{print >f}' AGENTS.md llms/idioms.md || bad "the examples of the guides are missing"
+[ -s offers/offers_tests.blood ] || bad "llms/idioms.md has no example"
 want 0 "vein check: ok (3 scenarios over HTTP" "$vein" check
 
 # Lookups of requests that arrive together share a message to the database: nobody may get the answer of another.
