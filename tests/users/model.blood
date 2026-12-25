@@ -1,6 +1,7 @@
 // Users, roles and owned rows. check.sh generates everything else in this directory and tests it.
 namespace app.model
 
+//@use kit
 pub enum UserRole { Clerk, Manager }
 
 @derive(Table) @Table(read: "any", write: "manager", key: false)
