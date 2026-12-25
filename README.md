@@ -50,7 +50,7 @@ ln -s "$PWD/bin/vein" ~/.local/bin/vein
 vein new my-app    # app skeleton, agent instructions and the Blood guides
 cd my-app
 vein check         # generate, typecheck, run the scenarios over HTTP and PostgreSQL, start the server
-vein dev           # run it locally
+vein dev           # run it locally, again after each save
 ```
 
 ## Made for agents

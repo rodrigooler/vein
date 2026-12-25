@@ -323,6 +323,38 @@ left $second "dev after kill -9" "$old/items"
 out="$(pgboxdb ls | grep "vein_dev_${dev}_")"; echo "$out" | grep -qw 2h || bad "dev database TTL is not 2h"
 want 0 "vein dev: stopped" "$vein" dev stop
 
+# A save restarts the server: same address, same rows, and never an answer of the old version.
+starts() { grep -c '^http://' dev.log; }
+restarted() {
+    for _ in $(seq 600); do [ "$(starts)" -gt "$n" ] && return; sleep 0.1; done
+    out="$(cat dev.log)"; bad "$1: dev did not restart"
+}
+save() { n="$(starts)"; sed "$2" "$1" >"$tmp/saved" && ! cmp -s "$1" "$tmp/saved" || bad "nothing to save: $2"; cp "$tmp/saved" "$1"; }
+says() { out="$(curl -s -m 5 -w ' %{http_code}' "$@")"; }
+cp rules/item.blood "$tmp/item.blood"
+start_dev
+says -d '{"name":"pen","stock":9}' -H 'Content-Type: application/json' -H 'Idempotency-Key: a' "$url/items"
+save rules/item.blood 's/-1)/-3)/'; restarted "a rule"
+says -X POST -H 'Idempotency-Key: b' "$url/items/1/take"; says "$url/items/1"
+echo "$out" | grep -q '"stock":6.* 200$' || bad "a saved rule: the new rule on the old row"
+save rules/item.blood 's/old.id/old.idd/'; sleep 0.5
+says "$url/items/1"; [ "$out" = " 000" ] || bad "a save that does not compile: the old version answered"
+for _ in $(seq 100); do grep -q 'typecheck failed' dev.log && break; sleep 0.1; done
+out="$(cat dev.log)"; echo "$out" | grep -qF "rules/item.blood:4" || bad "a save that does not compile: no line"
+save rules/item.blood 's/old.idd/old.id/'; want 0 "vein check: ok" "$vein" check; restarted "a fixed rule, with a check at the same time"
+cp model.blood "$tmp/model.blood"; cp vein.lock "$tmp/vein.lock"
+save model.blood 's/^    @Table(min: 0) stock/    shelf: Option<str>,\n&/'; restarted "a new field"
+says "$url/items/1"; echo "$out" | grep -q '"shelf":null.*"stock":6.* 200$' || bad "a new field: on the old row"
+mkdir -p migrations; n="$(starts)"; echo 'CREATE TABLE one (id BIGINT);' >migrations/1.sql; restarted "a new migration"
+says "$url/items/1"; echo "$out" | grep -q ' 200$' || bad "a new migration: the rows are gone"
+save migrations/1.sql 's/one/two/'; restarted "a changed migration"
+says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a changed migration: not a new database"
+save rules/item.blood 's/old.id/old.idd/'; sleep 0.5
+want 0 "vein dev: stopped" "$vein" dev stop
+left $dev "dev stop while nothing compiles" "$url/items"
+[ -e .vein/dev.json ] && bad "dev stop while nothing compiles: the record stayed"
+rm migrations/1.sql; cp "$tmp/item.blood" rules/item.blood; cp "$tmp/model.blood" model.blood; cp "$tmp/vein.lock" vein.lock
+
 # Start over, as AGENTS.md says it: for an app that never ran outside check and dev.
 printf 'namespace app\n\ntest "sample" {\n    assert NewItem.sample().stock == 1\n}\n' >rules/item_tests.blood
 sed 's/Item/Thing/' model.blood >model.tmp && mv model.tmp model.blood
