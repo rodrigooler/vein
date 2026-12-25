@@ -1,0 +1,62 @@
+namespace veinfmt
+
+fn made(source: str) -> str fails { Broken, std.Malformed } {
+    let out = formatted(std.bytes.of_str(source))?
+    assert same_tokens(std.bytes.of_str(source), out.view_of())?
+    let again = formatted(out.view_of())?
+    assert same_bytes(out.view_of(), again.view_of())
+    out.to_str()?
+}
+
+test "indents by the brackets that are open, one level for a line" {
+    assert made("fn f() {\nlet x = g({\n  a: 1,\n      })\n  }\n")? == "fn f() {\n    let x = g({\n        a: 1,\n    })\n}\n"
+}
+
+test "a line that goes on with its statement is indented, its body is not twice" {
+    assert made("fn f()\nneeds { sql.Db } {\nlet a = xs\n.map { x =>\nx }\n.len()\nlet b =\na\nmatch b {\n.Some(v) =>\nv\n}\n}")? == "fn f()\n    needs { sql.Db } {\n    let a = xs\n        .map { x =>\n            x }\n        .len()\n    let b =\n        a\n    match b {\n        .Some(v) =>\n            v\n    }\n}\n"
+}
+
+test "brackets in comments, strings, interpolation and characters open nothing" {
+    let source = r##"fn f() {
+// {
+let a = "{ \" ${g("}")} $${"
+let b = sql"SELECT '{' ${id}"
+let c = '{'
+let d = r#""{"#
+let e = b"{"
+let r#if = 1
+}
+"##
+    let want = r##"fn f() {
+    // {
+    let a = "{ \" ${g("}")} $${"
+    let b = sql"SELECT '{' ${id}"
+    let c = '{'
+    let d = r#""{"#
+    let e = b"{"
+    let r#if = 1
+}
+"##
+    assert made(source)? == want
+}
+
+test "a line that starts inside a string is left as it is" {
+    assert made("fn f() {\n  let a = \"\"\"  \n    {  \n  end\n  \"\"\"\n  let b = \"x  \ny\"\n}\n")? == "fn f() {\n    let a = \"\"\"  \n    {  \n  end\n  \"\"\"\n    let b = \"x  \ny\"\n}\n"
+}
+
+test "trailing spaces and extra blank lines go" {
+    assert made("\n\nstruct A {  \r\n\n\n\n  b: i64, // c   \n}\n\n\n")? == "struct A {\n\n    b: i64, // c\n}\n"
+}
+
+test "what cannot be read is refused" {
+    assert (try formatted(std.bytes.of_str("fn f() {\n"))).is_err()
+    assert (try formatted(std.bytes.of_str("}\n"))).is_err()
+    assert (try formatted(std.bytes.of_str("let a = \"x\n"))).is_err()
+}
+
+test "a lost or a moved token is seen" {
+    let source = std.bytes.of_str("let a = b\n(c)")
+    for other in ["let a = b\n(d)", "let a = b (c)", "leta = b\n(c)"] {
+        assert !same_tokens(source, std.bytes.of_str(other))?
+    }
+}
