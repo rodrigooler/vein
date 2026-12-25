@@ -94,3 +94,7 @@ Method, limits and the cases where vein does not win: [docs/BENCHMARKS.md](docs/
 ## Develop
 
 The generator is `bin/vein`; the ready parts are in `modules/`. Change those, never their output. `./check.sh` is the gate: the generator self-test, every app in `tests/` and an app made by `vein new`.
+
+## License
+
+[MIT](LICENSE)
