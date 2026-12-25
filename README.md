@@ -73,6 +73,7 @@ vein new my-app    # app skeleton, agent instructions and the Blood guides
 cd my-app
 vein check         # generate, typecheck, run the scenarios over HTTP and PostgreSQL, start the server
 vein dev           # run it locally, again after each save
+vein fmt           # format the .blood files (a formatter written in Blood, in fmt/)
 ```
 
 ## Made for agents

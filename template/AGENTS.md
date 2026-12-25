@@ -18,6 +18,7 @@ vein reads the `.blood` files of every folder, and no name of a folder changes t
 Login, API keys, e-mail, webhooks, rate limits, audit and the like are ready parts that one line switches on: [llms/modules.md](llms/modules.md). Look there before you write one.
 
 Run `vein check` after each change: it generates, typechecks, sends every request of the tests to the real API on a throwaway PostgreSQL database, then starts the server. Done means it passes: checking again with a server of your own and curl finds nothing new.
+After it passes, `vein check` lists what `blood lint` finds in your files. That never fails it; `vein check --fix` applies what Blood can fix. `vein fmt` formats your `.blood` files (indentation and blank lines only), `vein fmt --check` only says which are not.
 `gen/` is generated and not in git: read it, never edit it. Commit `vein.lock`, never edit it.
 
 Before you write Blood by hand or port code: [llms/idioms.md](llms/idioms.md).

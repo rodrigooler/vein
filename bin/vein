@@ -15,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
@@ -4456,7 +4457,7 @@ fn refusal(why: Stop) -> http.Response {
 
 # ---- commands ----
 
-USAGE = "usage: vein [check | dev | dev stop | new <dir> | selftest]"
+USAGE = "usage: vein [check [--fix] | fmt [--check] [file...] | dev | dev stop | new <dir> | selftest]"
 BLOOD = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
 DEV_TTL, DEV_RENEW_SECONDS = "2h", 600
 # What "new" copies. Only the framework repository has them.
@@ -4636,6 +4637,80 @@ def write_guides(app):
     (folder / "VERSION").write_text(version)
 
 
+def lint_findings(output, files):
+    """What "blood lint" found in these files, each with file:line."""
+    found = []
+    for line in output.split("\n"):
+        if not (m := re.match(r"(.*?): ((?:advice|warning|error) lint\[(\w+)\] \((.*?)\): .*)$", line)):
+            continue
+        where, rest, rule, name = m.groups()
+        # vein gives the signature of a hook and asks for a "sample": the app cannot change them.
+        if rule in ("unused_needs", "unused_fails") and re.search(r"\.(before|after)_\w+$", name) or rule == "unwired_export" and name.endswith(".sample"):
+            continue
+        if not re.search(r"\.blood:\d+", where):
+            # A finding about a whole definition names it, not its line.
+            short = where.removeprefix("app.").removeprefix("model.")
+            word = rf'^[ \t]*(?:pub |priv )?(?:(?:linear )?(?:fn|struct|enum|const|type|layer|service|bundle|trait) {re.escape(short)}\b|test "{re.escape(short)}")'
+            for path in files:
+                text = (ROOT / path).read_text("utf-8-sig")
+                if at := re.search(word, text, re.M):
+                    where = f"{path}:{text.count(chr(10), 0, at.start()) + 1}"
+                    break
+        found.append(f"{where}: {rest}")
+    return found
+
+
+def lint(fix=False):
+    """"blood lint" of the files that the app wrote. It never fails a check: its advice is often about taste."""
+    files = app_sources()
+    code, output = run([BLOOD, "lint", *(["--fix"] if fix else []), *files])
+    if fix:
+        for line in output.split("\n"):
+            if line.startswith("committed: "):
+                print(f"vein check: lint --fix {line[len('committed: '):]}")
+    elif found := lint_findings(output, files):
+        print(f'vein check: {len(found)} lint finding{"s" * (len(found) != 1)}, none fails the check ("vein check --fix" applies the ones Blood can fix)')
+        print("\n".join(found))
+    elif code:
+        print(f"vein check: blood lint did not run\n{output[-1000:]}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def formatter():
+    """The binary of fmt/*.blood, built once for each source and compiler."""
+    sources = [FRAMEWORK / "fmt" / name for name in ("package.blood", "main.blood")]
+    key = hashlib.sha256(run_in(FRAMEWORK, [BLOOD, "--version"])[1].encode() + b"".join(p.read_bytes() for p in sources)).hexdigest()[:16]
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vein"
+    binary = cache / f"fmt-{key}"
+    if not binary.exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as build:
+            for source in sources:
+                shutil.copy(source, build)
+            code, output = run_in(build, [BLOOD, "build", "veinfmt.main", "-o", "fmt"])
+            need(not code, f"the formatter does not build\n{output[-2000:]}")
+            os.replace(Path(build) / "fmt", binary)
+    yield str(binary)
+
+
+def run_in(folder, command):
+    done = subprocess.run(command, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    return done.returncode, done.stdout
+
+
+def fmt(args):
+    """Formats the files that the app wrote, or those named."""
+    check, files = "--check" in args, [a for a in args if a != "--check"]
+    need(not [a for a in files if a.startswith("-")], USAGE)
+    with formatter() as binary:
+        def formatted(paths):
+            return subprocess.run([binary, *["--check"] * check, *paths], cwd=ROOT).returncode if paths else 0
+        if files:
+            return formatted(files)
+        with alone():
+            return formatted(app_sources())
+
+
 def wait_ready(server, port, wanted=lambda: True):
     """-> (does it accept connections, its last lines, the thread that reads them)."""
     tail, ready = collections.deque(maxlen=40), threading.Event()
@@ -4676,10 +4751,14 @@ def answers(env):
 
 
 @alone()
-def check_app():
+def check_app(fix=False):
     generate()
     write_guides(ROOT)
     typecheck()
+    if fix:
+        lint(fix=True)
+        generate()
+        typecheck()
     with database(database_name("check"), "1h") as url:
         env = {"APP_ENV": "test", **os.environ, "DATABASE_URL": url, "BLOOD_NO_VERDICT_CACHE": "1"}
         code, output = run([BLOOD, "test", "--show-output"], env)
@@ -4691,6 +4770,7 @@ def check_app():
     count = sum(len(re.findall(r"^\s*provide \{ Fresh\b", (ROOT / name).read_text(), re.M)) for name in app_sources() if name.endswith("_tests.blood"))
     print(f"vein check: ok ({count} scenario{'s' * (count != 1)} over HTTP and PostgreSQL; the server started and answered {served})" if count else
           "vein check: ok, but no scenario ran, so the rules are untested: write a test with provide { Fresh } in <subject>/<subject>_tests.blood")
+    lint()
     return 0
 
 
@@ -4886,7 +4966,9 @@ def main(args):
         return 0
     if args == ["dev", "stop"]:
         return dev_stop()
-    command = {("check",): check_app, ("dev",): dev}.get(tuple(args))
+    if args[:1] == ["fmt"]:
+        return fmt(args[1:])
+    command = {("check",): check_app, ("check", "--fix"): lambda: check_app(fix=True), ("dev",): dev}.get(tuple(args))
     if len(args) == 2 and args[0] == "new":
         return new(args[1])
     need(command, USAGE)

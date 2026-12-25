@@ -59,6 +59,24 @@ out="$(git ls-files | tr '\n' ' ')"
 case "$out" in *gen/*|*.blood/pkgs*) bad "generated files in git" ;; esac
 for f in CLAUDE.md llms/api.md llms/blood/effects.md vein.lock; do echo "$out" | grep -qF "$f " || bad "$f is not in git"; done
 
+# Lint reports what the app wrote, with its line, and fails nothing.
+want 0 "advice lint[unmarked_copy] (app.model.TakeItem)" "$vein" check
+echo "$out" | grep -qE '^model\.blood:[0-9]+: advice' || bad "a lint finding without its line"
+echo "$out" | grep -qE '^(gen|\.blood)/' && bad "lint reported a file that the app did not write"
+cp model.blood "$tmp/model.blood"
+want 0 "vein check: lint --fix wrote model.blood" "$vein" check --fix
+grep -q Copy model.blood || bad "check --fix changed nothing"
+cp "$tmp/model.blood" model.blood
+printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\n  n * 2   \n}\n' >loose.blood
+want 1 "loose.blood: not formatted" "$vein" fmt --check
+want 0 "vein fmt: wrote loose.blood" "$vein" fmt
+[ "$(cat loose.blood)" = "$(printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\n    n * 2\n}')" ] || bad "vein fmt: unexpected result"
+want 0 "" "$vein" fmt --check
+printf 'fn f() {\n' >loose.blood
+want 1 "cannot format this" "$vein" fmt
+[ "$(cat loose.blood)" = "fn f() {" ] || bad "vein fmt wrote a file that it cannot read"
+rm loose.blood
+
 scenario() { printf 'namespace app\n\ntest "take" {\n    provide { Fresh } {\n        let i = TestItem { stock: 1 }.made()\n        assert i.http_take().status() == 200 && i.now().stock == 0\n        %s\n    }\n}\n' "$1" >scenarios_tests.blood; }
 scenario 'assert i.http_take().status() == 409'
 want 0 "vein check: ok (1 scenario over HTTP and PostgreSQL; the server started and answered GET /items 200)" "$vein" check
