@@ -3504,16 +3504,32 @@ def stop(*_):
 
 def app_sources():
     """The .blood files that the app wrote."""
-    paths = sorted(p.relative_to(ROOT) for p in ROOT.rglob("*.blood"))
-    return [str(p) for p in paths if p.parts[0] != "gen" and not any(x.startswith(".") for x in p.parts) and str(p) != "package.blood"]
+    paths = []
+    for folder, below, names in os.walk(ROOT):
+        # "dev" asks many times a second: never walk the build cache.
+        below[:] = [x for x in below if not x.startswith(".") and (x != "gen" or Path(folder) != ROOT)]
+        paths += [(Path(folder) / x).relative_to(ROOT) for x in names if x.endswith(".blood") and not x.startswith(".")]
+    return [str(p) for p in sorted(paths) if str(p) != "package.blood"]
+
+
+def sql_sources():
+    # Only this directory: "migrations/down" and the like are not run.
+    return sorted(f"migrations/{p.name}" for p in (ROOT / "migrations").glob("*.sql"))
+
+
+@contextlib.contextmanager
+def alone():
+    """One vein at a time writes gen/ and compiles: two compilers in one app refuse each other's sources. -> what ends it early."""
+    need((ROOT / "package.blood").exists(), "no package.blood here: run vein in the directory of an app, or make one with: vein new <dir>")
+    with (ROOT / "package.blood").open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield lambda: fcntl.flock(held, fcntl.LOCK_UN)
 
 
 def generate():
     """Writes what changed and returns the names."""
-    need((ROOT / "package.blood").exists(), "no package.blood here: run vein in the directory of an app, or make one with: vein new <dir>")
     lock = ROOT / "vein.lock"
-    # Only this directory: "migrations/down" and the like are not run.
-    names = ["gen/migrations.blood"] + app_sources() + sorted(f"migrations/{p.name}" for p in (ROOT / "migrations").glob("*.sql"))
+    names = ["gen/migrations.blood"] + app_sources() + sql_sources()
     files = {n: (ROOT / n).read_text("utf-8-sig") for n in names if (ROOT / n).exists()}
     old = read_lock(lock.read_text()) if lock.exists() else NO_LOCK
     written = []
@@ -3632,8 +3648,7 @@ def failure(output):
 
 def typecheck():
     code, output = run([BLOOD, "check"])
-    if code:
-        sys.exit(f"vein: typecheck failed\n{diagnostics(output) or output[-3000:]}")
+    need(not code, f"typecheck failed\n{diagnostics(output) or output[-3000:]}")
 
 
 def write_guides(app):
@@ -3650,7 +3665,7 @@ def write_guides(app):
     (folder / "VERSION").write_text(version)
 
 
-def wait_ready(server, port):
+def wait_ready(server, port, wanted=lambda: True):
     """-> (does it accept connections, its last lines, the thread that reads them)."""
     tail, ready = collections.deque(maxlen=40), threading.Event()
 
@@ -3662,7 +3677,7 @@ def wait_ready(server, port):
 
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
-    while server.poll() is None:
+    while server.poll() is None and wanted():
         if ready.wait(0.1):
             with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 0.2):
                 return True, tail, reader
@@ -3689,6 +3704,7 @@ def answers(env):
         kill_group(server.pid, server.poll)
 
 
+@alone()
 def check_app():
     generate()
     write_guides(ROOT)
@@ -3740,33 +3756,86 @@ def clean_leftovers():
     print("vein dev: removed what a killed run left behind", flush=True)
 
 
-def serve(url, env, name):
-    """Runs the server until it stops by itself or a signal arrives."""
-    port = free_port()
+def saved():
+    """When each file that the app wrote was last saved."""
+    found = {}
+    for name in ["package.blood", *app_sources(), *sql_sources()]:
+        with contextlib.suppress(FileNotFoundError):
+            found[name] = (ROOT / name).stat().st_mtime_ns
+    return found
+
+
+def until_saved(name, seen, running=lambda: True):
+    """Waits for a save while running(), and keeps the database."""
+    renew = 0
+    while running() and saved() == seen:
+        if time.monotonic() >= renew:
+            # The TTL only collects what a kill left; a running session pushes it forward.
+            subprocess.run(["pgboxdb", "ttl", name, DEV_TTL], capture_output=True, start_new_session=True)
+            renew = time.monotonic() + DEV_RENEW_SECONDS
+        time.sleep(0.1)
+
+
+def migrated():
+    """What a start gives the database of the app."""
+    lock = ROOT / "vein.lock"
+    made = read_lock(lock.read_text())["migrations"] if lock.exists() else []
+    return {(n, m["up"]) for n, m in enumerate(made)} | {(name, (ROOT / name).read_bytes()) for name in sql_sources()}
+
+
+def serve(env, name, seen, compiled):
+    """Runs the server until a save, a signal or its own end -> did it start, its last lines when it ended."""
     with (ROOT / ".vein/server.lock").open("a") as alive:
         try:
             fcntl.flock(alive, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("vein dev: a server of this app is still running and has no record: stop it by hand")
-        server = start([BLOOD, "run"], {**env, "DATABASE_URL": url, "PORT": str(port)}, keep=[alive.fileno()])
+        # Not --dev: it saves 0.3 s of a restart and makes each password check take 0.7 s instead of 0.04.
+        server = start([BLOOD, "run"], env, keep=[alive.fileno()])
     (ROOT / ".vein/dev.json").write_text(json.dumps({"database": name, "group": server.pid}))
     try:
-        listening, tail, reader = wait_ready(server, port)
+        listening, tail, reader = wait_ready(server, int(env["PORT"]), lambda: saved() == seen)
+        compiled()
         if listening:
-            print(f"http://localhost:{port}", flush=True)
-            if "API_KEY" in env:
-                print(f"API_KEY is in {ROOT / '.vein/api_key'}", flush=True)
-        while listening and server.poll() is None:
-            try:
-                server.wait(DEV_RENEW_SECONDS)
-            except subprocess.TimeoutExpired:
-                # The TTL only collects what a kill left; a running session pushes it forward.
-                subprocess.run(["pgboxdb", "ttl", name, DEV_TTL], capture_output=True, start_new_session=True)
+            print(f"http://localhost:{env['PORT']}", flush=True)
+            until_saved(name, seen, lambda: server.poll() is None)
+        if server.poll() is None:
+            return listening, ""
         reader.join(1)
-        print(f"vein dev: the server stopped\n{redact(''.join(tail), url).strip()}", file=sys.stderr)
-        return 1
+        said = redact("".join(tail), env["DATABASE_URL"]).strip()
+        print(f"vein dev: the server stopped\n{said}", file=sys.stderr, flush=True)
+        return listening, said
     finally:
         kill_group(server.pid, server.poll)
+
+
+def dev_key():
+    """The API_KEY of a server that asks for one, the same until "dev" stops."""
+    key_file = ROOT / ".vein/api_key"
+    if 'env.var("api_key")' not in (ROOT / "gen/main.blood").read_text().lower():
+        return {}
+    if not key_file.exists():
+        with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(os.urandom(32).hex())
+        print(f"API_KEY is in {key_file}", flush=True)
+    return {"API_KEY": key_file.read_text()}
+
+
+def serve_saved(env, name, seen, has):
+    """Compiles what was saved and serves it until the next save -> did it start, the migrations that the database may have."""
+    with alone() as compiled:
+        generate()
+        typecheck()
+        now = migrated()
+        if not has <= now:
+            print("vein dev: a migration changed, so the database is new", flush=True)
+            drop(name)
+            pgboxdb("create", name, "--ttl", DEV_TTL)
+            has = set()
+        listening, said = serve({**env, **dev_key()}, name, seen, compiled)
+    failed = re.search(r"(migrations/\S+) failed: ", said)
+    # The file that failed and those after it did not run: their correction keeps the rows.
+    return listening, has | {m for m in now if not failed or str(m[0]) < failed[1]}
 
 
 def dev():
@@ -3779,19 +3848,26 @@ def dev():
     lock.write(str(os.getpid()))
     lock.flush()
     clean_leftovers()
-    generate()
-    typecheck()
-    key_file, env = ROOT / ".vein/api_key", {"APP_ENV": "development", **os.environ}
+    key_file, env = ROOT / ".vein/api_key", {"APP_ENV": "development", **os.environ, "PORT": str(free_port())}
     name, record = database_name("dev"), ROOT / ".vein/dev.json"
+    key_file.unlink(missing_ok=True)
+    has, started = set(), False
     try:
-        if 'env.var("api_key")' in (ROOT / "gen/main.blood").read_text().lower():
-            env["API_KEY"] = os.urandom(32).hex()
-            key_file.unlink(missing_ok=True)
-            with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-                f.write(env["API_KEY"])
         record.write_text(json.dumps({"database": name}))
-        with database(name, DEV_TTL) as url:
-            return serve(url, env, name)
+        with database(name, DEV_TTL) as env["DATABASE_URL"]:
+            while True:
+                seen = saved()
+                try:
+                    listening, has = serve_saved(env, name, seen, has)
+                    started = started or listening
+                except (SpecError, OSError, UnicodeDecodeError) as e:
+                    if not started:
+                        raise
+                    print(f"vein: {e}", file=sys.stderr, flush=True)
+                if not started and saved() == seen:
+                    return 1
+                until_saved(name, seen)
+                print("vein dev: restarting after a save", flush=True)
     finally:
         key_file.unlink(missing_ok=True)
         record.unlink(missing_ok=True)
@@ -3833,8 +3909,9 @@ def main(args):
     if args == ["selftest"]:
         return selftest()
     if args == []:
-        for name in generate():
-            print(f"vein: wrote {name}")
+        with alone():
+            for name in generate():
+                print(f"vein: wrote {name}")
         return 0
     if args == ["dev", "stop"]:
         return dev_stop()

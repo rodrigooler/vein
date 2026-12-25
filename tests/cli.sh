@@ -323,6 +323,61 @@ left $second "dev after kill -9" "$old/items"
 out="$(pgboxdb ls | grep "vein_dev_${dev}_")"; echo "$out" | grep -qw 2h || bad "dev database TTL is not 2h"
 want 0 "vein dev: stopped" "$vein" dev stop
 
+# A save restarts the server: same address, same rows, and never an answer of the old version.
+starts() { grep -c '^http://' dev.log; }
+restarted() {
+    for _ in $(seq 600); do [ "$(starts)" -gt "$n" ] && return; sleep 0.1; done
+    out="$(cat dev.log)"; bad "$1: dev did not restart"
+}
+save() { n="$(starts)"; sed "$2" "$1" >"$tmp/saved" && ! cmp -s "$1" "$tmp/saved" || bad "nothing to save: $2"; cp "$tmp/saved" "$1"; }
+logged() { for _ in $(seq 100); do grep -qF "$1" dev.log && return; sleep 0.1; done; out="$(cat dev.log)"; bad "dev did not say: $1"; }
+says() { out="$(curl -s -m 5 -w ' %{http_code}' "$@")"; }
+pen() { says -d '{"name":"pen","stock":9}' -H 'Content-Type: application/json' -H 'Idempotency-Key: a' "$url/items"; }
+cp rules/item.blood "$tmp/item.blood"
+start_dev
+pen
+save rules/item.blood 's/-1)/-3)/'; restarted "a rule"
+says -X POST -H 'Idempotency-Key: b' "$url/items/1/take"; says "$url/items/1"
+echo "$out" | grep -q '"stock":6.* 200$' || bad "a saved rule: the new rule on the old row"
+save rules/item.blood 's/old.id/old.idd/'
+for _ in 1 2 3 4 5; do says "$url/items/1"; [ "$out" = " 000" ] && break; sleep 0.1; done
+[ "$out" = " 000" ] || bad "half a second after a save, the old version answered"
+logged "no \`idd\` field"; logged "rules/item.blood:4"
+save rules/item.blood 's/old.idd/old.id/'; want 0 "vein check: ok" "$vein" check; restarted "a fixed rule, with a check at the same time"
+cp model.blood "$tmp/model.blood"; cp vein.lock "$tmp/vein.lock"
+save model.blood 's/^    @Table(min: 0) stock/    shelf: Option<str>,\n&/'; restarted "a new field"
+says "$url/items/1"; echo "$out" | grep -q '"shelf":null.*"stock":6.* 200$' || bad "a new field: on the old row"
+mkdir -p migrations; n="$(starts)"; echo 'CREATE TABLE one (id BIGINT);' >migrations/1.sql; restarted "a new migration"
+echo 'CREATE TABLE late (id BIGNT);' >migrations/2.sql; logged 'migrations/2.sql failed: type "bignt" does not exist'
+save migrations/2.sql 's/BIGNT/BIGINT/'; restarted "a corrected migration"
+printf '// caf\351\n' >odd.blood; logged "can't decode byte"; n="$(starts)"; rm odd.blood; restarted "a file that is not UTF-8"
+says "$url/items/1"; echo "$out" | grep -q ' 200$' || bad "new migrations: the rows are gone"
+echo 'SELECT pg_sleep(600);' >migrations/3.sql
+for _ in $(seq 100); do grep -rqF 'pg_sleep(600)' gen && break; sleep 0.1; done
+n="$(starts)"; rm migrations/3.sql; restarted "a save while the server starts"
+pen
+save migrations/1.sql 's/one/two/'; restarted "a changed migration"
+says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a changed migration: not a new database"
+pen; n="$(starts)"; rm migrations/2.sql; restarted "a removed migration"
+says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a removed migration: not a new database"
+pen; echo 'CREATE TABLE four (id BIGINT);' >migrations/4.sql; echo 'CREATE TABLE five (id BIGNT);' >migrations/5.sql; logged 'migrations/5.sql failed'
+rm migrations/4.sql; save migrations/5.sql 's/BIGNT/BIGINT/'; restarted "a removed migration, after another failed"
+says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a removed migration, after another failed: not a new database"
+pen; echo 'CREATE TABLE zero (id BIGNT);' >migrations/0.sql; logged 'migrations/0.sql failed'
+rm migrations/5.sql; save migrations/0.sql 's/BIGNT/BIGINT/'; restarted "a removed migration, after a new one before it failed"
+says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a removed migration, after a new one before it failed: not a new database"
+# The first role brings users: the key is made then, and stays.
+save model.blood 's/^@derive(Table)/pub enum UserRole { Clerk }\n& @Table(read: "any", write: "any")/; s/^@derive(Action)/& @Action(roles: "any")/'; restarted "a first role"
+key="$(cat .vein/api_key)"
+save rules/item.blood 's/-3)/-2)/'; restarted "a rule, with a key"
+says -H "Authorization: Bearer $key" "$url/users"; echo "$out" | grep -q ' 200$' || bad "a restart changed the key"
+save rules/item.blood 's/old.id/old.idx/'; logged "no \`idx\` field"
+want 0 "vein dev: stopped" "$vein" dev stop
+left $dev "dev stop while nothing compiles" "$url/items"
+[ -e .vein/dev.json ] && bad "dev stop while nothing compiles: the record stayed"
+want 1 "typecheck failed" "$vein" dev
+rm migrations/*.sql; cp "$tmp/item.blood" rules/item.blood; cp "$tmp/model.blood" model.blood; cp "$tmp/vein.lock" vein.lock
+
 # Start over, as AGENTS.md says it: for an app that never ran outside check and dev.
 printf 'namespace app\n\ntest "sample" {\n    assert NewItem.sample().stock == 1\n}\n' >rules/item_tests.blood
 sed 's/Item/Thing/' model.blood >model.tmp && mv model.tmp model.blood
