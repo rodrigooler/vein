@@ -85,7 +85,7 @@ fn queue_event(event: str, kind: str, data: std.json.Value, endpoint: str) -> i6
 }
 
 //@route DELETE /v1/webhooks/{id} Access { kind: "DeleteWebhook", roles: "owner admin apiKey", scopes: "webhooks", sandbox: true }
-fn remove_webhook(id: str) -> http.Response needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+fn remove_webhook(id: str) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
     let who = Caller.principal()
     provide { Transaction(broken_db()) } {
         let gone = stored(try sql"UPDATE webhook_endpoints SET deleted_at = now() WHERE public_id = $id AND owner = ${who.owner} AND environment = ${who.environment} AND deleted_at IS NULL".exec())?

@@ -109,7 +109,7 @@ These parts name errors in the style of kit and declare routes with `//@route` a
 | `idempotency` (audit, fields) | `first_time`, `once_done` | |
 | `mail` (fields) | `enqueue_email`; job `emails-send` through Resend | `RESEND_API_KEY`, `EMAIL_FROM`, `APP_URL`, `fn mail_text`, `const MAIL_LANG` |
 | `audit` (access) | `audit`, `reveal`, `/v1/audit`, `/v1/audit/export.csv`; jobs `audit-verify`, `audit-anchor` | `AUDIT_CHAIN_KEY`, `AUDIT_PSEUDONYM_KEY` (32 characters or more, different) |
-| `turnstile` (login) | a robot check on login and on the forgotten password: `turnstile_token` in the body | `TURNSTILE_SECRET_KEY`, `TURNSTILE_HOSTNAMES` |
+| `turnstile` (login) | a robot check on login and on the forgotten password: `turnstile_token` in the body; 503 `turnstile_unavailable` when Cloudflare does not answer in 5 s | `TURNSTILE_SECRET_KEY`, `TURNSTILE_HOSTNAMES` |
 | `fields` (access) | `seal_field`, `open_field`, `blind_index` | `FIELD_ENCRYPTION_MASTER_KEYS` (`{"id": "32 bytes in base64url"}`), `FIELD_ENCRYPTION_ACTIVE_KEY_ID`, `FIELD_BLIND_INDEX_KEY` |
 
 Run the jobs every minute with `DATABASE_URL` of a login that sees every account. Accounts start in your own sign-up route or job: `new_account(name, email, person, password_hash(password))?` gives the id, or None when the e-mail is taken.
@@ -146,4 +146,4 @@ CREATE POLICY tenant_isolation ON notes TO vein_tenant USING (owner = app_tenant
 ```
 
 - Seal a column: `seal_field(field_key(owner)?, "table.column", row_id, value)?`, read it with `open_field(owner, "table.column", row_id, sealed)`. It opens only in its own row, column and account. Find rows by `blind_index(value)?`.
-- `reveal(action, resource, after)?` writes an audit row on its own, before private data leaves.
+- `reveal(action, resource, after)?` writes an audit row on its own, before private data leaves. When a row cannot be written, `audit` and `reveal` answer 503 `audit_unavailable` and log `audit_append_failed` (or `audited_action_failed`: an earlier statement of the transaction failed): alert on it. A function that calls them needs `std.sys.Stdio`.

@@ -9,13 +9,30 @@ struct AuditKeys { pseudonym: str, chain: str }
 struct AuditHead { seq: i64, hash: str, created_at: str }
 
 /// Appends to the caller's hash chain. Call it inside the transaction of the change it records: no row, no change.
-fn audit(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+fn audit(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let keys = audit_keys() ?? fail not_audited(action, "audit_append_failed", "keys_invalid", .Null)
+    match try append_audit(keys, action, resource, after) {
+        .Ok(_) => {},
+        // shortcut: sql.Error has no SQLSTATE, so a deadlock (40P01) is Busy too and reads as lock_timeout; ask sql.pg.Pg once routes may need it.
+        .Err(.Busy) => fail not_audited(action, "audit_append_failed", "lock_timeout", text("55P03")),
+        .Err(.Transaction) => fail not_audited(action, "audited_action_failed", "prior_statement_failed", text("25P02")),
+        .Err(_) => fail not_audited(action, "audit_append_failed", "insert_failed", .Null),
+    }
+}
+
+/// Names the denied action in the log. The account only as a hash.
+fn not_audited(action: str, event: str, cause: str, sqlstate: std.json.Value) -> Stop needs { Caller, std.sys.Stdio } {
     let who = Caller.principal()
-    let keys = audit_keys() ?? fail audit_down()
-    let _ = (try sql"SET LOCAL lock_timeout = '5s'".exec()).ok() ?? fail audit_down()
-    let _ = (try sql"SELECT 1::bigint FROM (SELECT pg_advisory_xact_lock(hashtextextended(${"audit_log:${who.owner}"}, 0))) AS locked".scalar<i64>()).ok() ?? fail audit_down()
-    let head = (try sql"SELECT coalesce(max(seq), 0)::bigint AS seq, coalesce((SELECT hash FROM audit_log WHERE owner = ${who.owner} ORDER BY seq DESC LIMIT 1), '') AS hash, to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at FROM audit_log WHERE owner = ${who.owner}".query_opt<AuditHead>()).ok() ?? fail audit_down()
-    let last = head ?? fail audit_down()
+    let owner_ref = sha_hex(who.owner)
+    log_line("error", event, who.request_id, [("cause", text(cause)), ("sqlstate", sqlstate.clone()), ("owner_ref", text(owner_ref[0..16].clone())), ("route", if who.route.is_empty() { .Null } else { text(who.route) }), ("action", text(action))])
+    audit_down()
+}
+
+fn append_audit(keys: AuditKeys, action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller } fails { sql.Error } {
+    let who = Caller.principal()
+    let _ = sql"SET LOCAL lock_timeout = '5s'".exec()?
+    let _ = sql"SELECT 1::bigint FROM (SELECT pg_advisory_xact_lock(hashtextextended(${"audit_log:${who.owner}"}, 0))) AS locked".scalar<i64>()?
+    let last = sql"SELECT coalesce(max(seq), 0)::bigint AS seq, coalesce((SELECT hash FROM audit_log WHERE owner = ${who.owner} ORDER BY seq DESC LIMIT 1), '') AS hash, to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at FROM audit_log WHERE owner = ${who.owner}".query_opt<AuditHead>()? ?? fail sql.Error.Internal
     let seq = last.seq + 1
     let previous: Option<str> = if last.hash.is_empty() { .None } else { .Some(last.hash.clone()) }
     let ip_hash: Option<str> = if who.ip.is_empty() { .None } else { .Some(mac_hex(keys.pseudonym, "${who.owner}\0ip:${who.ip}")) }
@@ -23,8 +40,7 @@ fn audit(action: str, resource: str, after: std.json.Value) needs { sql.Db, Call
     let request_id: Option<str> = if who.request_id.is_empty() { .None } else { .Some(who.request_id.clone()) }
     let key_id = key_name(keys.chain)
     let hash = row_hash(keys.chain, ChainLine { owner: who.owner.clone(), seq, actor: who.actor.clone(), action: action.clone(), resource: resource.clone(), ip_hash: ip_hash.clone(), request_id: request_id.clone(), after_hash: after_hash.clone(), prev_hash: previous.clone(), key_id: key_id.clone(), hash: "", created_at: last.created_at.clone() })
-    let written = try sql"INSERT INTO audit_log (owner, seq, actor, action, resource, ip_hash, request_id, after_hash, prev_hash, key_id, hash, created_at) VALUES (${who.owner}, $seq, ${who.actor}, $action, $resource, $ip_hash, $request_id, $after_hash, $previous, $key_id, $hash, ${last.created_at}::text::timestamptz)".exec()
-    let _ = written.ok() ?? fail audit_down()
+    let _ = sql"INSERT INTO audit_log (owner, seq, actor, action, resource, ip_hash, request_id, after_hash, prev_hash, key_id, hash, created_at) VALUES (${who.owner}, $seq, ${who.actor}, $action, $resource, $ip_hash, $request_id, $after_hash, $previous, $key_id, $hash, ${last.created_at}::text::timestamptz)".exec()?
 }
 
 /// A person or a contact is named by an owner-scoped HMAC, never in clear.
@@ -83,7 +99,7 @@ test "canonical json sorts every level" {
 }
 
 /// One audit row on its own, before the data leaves: no row, no data.
-fn reveal(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+fn reveal(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
     provide { Transaction(audit_down()) } { audit(action, resource, after)? }
 }
 
@@ -295,7 +311,7 @@ fn audit_page(move filter: sql.Query, limit: i64) -> Vec<AuditRow> needs { sql.D
 }
 
 //@route GET /v1/audit Access { kind: "ListAudit", roles: AUDIT_READERS, scopes: AUDIT_SCOPES }
-fn list_audit(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+fn list_audit(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
     let before = query_value(req, "before")
     let older = sql.frag("")
     if before is .Some(raw) {
@@ -319,7 +335,7 @@ fn list_audit(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sy
 }
 
 //@route GET /v1/audit/export.csv Access { kind: "ExportAudit", roles: AUDIT_READERS, scopes: AUDIT_SCOPES }
-fn export_audit(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env } fails { Stop } {
+fn export_audit(req: http.Request) -> http.Response needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
     let rows = audit_page(audit_filter(req)?, 10000)?
     let lines: Vec<str> = ["seq,at,actor,action,resource,ip_hash,request_id,after_hash,prev_hash,key_id,hash"]
     for i in 0..std.num.min(rows.len(), 10000u64) {
