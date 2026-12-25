@@ -25,7 +25,7 @@ fn hello(req: http.Request) -> http.Response needs { Limits, std.sys.Clock, std.
 }
 ```
 
-A route over a table of your own, with a checked input (`TicketPage` is an `Input` of `model.blood`: [api.md](api.md)):
+A route over a table of your own, with a checked input (`TicketPage` is an `Input` of `tickets/model.blood`: [api.md](api.md)):
 
 ```blood
 @derive(sql.Row, std.Json)

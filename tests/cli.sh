@@ -104,7 +104,7 @@ sed -E '/^(<<<<<<<|=======|>>>>>>>)/d' model.blood >model.tmp && mv model.tmp mo
 want 0 "vein check: ok" "$vein" check
 grep -q color gen/migrations.blood && grep -q note gen/migrations.blood || bad "a merge lost a migration"
 printf '<<<<<<< HEAD\n' >>vein.lock
-want 1 "vein.lock has a merge conflict: keep both sides in model.blood" "$vein" check
+want 1 "vein.lock has a merge conflict: keep both sides in <subject>/model.blood" "$vein" check
 one_line "merge conflict"
 git checkout -q -f "$main"
 want 0 "vein check: ok" "$vein" check

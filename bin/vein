@@ -607,7 +607,7 @@ def seal(lock):
 
 
 def read_lock(text):
-    need("\n<<<<<<< " not in "\n" + text, "vein.lock has a merge conflict: keep both sides in model.blood, run 'git checkout --ours vein.lock' "
+    need("\n<<<<<<< " not in "\n" + text, "vein.lock has a merge conflict: keep both sides in <subject>/model.blood, run 'git checkout --ours vein.lock' "
          "(--theirs if the other branch is the deployed one), then run vein check, which adds what is missing")
     try:
         lock = json.loads(text)
@@ -2808,7 +2808,7 @@ def plan(spec, lock, files):
     users = [users_table(roles)] if roles else []
     # vein.lock is in git and gen/ is not: gen/ may come from another branch, so only the lock says whether it was edited.
     need(lock.get("tables") or "sql.Migration {" not in files.get("gen/migrations.blood", ""), "vein.lock is gone and this app already ran: restore it from git, or start over with rm -rf gen")
-    need(lock == NO_LOCK or lock == seal(lock), "vein.lock was edited by hand: restore it from git, then change model.blood instead")
+    need(lock == NO_LOCK or lock == seal(lock), "vein.lock was edited by hand: restore it from git, then change <subject>/model.blood instead")
     # The app's own SQL may already have a table of that name.
     made = [m["name"] for m in lock["migrations"]]
     taken = "create_vein_idempotency_keys" in made or "create_idempotency_keys" not in made and any(re.search(r"\bidempotency_keys\b", text) for text in scripts.values())

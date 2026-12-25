@@ -18,12 +18,12 @@
 ## Migrations
 
 Automatic and append-only. Allowed on an existing table: a new optional field or one with a starting value, new enum values, other `min` or `max`, new actions and rules. Refused: removing or renaming, changing a type, `unique`, `owner` or a reference, removing a role, and a new required field. Never edit `vein.lock` or `gen/` to get around it.
-Two branches changed the model: keep both sides in `model.blood`, leave `vein.lock` as git left it (`git checkout --theirs vein.lock` if the other branch is the deployed one), run `vein check`, commit.
+Two branches changed the model: keep both sides in its `model.blood`, leave `vein.lock` as git left it (`git checkout --theirs vein.lock` if the other branch is the deployed one), run `vein check`, commit.
 Start over, only if the app never ran outside `vein check` and `vein dev`: `rm -rf gen vein.lock`, delete the rules and scenarios of each removed or renamed table, run `vein check`.
 
 ## By hand
 
-For what tables and rules cannot say. All of it is optional, and so is `model.blood` once there are routes or SQL of your own.
+For what tables and rules cannot say. All of it is optional, and so is every `model.blood` once there are routes or SQL of your own.
 
 **Routes**: an `http.Api` service in any file, with one layer. `XLive` answers only an authenticated caller (`UserRole` or `authenticate`), `XPublic` answers anyone. A layer may need `sql.Db`, `Caller` (not in `Public`), `std.tasks.Tasks` (for `fork`, only in a `fn` outside the layer) and `std.sys.` `Clock Dns Env Fs Net Poll Process Random Stdio TlsRoots`; provide anything else inside the function.
 
@@ -62,7 +62,7 @@ fn remove_key(id: i64) -> http.Response needs { sql.Db, Caller } fails { Stop } 
 - It may also need a service of yours with exactly one layer without parameters: vein provides that layer.
 - Write a value of one struct of yours after the path, on every route or on none. `declared_route(req)` then gives `authenticate` `.Some(("/v1/api-keys/{id}", Access { ... }))`. Refuse on `.None`.
 
-**Checked inputs**: a struct in `model.blood` with `@derive(Input)`, written like a table. A `//@route` or `//@public` function that takes one runs only when every field is right.
+**Checked inputs**: a struct in the `model.blood` of its subject, with `@derive(Input)`, written like a table. A `//@route` or `//@public` function that takes one runs only when every field is right.
 
 ```blood
 @derive(Input) @Input(check: "due_until >= due_from")
@@ -89,7 +89,7 @@ fn add_note(input: NewNote) -> Note needs { sql.Db } fails { Stop } { ... }
 A HTTP call: need `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`, then `provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { (try http.Client.get(url)).ok() }`. Never inside a transaction: it would hold a connection.
 In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-api-key", "k")] }.answer()`.
 
-**SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of `model.blood`. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `MIGRATE=off` starts without touching the schema, for a server whose role may not change it: apply the files first with one that may. `Fresh` empties only the tables of `model.blood`: a scenario empties yours with its own `TRUNCATE`.
+**SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of the model. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `MIGRATE=off` starts without touching the schema, for a server whose role may not change it: apply the files first with one that may. `Fresh` empties only the tables of the model: a scenario empties yours with its own `TRUNCATE`.
 
 **Who calls**: write `authenticate` and it guards every generated table and every `Live` layer, instead of `UserRole`, `/users` and `API_KEY`.
 
