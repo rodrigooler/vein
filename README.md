@@ -15,18 +15,19 @@ Coding agents spend most of a backend on the parts every backend has: CRUD, vali
 ## What you write
 
 ```blood
-@derive(Table) @Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled")
+@derive(Table)
+@Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled", reserve: "quantity from product.stock until status=cancelled")
 pub struct Order {
     product: Product,
     @Table(min: 1, max: 100) quantity: i64,
-    @Table(computed: true) total_cents: i64,
+    @Table(formula: "product.price_cents * quantity") total_cents: i64,
     status: OrderStatus = .Open,
 }
 ```
 
 ```blood
-pub fn Order.before_create(input: NewOrder) needs { sql.Db } fails { Refused } {
-    let _ = Product.add_stock(input.product_id, -input.quantity)?   // 409 below min
+pub fn Order.before_cancel(_old: Order, input: CancelOrder) fails { Refused } {
+    if input.reason.trim().is_empty() { fail Refused.Invalid }   // 422
 }
 ```
 
