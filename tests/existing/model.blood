@@ -46,3 +46,7 @@ pub struct GuestVisit { hash: str, member_id: Uuid, device: str = "it's $$5" }
 
 @derive(Table) @Table(existing: "token", one_time: "used_at until expires_at for 30 minutes", touch: "changed_at")
 pub struct ResetLink { token: str, email: str, secret: str }
+
+// A body read by type, for clients that have their own error codes.
+@derive(Input) @Input(lenient: true)
+pub struct Mark { productId: Option<str>, on: bool = true, name: str = "it's $$5", count: i64 = 3, brands: Vec<str> = [], sizes: Option<Json> }

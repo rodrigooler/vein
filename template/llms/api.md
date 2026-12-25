@@ -86,6 +86,21 @@ fn add_note(input: NewNote) -> Note needs { sql.Db } fails { Stop } { ... }
 - Another shape or status: write `fn invalid_input(wrong: Vec<(str, str)>) -> http.Response` yourself, with the pairs of field and rule.
 - From elsewhere, such as a webhook: `new_note_of(value)` takes a `std.json.Value` and gives `Result<NewNote, Vec<(str, str)>>`.
 
+**Lenient inputs**: for clients that already exist and expect your own checks and error codes. vein reads the body into a type and refuses nothing.
+
+```blood
+@derive(Input) @Input(lenient: true)
+pub struct Signup { email: str = "", productId: Option<str>, on: bool = true, brands: Vec<str> = [], sizes: Option<Json> }
+```
+
+```blood
+let input = signup_body(req) ?? return error_of(400, "invalid_json")   // None: the body is not JSON
+```
+
+- A field is the key of the body, camelCase too. Its type is `str`, `i64`, `bool`, `Vec<str>` or `Json` (a `std.json.Value` with whatever was sent, `null` included; always `Option`), and it is `Option<T>` or has the value of an absent one. No rules.
+- A value of another type counts as absent, a body that is no object as an empty one, `Vec<str>` keeps the strings of an array, the last of two equal keys wins. A string arrives as sent, also blank or with a NUL, which PostgreSQL refuses.
+- `signup_of(value)` reads a `std.json.Value`. No `//@route` takes one as a parameter: take the `http.Request`.
+
 A HTTP call: need `std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots`, then `provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { (try http.Client.get(url)).ok() }`. Never inside a transaction: it would hold a connection.
 In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-api-key", "k")] }.answer()`.
 
@@ -200,6 +215,8 @@ pub layer AppAround: http.App needs { http.App } {
 **State that requests share** (a rate limiter; for values read again use `//@cached`): `pub shareable service Hits { fn next() -> u64 }` with `pub layer HitsOnce: Hits { let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64) ... }`. The server makes it once; `Live`, `Public`, `authenticate` and `AppAround` may need `Hits`. Use `Atomic` or `Mutex`: requests run at the same time. Each process has its own, and in a scenario so has each request.
 
 **Jobs**: `pub fn job_send_mail(args: Vec<str>) -> u8` in any of your files is `<app> send-mail <args>`, run instead of the server by cron or by hand; the `u8` is the exit code. It may need `sql.Db`, `sql.pg.Pg` (the message of a refused statement), `std.tasks.Tasks`, `std.sys.*` and your `Once` services, has no `Caller`, never migrates, and handles its own errors (no `fails`). `DATABASE_URL` is its login: give a job that reads every tenant its own. Two runs may overlap: claim rows with `FOR UPDATE SKIP LOCKED`.
+
+**Start without the database**: the server does not start when it cannot reach the database. With `const START_WITHOUT_DATABASE: bool = true` it does, when `MIGRATE=off` or there is nothing to migrate: statements fail until the database answers, then work, without a restart. Jobs still ask first.
 
 **Beside the requests**: `pub fn background()`, at most one, starts with the server in its own task, same `needs` as a job. It loops for as long as the server lives, usually over a `std.sync.Channel` of a `Once` service: what an answer must not wait for, such as a log row. What is still queued when the process stops is lost, so work that must happen goes in a table and a job.
 
