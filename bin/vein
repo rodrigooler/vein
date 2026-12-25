@@ -3558,7 +3558,7 @@ def until_saved(name, seen, running=lambda: True):
 
 
 def migrated():
-    """What the database of the app has after a start."""
+    """What a start gives the database of the app."""
     lock = ROOT / "vein.lock"
     made = read_lock(lock.read_text())["migrations"] if lock.exists() else []
     return {(n, m["up"]) for n, m in enumerate(made)} | {(name, (ROOT / name).read_bytes()) for name in sql_sources()}
@@ -3603,7 +3603,7 @@ def dev_key():
 
 
 def serve_saved(env, name, seen, has):
-    """Compiles what was saved and serves it until the next save -> did it start, the migrations of the database."""
+    """Compiles what was saved and serves it until the next save -> did it start, the migrations that the database may have."""
     with alone() as compiled:
         generate()
         typecheck()
@@ -3612,12 +3612,11 @@ def serve_saved(env, name, seen, has):
             print("vein dev: a migration changed, so the database is new", flush=True)
             drop(name)
             pgboxdb("create", name, "--ttl", DEV_TTL)
+            has = set()
         listening, said = serve({**env, **dev_key()}, name, seen, compiled)
-    if "changed after it was applied" in said:
-        # It ran in a start that then failed, so it is not in has.
-        return serve_saved(env, name, seen, {None})
-    # A migration that failed is not in the database: its correction keeps the rows.
-    return listening, now if listening else has
+    failed = re.search(r"(migrations/\S+) failed: ", said)
+    # The file that failed and those after it did not run: their correction keeps the rows.
+    return listening, has | {m for m in now if not failed or str(m[0]) < failed[1]}
 
 
 def dev():

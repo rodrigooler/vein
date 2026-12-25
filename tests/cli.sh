@@ -350,19 +350,22 @@ says "$url/items/1"; echo "$out" | grep -q '"shelf":null.*"stock":6.* 200$' || b
 mkdir -p migrations; n="$(starts)"; echo 'CREATE TABLE one (id BIGINT);' >migrations/1.sql; restarted "a new migration"
 echo 'CREATE TABLE late (id BIGNT);' >migrations/2.sql; logged 'migrations/2.sql failed: type "bignt" does not exist'
 save migrations/2.sql 's/BIGNT/BIGINT/'; restarted "a corrected migration"
+printf '// caf\351\n' >odd.blood; logged "can't decode byte"; n="$(starts)"; rm odd.blood; restarted "a file that is not UTF-8"
+says "$url/items/1"; echo "$out" | grep -q ' 200$' || bad "new migrations: the rows are gone"
 echo 'SELECT pg_sleep(600);' >migrations/3.sql
 for _ in $(seq 100); do grep -rqF 'pg_sleep(600)' gen && break; sleep 0.1; done
 n="$(starts)"; rm migrations/3.sql; restarted "a save while the server starts"
-printf '// caf\351\n' >odd.blood; logged "can't decode byte"; n="$(starts)"; rm odd.blood; restarted "a file that is not UTF-8"
-says "$url/items/1"; echo "$out" | grep -q ' 200$' || bad "new migrations: the rows are gone"
+pen
 save migrations/1.sql 's/one/two/'; restarted "a changed migration"
 says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a changed migration: not a new database"
 pen; n="$(starts)"; rm migrations/2.sql; restarted "a removed migration"
 says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a removed migration: not a new database"
-echo 'CREATE TABLE five (id BIGNT);' >migrations/5.sql; echo 'CREATE TABLE four (id BIGINT);' >migrations/4.sql
-logged 'migrations/5.sql failed'
-save migrations/4.sql 's/four/for_two/'; logged 'migrations/4.sql changed after it was applied'
-save migrations/5.sql 's/BIGNT/BIGINT/'; restarted "a change to a migration that ran before another failed"
+pen; echo 'CREATE TABLE four (id BIGINT);' >migrations/4.sql; echo 'CREATE TABLE five (id BIGNT);' >migrations/5.sql; logged 'migrations/5.sql failed'
+rm migrations/4.sql; save migrations/5.sql 's/BIGNT/BIGINT/'; restarted "a removed migration, after another failed"
+says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a removed migration, after another failed: not a new database"
+pen; echo 'CREATE TABLE zero (id BIGNT);' >migrations/0.sql; logged 'migrations/0.sql failed'
+rm migrations/5.sql; save migrations/0.sql 's/BIGNT/BIGINT/'; restarted "a removed migration, after a new one before it failed"
+says "$url/items/1"; echo "$out" | grep -q ' 404$' || bad "a removed migration, after a new one before it failed: not a new database"
 # The first role brings users: the key is made then, and stays.
 save model.blood 's/^@derive(Table)/pub enum UserRole { Clerk }\n& @Table(read: "any", write: "any")/; s/^@derive(Action)/& @Action(roles: "any")/'; restarted "a first role"
 key="$(cat .vein/api_key)"
