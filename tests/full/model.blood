@@ -61,3 +61,17 @@ pub struct Booking {
     children: Option<i64>,
     held: bool,
 }
+
+// Its stock and total are rules written by hand: the model could say both, and what it cannot say goes the same way.
+@derive(Table) @Table(auth: true, key: false)
+pub struct Lot {
+    price_cents: i64,
+    @Table(min: 0) stock: i64 = 0,
+}
+
+@derive(Table) @Table(auth: true)
+pub struct Sale {
+    lot: Lot,
+    @Table(min: 1, max: 100) quantity: i64,
+    @Table(computed: true) total_cents: i64,
+}

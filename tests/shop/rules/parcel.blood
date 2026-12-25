@@ -1,0 +1,14 @@
+namespace app
+
+// Writes the row that its action then writes again: what it reserves moves once.
+pub fn Parcel.before_grow(old: Parcel, input: GrowParcel) needs { sql.Db, Caller } fails { Refused } {
+    let _ = Parcel.add_size(old.id, input.steps)?
+}
+
+pub fn Parcel.before_update(old: Parcel, _input: NewParcel) needs { sql.Db, Caller } fails { Refused } {
+    let _ = Parcel.add_size(old.id, 1)?
+}
+
+pub fn Parcel.before_delete(old: Parcel) needs { sql.Db, Caller } fails { Refused } {
+    let _ = Parcel.add_size(old.id, 1)?
+}

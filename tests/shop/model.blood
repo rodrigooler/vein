@@ -23,12 +23,12 @@ pub struct Customer {
 pub enum OrderStatus { Open, Paid, Cancelled }
 
 @derive(Table)
-@Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled", limit: "3 per customer where status=open")
+@Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled", limit: "3 per customer where status=open", reserve: "quantity from product.stock until status=cancelled")
 pub struct Order {
     @Table(filter: true) customer: Customer,
     product: Product,
     @Table(min: 1, max: 100) quantity: i64,
-    @Table(computed: true, min: 1) total_cents: i64,
+    @Table(formula: "product.price_cents * quantity", min: 1) total_cents: i64,
     @Table(filter: true) status: OrderStatus = .Open,
 }
 
@@ -45,3 +45,32 @@ pub struct Event {
     @Table(filter: true) order: Order,
     text: str,
 }
+
+// Reserves without a rule: a fixed amount, a limit on the same parent, and an owner's row that reserves from a row that reserves.
+@derive(Table)
+@Table(owner: true, read: "any", write: "any", check: "slots <= capacity", limit: "50 per product", reserve: "1 from product.stock")
+pub struct Crate {
+    product: Product,
+    @Table(min: 1) capacity: i64,
+    @Table(min: 0) slots: i64 = 0,
+}
+
+@derive(Table)
+@Table(owner: true, read: "any", write: "any", reserve: "size from crate.slots until closed=true")
+pub struct Parcel {
+    crate: Crate,
+    @Table(min: 0) size: i64,
+    @Table(formula: "2 * (size + 3) - size") weight: i64,
+    closed: bool = false,
+}
+
+@derive(Action) @Action(roles: "any")
+pub struct GrowParcel {
+    steps: i64,
+}
+
+@derive(Action) @Action(change: "closed=false -> true", roles: "any")
+pub struct CloseParcel {}
+
+@derive(Action) @Action(change: "closed=true -> false", roles: "any")
+pub struct OpenParcel {}
