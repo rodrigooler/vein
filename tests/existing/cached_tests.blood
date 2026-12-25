@@ -94,6 +94,10 @@ test "one value per list of parameters, and no more than most" {
     }
 }
 
+test "a parameter with any name reaches the function" {
+    provide { Fresh } { provide { CachedOnce, At(SECOND) } { assert cached_names_kept("a", "b", 3, true, "c") == "a b 3 true c" } }
+}
+
 test "a route reads kept values" {
     provide { Fresh } {
         an_alert(joined("ana"), "2026-01-01")

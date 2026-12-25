@@ -17,6 +17,12 @@ fn favorites_like(brand: str, line: str) -> i64 needs { sql.Db } fails { Refused
     db(try sql"SELECT count(*) FROM favorites WHERE starts_with(product_id, $brand || $line)".scalar<i64>())?
 }
 
+//@cached seconds: 60, stamp: names_mark
+/// Parameters with the names that a cache would use itself.
+fn names_kept(key: str, stamp: str, now: u64, made: bool, held: str) -> str { "$key $stamp $now $made $held" }
+
+fn names_mark(key: str, stamp: str, now: u64, made: bool, held: str) -> str { "$key $stamp $now $made $held" }
+
 //@public GET /kinds/{kind}
 fn kind_count(kind: str) -> http.Response needs { Cached, sql.Db, std.sys.Clock } fails { Refused } {
     let n = with_alerts_by_kind() { all => all.lookup(kind) }? ?? return http.Response.status(404)

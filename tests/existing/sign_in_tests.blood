@@ -55,8 +55,9 @@ test "only a renewed session starts its days again, once a day" {
         let ana = joined("ana")
         let sent: Vec<str> = [Session.start(ana)?]
         for (left, after) in [("29 days 1 hour", "29 days 1 hour"), ("28 days 23 hours", "30 days")] {
-            ran(sql"UPDATE sessions SET expires_at = now() + $left::interval")
+            ran(sql"UPDATE sessions SET expires_at = now() + $left::interval, seen_at = 'epoch'")
             assert Session.holder(sent)?.is_some()
+            assert sql"SELECT seen_at > 'epoch' FROM sessions".scalar<bool>()? == (left != after)
             assert sql"SELECT abs(extract(epoch FROM expires_at - now() - $after::interval)) < 60 FROM sessions".scalar<bool>()?
         }
         let visit: Vec<str> = [GuestVisit.start(ana)?]
@@ -65,13 +66,42 @@ test "only a renewed session starts its days again, once a day" {
     }
 }
 
+test "a new session has the values that the model starts with" {
+    provide { Fresh } {
+        let _ = GuestVisit.start(joined("ana"))?
+        assert sql"SELECT device FROM visits_by_link".scalar<str>()? == "it's $$5"
+    }
+}
+
+test "live sessions of two people open neither" {
+    provide { Fresh } {
+        let ana = joined("ana")
+        let eva = joined("eva")
+        let mine = Session.start(ana)?
+        let hers = Session.start(eva)?
+        assert Session.holder([mine.clone(), hers.clone()])? is .None && Session.holder([hers.clone(), mine.clone()])? is .None
+        assert TestCall { method: "GET", path: "/who" }.by([("cookie", "sid=$hers; sid=$mine")]).status() == 401
+        assert (Session.holder([mine.clone(), Session.start(ana)?])? ?? return).id == ana
+        // One that ended, or whose member left, is nobody.
+        ran(sql"UPDATE sessions SET expires_at = now() WHERE member_id = $eva::uuid")
+        assert (Session.holder([mine.clone(), hers.clone()])? ?? return).secret == mine
+        ran(sql"UPDATE sessions SET expires_at = now() + interval '40 days' WHERE member_id = $eva::uuid")
+        ran(sql"UPDATE members SET deleted_at = now() WHERE id = $eva::uuid")
+        assert (Session.holder([mine.clone(), hers.clone()])? ?? return).secret == mine
+    }
+}
+
 test "a one-time secret works once, and not when it is old" {
     provide { Fresh } {
-        let secret = ResetLink.issue("ana@example.com")?
+        let secret = ResetLink.issue("ana@example.com", "JBSWY3DP")?
+        assert sql"SELECT changed_at > 'epoch' FROM reset_links".scalar<bool>()?
+        ran(sql"UPDATE reset_links SET changed_at = 'epoch'")
         assert ResetLink.redeem("$secret ")? is .None
-        assert (ResetLink.redeem(secret)? ?? ResetLink { token: "", email: "" }).email == "ana@example.com"
+        let link = ResetLink.redeem(secret)? ?? ResetLink { token: "", email: "", secret: "" }
+        assert link.email == "ana@example.com" && link.secret == "JBSWY3DP"
+        assert sql"SELECT changed_at > 'epoch' FROM reset_links".scalar<bool>()?
         assert ResetLink.redeem(secret)? is .None
-        let old = ResetLink.issue("bia@example.com")?
+        let old = ResetLink.issue("bia@example.com", "")?
         ran(sql"UPDATE reset_links SET expires_at = now() WHERE used_at IS NULL")
         assert ResetLink.redeem(old)? is .None
     }

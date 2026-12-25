@@ -780,16 +780,16 @@ pub struct %P%Holder {
 
 /// Signs in: a new row, whose secret only this answer holds. The table keeps its SHA-256.
 pub fn %P%.start(%person%: %person_type%) -> str needs { sql.Db, std.sys.Random } fails { Refused } {
-    let secret = vein_secret() ?? fail Refused.Unavailable
-    let _ = db(try sql"INSERT INTO %table%(%key%, %person_col%, %until%) VALUES(${secret_hash(secret)}, %person_value%, now() + interval '%time%')".exec())?
-    secret
+    let vein_new = vein_secret() ?? fail Refused.Unavailable
+    let _ = db(try sql"INSERT INTO %table%(%key%, %person_col%, %until%%more_names%) VALUES(${secret_hash(vein_new)}, %person_value%, now() + interval '%time%'%more_values%)".exec())?
+    vein_new
 }
 
-/// Who holds one of these secrets, while the session lasts%and_live%.
+/// Who holds one of these secrets, while the session lasts%and_live%. None when they are of two people: one of them was planted.
 pub fn %P%.holder(secrets: Vec<str>) -> Option<%P%Holder> needs { sql.Db } fails { Refused } {
     if secrets.is_empty() { return .None }
     let hashes = std.text.join(secrets.map { s => secret_hash(s) }, ",")
-    let found = db(try sql"%renew_with%SELECT %who_cols%, %table%.%key% AS secret FROM %table% JOIN %who_table% ON %who_table%.%who_key% = %table%.%person_col% WHERE %table%.%key% = ANY(string_to_array($hashes, ',')) AND %table%.%until% > now()%live% ORDER BY %table%.%until% DESC LIMIT 1%renew%".query_opt<%P%Holder>())? ?? return .None
+    let found = db(try sql"%renew_with%SELECT %who_cols%, %table%.%key% AS secret FROM %table% JOIN %who_table% ON %who_table%.%who_key% = %table%.%person_col% WHERE %table%.%key% = ANY(string_to_array($hashes, ',')) AND %table%.%until% > now()%live% AND NOT EXISTS (SELECT 1 FROM %table% vein_s JOIN %who_table% vein_w ON vein_w.%who_key% = vein_s.%person_col% WHERE vein_s.%key% = ANY(string_to_array($hashes, ',')) AND vein_s.%until% > now()%other_live% AND vein_s.%person_col% <> %table%.%person_col%) ORDER BY %table%.%until% DESC LIMIT 1%renew%".query_opt<%P%Holder>())? ?? return .None
     for s in secrets { if secret_hash(s) == found.secret { return .Some(%P%Holder { secret: s.clone(), ..found.clone() }) } }
     .None
 }
@@ -803,14 +803,14 @@ pub fn %P%.stop(secrets: Vec<str>) -> i64 needs { sql.Db } fails { Refused } {
 KEPT_ONE_TIME = '''
 /// A new row, whose secret only this answer holds. The table keeps its SHA-256.
 pub fn %P%.issue(%params%) -> str needs { sql.Db, std.sys.Random } fails { Refused } {
-    let secret = vein_secret() ?? fail Refused.Unavailable
-    let _ = db(try sql"INSERT INTO %table%(%names%) VALUES(${secret_hash(secret)}, %values%now() + interval '%time%')".exec())?
-    secret
+    let vein_new = vein_secret() ?? fail Refused.Unavailable
+    let _ = db(try sql"INSERT INTO %table%(%names%) VALUES(${secret_hash(vein_new)}, %values%now() + interval '%time%'%touched_new%)".exec())?
+    vein_new
 }
 
 /// The row of this secret, once: None when it was used, is too old or never was.
 pub fn %P%.redeem(secret: str) -> Option<%P%> needs { sql.Db } fails { Refused } {
-    db(try sql"UPDATE %table% SET %used% = now() WHERE %key% = ${secret_hash(secret)} AND %used% IS NULL AND %until% > now() RETURNING ${cols_%name%()}".query_opt<%P%>())?
+    db(try sql"UPDATE %table% SET %used% = now()%touched% WHERE %key% = ${secret_hash(secret)} AND %used% IS NULL AND %until% > now() RETURNING ${cols_%name%()}".query_opt<%P%>())?
 }
 '''
 SECRETS = '''
@@ -884,6 +884,9 @@ def kept_table(t):
     need(all(re.fullmatch(r"[a-z_][a-z0-9_]*( asc| desc)?", x) for x in r["order"]), f'{at}: order is: order: "created_at desc, id"')
     need(not {r["gone"], r["touch"]} & {*named}, f"{at}: soft_delete and touch name columns that the generated SQL writes: leave them out of the fields")
     need(not {r["password"], r["until"], r["used"]} & {*named}, f"{at}: password, session and one_time name columns that only the generated SQL reads and writes: leave the password and the times out of the fields")
+    written = [name for name in (r["gone"], r["touch"], r["password"], r["until"], r["used"]) if name]
+    need(len(written) == len({*written}), f"{at}: two settings name the same column")
+    need(not (session or once or r["password"]) or not any(name.startswith("vein_") for name in named), f"{at}: the generated code keeps the names that start with vein_: leave such a column out and read it with your own SQL")
     if session or once:
         need(len(r["key"]) == 1 and r["key"][0]["type"] == "str" and not r["key"][0]["computed"], f"{at}: the key of this table is one str, the SHA-256 of the secret in hex")
         need(not r["gone"], f"{at}: a session or one_time row that ends is no soft_delete: leave it out")
@@ -897,6 +900,11 @@ def sql_name(name):
     return f'\\"{name}\\"' if name in SQL_WORDS else name
 
 
+def start_sql(f):
+    """The value that a field starts with, for the SQL inside a string of Blood."""
+    return f["start"] if f["type"] in ("i64", "bool") else "'" + blood_text(f["start"].replace("'", "''"))[1:-1] + "'" + "::jsonb" * (f["type"] == "Json")
+
+
 def kept_file(r):
     """The SQL of one existing table."""
     table, named = sql_name(r["table"]), lambda fields: ", ".join(sql_name(f["name"]) for f in fields)
@@ -904,7 +912,6 @@ def kept_file(r):
     read = lambda f: KEPT_TYPES[f["type"]][2].replace("%s", sql_name(f["name"]))
     held = lambda f: {"i64": "i64", "bool": "bool"}.get(f["type"], "str")
     start = lambda f: f["start"] if held(f) != "str" else blood_text(f["start"])
-    start_sql = lambda f: f["start"] if held(f) != "str" else "'" + blood_text(f["start"].replace("'", "''"))[1:-1] + "'" + "::jsonb" * (f["type"] == "Json")
     empty = {"str": '""', "i64": "0", "bool": "false"}
 
     def field(f):
@@ -948,10 +955,11 @@ def kept_secrets(r, kept):
     table, cast = sql_name(r["table"]), lambda f, value: KEPT_TYPES[f["type"]][1] % f"${{{value}}}"
     held = lambda f: {"i64": "i64", "bool": "bool"}.get(f["type"], "str")
     typed = lambda f: f"Option<{held(f)}>" if f["optional"] else held(f)
-    common, out = {"P": r["P"], "name": r["name"], "table": table, "key": sql_name(r["key"][0]["name"])}, ""
+    touch = r["touch"] and sql_name(r["touch"])
+    common, out = {"P": r["P"], "name": r["name"], "table": table, "key": sql_name(r["key"][0]["name"]), "touched": f", {touch} = now()" if touch else ""}, ""
     if r["password"]:
         out += fill(KEPT_PASSWORD, password=sql_name(r["password"]), key_fields=", ".join(f"{f['name']}: {held(f)}" for f in r["key"]), found_key=", ".join(f"found[0].{f['name']}" for f in r["key"]),
-                    key_cols=", ".join(KEPT_TYPES[f["type"]][2].replace("%s", sql_name(f["name"])) for f in r["key"]), touched=f", {sql_name(r['touch'])} = now()" if r["touch"] else "", **common)
+                    key_cols=", ".join(KEPT_TYPES[f["type"]][2].replace("%s", sql_name(f["name"])) for f in r["key"]), **common)
     if r["session"]:
         person, Who, until, time, renewed = r["session"].groups()
         who = next((k for k in kept if k["P"] == Who), None)
@@ -962,26 +970,30 @@ def kept_secrets(r, kept):
         needs_more = [f["name"] for f in r["fields"] if f not in r["key"] and f is not link and not f["computed"] and not f["optional"] and f["start"] is None]
         need(not needs_more, f"{r['at']}: {r['P']}.start writes only the secret, {person} and {until}: let {', '.join(needs_more)} be an Option, computed or start with a value")
         there, mine = sql_name(who["table"]), sql_name(until)
+        more = [(sql_name(f["name"]), start_sql(f)) for f in r["fields"] if f["start"] is not None] + [(touch, "now()")] * bool(touch)
         column = lambda f: KEPT_TYPES[f["type"]][2].replace("%s", f"{there}.{sql_name(f['name'])}", 2 if f["type"] == "Timestamp" else 1).replace("%s", sql_name(f["name"]))
         # At most one write a day, or one in each tenth of a shorter time.
-        again = f"), slid AS (UPDATE {table} SET {mine} = now() + interval '{time}' WHERE {common['key']} IN (SELECT secret FROM hit) AND {mine} < now() + interval '{time}' - least(interval '1 day', interval '{time}' / 10)) SELECT * FROM hit"
-        out += fill(KEPT_SESSION, Who=Who, person=person, person_col=sql_name(person), person_value=cast(link, person), person_type=held(link), until=mine, time=time, who_table=there, who_key=sql_name(who["key"][0]["name"]),
+        again = f"), slid AS (UPDATE {table} SET {mine} = now() + interval '{time}'{common['touched']} WHERE {common['key']} IN (SELECT secret FROM hit) AND {mine} < now() + interval '{time}' - least(interval '1 day', interval '{time}' / 10)) SELECT * FROM hit"
+        out += fill(KEPT_SESSION, Who=Who, person=person, person_col=sql_name(person), person_value=cast(link, person), person_type=held(link), until=mine, time=time, more_names="".join(f", {name}" for name, _ in more), more_values="".join(f", {value}" for _, value in more), who_table=there, who_key=sql_name(who["key"][0]["name"]),
                     who_fields="".join(f"    {f['name']}: {typed(f)},\n" for f in who["fields"]), who_cols=", ".join(map(column, who["fields"])), and_live=f" and the {Who} is there" if who["gone"] else "",
-                    live=f" AND {there}.{sql_name(who['gone'])} IS NULL" if who["gone"] else "", renew_with="WITH hit AS (" * bool(renewed), renew=again * bool(renewed), **common)
+                    live=f" AND {there}.{sql_name(who['gone'])} IS NULL" if who["gone"] else "", other_live=f" AND vein_w.{sql_name(who['gone'])} IS NULL" if who["gone"] else "", renew_with="WITH hit AS (" * bool(renewed), renew=again * bool(renewed), **common)
     if r["one_time"]:
         used, until, time = r["one_time"].groups()
         rest = [f for f in r["fields"] if f not in r["key"] and not f["computed"]]
         out += fill(KEPT_ONE_TIME, used=sql_name(used), until=sql_name(until), time=time, params=", ".join(f"{f['name']}: {typed(f)}" for f in rest), values="".join(cast(f, f["name"]) + ", " for f in rest),
-                    names=", ".join([common["key"]] + [sql_name(f["name"]) for f in rest] + [sql_name(until)]), **common)
+                    names=", ".join([common["key"]] + [sql_name(f["name"]) for f in rest] + [sql_name(until)] + [touch] * bool(touch)), touched_new=", now()" * bool(touch), **common)
     return out
 
 
-def secrets_file(kept, taken):
+def secrets_file(kept, files):
     """What the tables with a password, sessions or one-time links share. The passwords are those of the ready part login."""
+    taken = defined(files)
     login = (MODULES / "login.blood").read_text()
     out = SECRETS * any(r["session"] or r["one_time"] for r in kept)
-    if any(r["password"] for r in kept) and "password_hash" not in taken:
+    if any(r["password"] for r in kept) and "gen/use_login.blood" not in files:
         out += "\n// ---- passwords" + login.split("// ---- passwords")[1].split("// ---- the routes")[0].rstrip() + "\n"
+    for word in defined({"": out}):
+        need(word not in taken, f"{taken.get(word)}: vein writes {word} for the tables that sign people in: give yours another name")
     return HEAD + out if out else ""
 
 
@@ -2547,12 +2559,12 @@ fn %name%_end(move slot: std.sync.Mutex<CachedOne<%T%>>) { end_one<%T%>(move slo
 
 /// The value of %name%, shared with other requests: std.sync.Shared.release(move x) after use.
 fn cached_%name%() -> std.sync.Shared<%T%>%tail% {
-    let stamp = %stamp%
-    let now = %now%
-    if Cached.%name%_kept(stamp, now) is .Some(held) { return move held }
-%free%    let made = std.sync.Shared.new(%call%)
-    Cached.%name%_keep(stamp, now, made)
-    move made
+    let vein_stamp = %stamp%
+    let vein_now = %now%
+    if Cached.%name%_kept(vein_stamp, vein_now) is .Some(vein_held) { return move vein_held }
+%free%    let vein_made = std.sync.Shared.new(%call%)
+    Cached.%name%_keep(vein_stamp, vein_now, vein_made)
+    move vein_made
 }
 
 /// Reads the value of %name% in place and gives what the block gives.
@@ -2583,21 +2595,26 @@ fn %name%_none() -> Map<str, CachedMany<%T%>> { [] }
 
 /// The value of %name% for these parameters, a copy.
 fn cached_%name%(%params%) -> %T%%tail% {
-    let key = "%key%"
-    let stamp = %stamp%
-    let now = %now%
-    if Cached.%name%_kept(key, stamp, now) is .Some(held) { return held }
-    let made = %call%
-    Cached.%name%_keep(key, stamp, now, made)
-    made
+    let vein_key = "%key%"
+    let vein_stamp = %stamp%
+    let vein_now = %now%
+    if Cached.%name%_kept(vein_key, vein_stamp, vein_now) is .Some(vein_held) { return vein_held }
+    let vein_made = %call%
+    Cached.%name%_keep(vein_key, vein_stamp, vein_now, vein_made)
+    vein_made
 }
 """)
 
 
 def gives_settings(files):
-    """Whether a statement of one caller may read other rows than that of another. Only a db: [] written in every Principal says no."""
-    for text in files.values():
-        if re.search(r"\bDbAs\s*\(|\.db\s*=(?!=)|\.db\.(?:push|insert|extend|append)\b", text):
+    """Whether a statement of one caller may read other rows than that of another. Only a db: [] written in every Principal, and no other place where a field db is reached, says no."""
+    texts = [re.sub(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*', lambda m: m[1] or "", text) for text in files.values()]
+    if not any(re.search(r"\b(?:Principal|DbAs)\b", text) for text in texts):
+        return False
+    for text in texts:
+        # A field is reached as x.db, as db: or by its name alone between braces. A local db and the word in a text are not it.
+        words = re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', text)
+        if re.search(r"\bDbAs\b|\.\s*db\b", text) or re.search(r"\bmut\s+db\b|[{,]\s*db\s*[,}]|\bdb\s*:(?!\s*(?:\[\s*\]|Vec<\(str, str\)>)\s*[,}\n])", words):
             return True
         for m in re.finditer(r"(?<!struct )(?<!-> )\bPrincipal\s*\{", text):
             depth, end = 1, m.end()
@@ -2629,6 +2646,7 @@ def cached_file(files):
             params, T, fails = head_of(f["head"])
             need(T, f"{f['at']}: {name} returns nothing to keep")
             need(all(t in ("str", "i64", "u64", "bool") for _, t in params), f"{f['at']}: {name} has a parameter that is no str, i64, u64 or bool: only those can say which value is wanted")
+            need(not any(p.startswith("vein_") or p in (name, args.get("stamp")) for p, _ in params), f"{f['at']}: a parameter of {name} has the name of a function that vein calls there, or starts with vein_: give it another name")
             need(params or "most" not in args, f"{at}: {name} has no parameters, so there is one value: leave most out")
             stamp = functions.get(("", args.get("stamp")))
             need(stamp or "stamp" not in args, f"{at}: there is no function {args.get('stamp')}")
@@ -3583,8 +3601,9 @@ def plan(spec, lock, files):
         out.update({path: re.sub(r"(?<!public\.)\bidempotency_keys\b", keys, text) for path, text in out.items() if path not in ("vein.lock", "gen/migrations.blood") and not path.startswith("gen/use_")})
     # After that: an idempotency_keys here is the app's own. The name of the file is that of no other: gen/app.blood, or a table ab_tests.
     out.update({f"gen/{r['table']}_table.blood": kept_file(r) + kept_secrets(r, kept) for r in kept})
-    if secrets := secrets_file(kept, defined(modules)):
-        out["gen/secrets.blood"] = secrets
+    if secrets := secrets_file(kept, production):
+        # No table has a name with a "-".
+        out["gen/sign-in.blood"] = secrets
     if kept:
         out["gen/existing_tests.blood"] = kept_tests(kept)
     return out
@@ -4112,12 +4131,23 @@ pub struct Visit { token: str, person_id: Uuid }
 pub struct Link { token: str, email: str }
 """
     text = run(None, {"model.blood": people, **schema})
-    assert "Person.with_password(" in text["gen/persons_table.blood"] and "AND persons.gone_at IS NULL" in text["gen/visits_table.blood"] and "Link.redeem(" in text["gen/links_table.blood"] and "fn password_matches(" in text["gen/secrets.blood"]
+    assert "Person.with_password(" in text["gen/persons_table.blood"] and "AND persons.gone_at IS NULL" in text["gen/visits_table.blood"] and "Link.redeem(" in text["gen/links_table.blood"] and "fn password_matches(" in text["gen/sign-in.blood"]
+    # A table may have any name: none is that of the file they share.
+    of_vein = 'namespace app.model\n@derive(Table) @Table(table: "secrets", read: "any", write: "any")\npub struct Hidden { name: str }\n'
+    both = run(None, {"model.blood": people, "hidden/model.blood": of_vein, **schema})
+    assert "Hidden" in both["gen/secrets.blood"] and "fn secret_hash(" in both["gen/sign-in.blood"]
+    for word in ("password_matches", "secret_hash"):
+        try:
+            run(None, {"model.blood": people, **schema, "b.blood": f"namespace app\nfn {word}(a: str) -> str {{\n}}\n"})
+            assert False, f"accepted: {word}"
+        except SpecError as e:
+            assert f"b.blood:2: vein writes {word} " in str(e), e
     plain_kept = run(None, {"model.blood": had, **schema})
-    assert not {"gen/secrets.blood", "gen/cached.blood"} & {*plain_kept} and "one_time" not in plain_kept["gen/model.blood"] and "_password(" not in plain_kept["gen/logs_table.blood"]
+    assert not {"gen/sign-in.blood", "gen/cached.blood"} & {*plain_kept} and "one_time" not in plain_kept["gen/model.blood"] and "_password(" not in plain_kept["gen/logs_table.blood"]
     for before, after in (("of Person until", "of Nobody until"), ("person_id of", "nobody of"), ("30 days renewed", "30 days sliding"), ("30 days renewed", "0 days"), ("30 days renewed", "for ever"), ("used_at until ends_at for 30 minutes", "used_at"), ('password: "hash"', 'password: "email"'), ('password: "hash"', 'password: "Hash"'),
                           ("person_id: Uuid", "person_id: str"), ("person_id: Uuid", "person_id: Option<Uuid>"), ("person_id: Uuid", "person_id: Uuid, device: str"), ("token: str, person_id", "token: Uuid, person_id"), ('existing: "token", session', 'existing: "token, person_id", session'), ('existing: "token", session', 'existing: "token", soft_delete: "ended_at", session'),
-                          ("email: str }\n@derive(Table) @Table(existing: \"token\", session", "secret: str }\n@derive(Table) @Table(existing: \"token\", session"), ("one_time:", 'session: "person_id of Person until ends_at for 1 day", one_time:'), ("token: str, email", "token: str, used_at: Timestamp, email")):
+                          ("email: str }\n@derive(Table) @Table(existing: \"token\", session", "secret: str }\n@derive(Table) @Table(existing: \"token\", session"), ("one_time:", 'session: "person_id of Person until ends_at for 1 day", one_time:'), ("token: str, email", "token: str, used_at: Timestamp, email"),
+                          ("for 30 minutes", 'for 30 minutes", touch: "used_at'), ("token: str, email", "token: str, vein_new: str, email")):
         assert before in people and refused(None, {"model.blood": people.replace(before, after, 1), **schema}), f"accepted: {after}"
     # Kept values: the line, the function under it, and nothing in an app without one.
     keeps = "namespace app\n//@cached seconds: 60, stamp: moved\nfn slow(id: i64) -> str needs { sql.Db } fails { Refused } {\n}\nfn moved(id: i64) -> i64 needs { std.sys.Fs } {\n}\n"
@@ -4125,15 +4155,18 @@ pub struct Link { token: str, email: str }
     assert "fn cached_slow(id: i64) -> str needs { Cached, sql.Db, std.sys.Clock, std.sys.Fs } fails { Refused } {" in kept["gen/cached.blood"] and "CachedOnce" in kept["gen/main.blood"]
     assert {k: v for k, v in run(base, {"a.blood": keeps.replace("//@cached", "// cached")}).items() if k != "a.blood"} == {k: v for k, v in run(base, {}).items() if k != "a.blood"}
     for before, after in (("seconds: 60, stamp: moved", "most: 5"), ("seconds: 60", "seconds: 0"), ("seconds: 60", "minutes: 1"), ("seconds: 60, stamp: moved", ""), ("stamp: moved", "stamp: nobody"), ("moved(id: i64)", "moved(id: str)"), (") -> i64 needs { std.sys.Fs }", ") -> bool needs { std.sys.Fs }"),
-                          ("slow(id: i64)", "slow(id: Vec<str>)"), ("needs { sql.Db }", "needs { sql.Db, Caller }"), (") -> str needs", ") needs"), ("fn slow", "\nfn slow"), ("slow(id: i64)", "slow()"), ("//@cached", "//@cached seconds: 5\n//@cached")):
+                          ("slow(id: i64)", "slow(id: Vec<str>)"), ("needs { sql.Db }", "needs { sql.Db, Caller }"), (") -> str needs", ") needs"), ("fn slow", "\nfn slow"), ("slow(id: i64)", "slow()"), ("slow(id: i64)", "slow(vein_key: i64)"), ("slow(id: i64)", "slow(moved: i64)"), ("//@cached", "//@cached seconds: 5\n//@cached")):
         assert before in keeps and refused(base, {"a.blood": keeps.replace(before, after, 1)}), f"accepted: {after or 'nothing'}"
     # With row level security per caller, one caller's rows go to everybody only when the line says so.
     caller = "namespace app\npub struct Principal { id: i64, db: Vec<(str, str)> }\npub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs { sql.Db } {\n    .Ok(Principal { id: 1, db: [] })\n}\n"
     told, pure = keeps.replace("stamp: moved", "stamp: moved, shared: true"), keeps.replace("needs { sql.Db }", "needs { std.sys.Fs }")
     assert not refused(base, {"a.blood": keeps, "auth.blood": caller}) and refused(base, {"a.blood": keeps.replace("stamp: moved", "stamp: moved, shared: false")})
-    for before, after in (("db: [] }", "db: tenant(1) }"), ("db: [] }", "db }"), ("db: [] }", "..who }"), ("    .Ok(", "    who.db = tenant(1)\n    .Ok("), ("    .Ok(", "    provide { DbAs(tenant(1)) } { }\n    .Ok(")):
+    for before, after in (("db: [] }", "db: tenant(1) }"), ("db: [] }", "db }"), ("db: [] }", "..who }"), ("    .Ok(", "    who.db = tenant(1)\n    .Ok("), ("    .Ok(", "    provide { DbAs(tenant(1)) } { }\n    .Ok("),
+                          *(("    .Ok(", f"    {line}\n    .Ok(") for line in ("who.db.append_move(tenant(1))", "who.db.append_cloned(tenant(1))", "tenant(mut who.db, 1)", "std.mem.replace(mut who.db, tenant(1))", "let who = Me { id: 1, db }", "let Me { mut db, .. } = who", "let Me { db: mut mine, .. } = who", 'let said = "${tenant(mut who.db)}"', "let who = Me { id: 1, db: tenant(1) }", 'who.set("//", mut who.db)'))):
         assert before in caller and refused(base, {"a.blood": keeps, "auth.blood": caller.replace(before, after)}), f"kept across callers: {after}"
         assert all(not refused(base, {"a.blood": x, "auth.blood": caller.replace(before, after)}) for x in (told, pure)), after
+    # A text or a comment that says db, a local and the function db() give nothing.
+    assert not refused(base, {"a.blood": keeps, "auth.blood": caller.replace("    .Ok(", '    let _ = db(ask("db", "{\\"db\\":false}"))?  // not who.db\n    let db = true\n    if db && ready() { }\n    .Ok(')})
     assert refused(base, {"a.blood": pure.replace("moved(id: i64) -> i64 needs { std.sys.Fs }", "moved(id: i64) -> i64 needs { sql.Db }"), "auth.blood": caller.replace("db: []", "db")}), "a stamp reads as the caller too"
     # add_<field> for every required number, so a rule never needs start= to move one safely.
     numbers = run("resource item items\n  qty int required\n  spare int\n  name str required\n")["gen/items.blood"]

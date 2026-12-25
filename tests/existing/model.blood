@@ -38,11 +38,11 @@ pub struct Alert {
 @derive(Table) @Table(existing: "at, user", table: "order", order: "at, user desc")
 pub struct Visit { at: Timestamp, user: str, note: str = "" }
 
-@derive(Table) @Table(existing: "token", session: "member_id of Member until expires_at for 30 days renewed")
+@derive(Table) @Table(existing: "token", session: "member_id of Member until expires_at for 30 days renewed", touch: "seen_at")
 pub struct Session { token: str, @Table(filter: true) member_id: Uuid }
 
 @derive(Table) @Table(existing: "hash", table: "visits_by_link", session: "member_id of Member until expires_at for 8 hours")
-pub struct GuestVisit { hash: str, member_id: Uuid }
+pub struct GuestVisit { hash: str, member_id: Uuid, device: str = "it's $$5" }
 
-@derive(Table) @Table(existing: "token", one_time: "used_at until expires_at for 30 minutes")
-pub struct ResetLink { token: str, email: str }
+@derive(Table) @Table(existing: "token", one_time: "used_at until expires_at for 30 minutes", touch: "changed_at")
+pub struct ResetLink { token: str, email: str, secret: str }
