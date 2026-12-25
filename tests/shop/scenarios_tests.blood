@@ -90,3 +90,156 @@ test "another user sees none of it" {
         assert o.http_cancel(CancelOrder { reason: "not mine" }).by(other).status() == 404
     }
 }
+
+test "a change of an order moves only the difference" {
+    provide { Fresh } {
+        let a = TestProduct { price_cents: 100, stock: 10 }.made()
+        let b = TestProduct { price_cents: 7, stock: 3 }.made()
+        let o = TestOrder { product_id: a.id, quantity: 4 }.made()
+        assert a.now().stock == 6
+        assert Order { quantity: 9, ..o.now() }.http_put().status() == 200 && a.now().stock == 1
+        assert Order { quantity: 2, ..o.now() }.http_put().status() == 200 && a.now().stock == 8
+        // Another product: the one gives up, the other gets back.
+        assert Order { product_id: b.id, ..o.now() }.http_put().status() == 200
+        assert a.now().stock == 10 && b.now().stock == 1 && o.now().total_cents == 14
+        // Too many, on the same product and on another: nothing changes.
+        assert Order { quantity: 4, ..o.now() }.http_put().status() == 409
+        assert Order { product_id: a.id, quantity: 11, ..o.now() }.http_put().status() == 409
+        assert a.now().stock == 10 && b.now().stock == 1 && o.now().quantity == 2 && o.now().product_id == b.id
+        assert Order { product_id: a.id, quantity: 10, ..o.now() }.http_put().status() == 200
+        assert a.now().stock == 0 && b.now().stock == 3
+    }
+}
+
+test "a cancel and a delete give back once" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 5 }.made()
+        let o = TestOrder { product_id: p.id, quantity: 2 }.made()
+        let gone = TestOrder { product_id: p.id, quantity: 3 }.made()
+        assert p.now().stock == 0
+        assert o.http_cancel(CancelOrder { reason: "late" }).times(4) == "1x200 3x409" && p.now().stock == 2
+        assert gone.http_delete().times(4) == "1x200 3x404" && p.now().stock == 5
+        // A row that a test puts in another state holds what that state holds.
+        let _ = TestOrder { product_id: p.id, quantity: 2, status: OrderStatus.Cancelled }.made()
+        assert p.now().stock == 5
+        let _ = TestOrder { product_id: p.id, quantity: 2, status: OrderStatus.Paid }.made()
+        assert p.now().stock == 3
+    }
+}
+
+test "orders that swap products do not wait for each other" {
+    provide { Fresh } {
+        let a = TestProduct { stock: 100 }.made()
+        let b = TestProduct { stock: 100 }.made()
+        let orders: Vec<Order> = []
+        let crates: Vec<Crate> = []
+        for i in 0..8 {
+            orders.push(TestOrder { product_id: if i % 2 == 0 { a.id } else { b.id }, quantity: 1 }.made())
+            crates.push(TestCrate { product_id: if i % 2 == 0 { a.id } else { b.id } }.made())
+        }
+        for _ in 0..10 {
+            let swaps: Vec<TestCall> = []
+            for o in orders { swaps.push(Order { product_id: a.id + b.id - o.now().product_id, ..o.now() }.http_put()) }
+            assert TestCall.together(swaps) == "8x200"
+            // The limit on the product locks it too.
+            let swaps: Vec<TestCall> = []
+            for c in crates { swaps.push(Crate { product_id: a.id + b.id - c.now().product_id, ..c.now() }.http_put()) }
+            assert TestCall.together(swaps) == "8x200"
+        }
+        assert a.now().stock == 92 && b.now().stock == 92
+    }
+}
+
+test "an amount that comes or goes in a swap does not make them wait either" {
+    provide { Fresh } {
+        let a = TestProduct { stock: 100, kept: 100 }.made()
+        let b = TestProduct { stock: 100, kept: 100 }.made()
+        let pallets: Vec<Pallet> = []
+        for i in 0..8 { pallets.push(TestPallet { product_id: if i % 2 == 0 { a.id } else { b.id }, extra: 0, done: false }.made()) }
+        for round in 0i64..16 {
+            let swaps: Vec<TestCall> = []
+            for x in pallets {
+                let now = x.now()
+                let turn = x.id + round
+                swaps.push(Pallet { product_id: a.id + b.id - now.product_id, extra: turn / 2 % 2, done: round % 4 > 1 && turn / 4 % 2 == 0, ..now }.http_put())
+            }
+            assert TestCall.together(swaps) == "8x200"
+            for p in [a.now(), b.now()] {
+                let stock = 100i64
+                let kept = 100i64
+                for x in Pallet.all() { if x.product_id == p.id { stock -= x.extra; if !x.done { kept -= 1 } } }
+                assert p.stock == stock && p.kept == kept
+            }
+        }
+    }
+}
+
+test "a write that a rule gives up leaves nothing" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 1 }.made()
+        let ana = test_user(.Manager)
+        let c = TestCrate { product_id: p.id, capacity: 9, slots: 5, by: ana }.made()
+        let x = TestParcel { crate_id: c.id, size: 2, by: ana }.made()
+        provide { SignedIn(User { id: ana, name: "Ana", role: UserRole.Manager, active: true }) } {
+            give_up_parcels(x.now())
+            assert c.now().slots == 3 && x.now().size == 2 && Parcel.all().len() == 1
+            let tx = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(tx) } {
+                give_up_parcels(x.now())
+                let _ = Parcel.create(NewParcel { crate_id: c.id, size: 3 })?
+            }
+            sql.Db.commit(tx)?
+            assert c.now().slots == 0 && x.now().size == 2 && Parcel.all().len() == 2
+        }
+    }
+}
+
+fn give_up_parcels(x: Parcel) needs { sql.Db, Caller } {
+    assert (try Parcel.create(NewParcel { crate_id: x.crate_id, size: 9 })).err() == .Some(Refused.Conflict)
+    assert (try Parcel.save(Parcel { size: 9, ..x.clone() })).err() == .Some(Refused.Conflict)
+    assert (try Parcel.add_size(x.id, 9)).err() == .Some(Refused.Conflict)
+}
+
+test "a total that does not fit is refused, and the server lives" {
+    provide { Fresh } {
+        let p = TestProduct { price_cents: 9223372036854775807, stock: 9 }.made()
+        assert TestOrder { product_id: p.id, quantity: 2 }.call().status() == 422 && p.now().stock == 9
+        let o = TestOrder { product_id: p.id, quantity: 1 }.made()
+        assert o.total_cents == 9223372036854775807
+        assert Order { quantity: 2, ..o.now() }.http_put().status() == 422 && p.now().stock == 8
+        // Each operator, without a rule.
+        for size in [9223372036854775807i64, 9223372036854775804, 4611686018427387901] {
+            assert TestParcel { size }.call().status() == 422
+        }
+        assert TestParcel { size: 10 }.made().weight == 16
+    }
+}
+
+test "rules that write the row themselves settle it once" {
+    provide { Fresh } {
+        let p = TestProduct { stock: 2 }.made()
+        let ana = test_user(.Manager)
+        let c = TestCrate { product_id: p.id, capacity: 20, slots: 20, by: ana }.made()
+        assert p.now().stock == 1
+        let x = TestParcel { crate_id: c.id, size: 5 }.made()
+        assert c.now().slots == 15
+        assert x.http_grow(GrowParcel { steps: 3 }).status() == 200 && x.now().size == 8 && c.now().slots == 12
+        assert x.http_grow(GrowParcel { steps: 13 }).status() == 409 && x.now().size == 8 && c.now().slots == 12
+        assert Parcel { size: 4, ..x.now() }.http_put().status() == 200 && x.now().size == 4 && c.now().slots == 16
+        assert x.http_close().times(3) == "1x200 2x409" && c.now().slots == 20
+        assert Parcel { size: 6, ..x.now() }.http_put().status() == 200 && c.now().slots == 20
+        assert x.http_open().times(3) == "1x200 2x409" && c.now().slots == 14
+        // Save, as a rule calls it.
+        provide { SignedIn(User { id: ana, name: "Ana", role: UserRole.Manager, active: true }) } {
+            let saved = Parcel.save(Parcel { size: 1, ..x.now() })?
+            assert c.now().slots == 19
+            let _ = Parcel.save(Parcel { closed: true, ..saved })?
+            assert c.now().slots == 20
+            let _ = Parcel.save(Parcel { closed: false, ..x.now() })?
+            let _ = Parcel.create(NewParcel { crate_id: c.id, size: 2 })?
+            assert c.now().slots == 17
+        }
+        assert x.http_delete().status() == 200 && c.now().slots == 18
+        assert Parcel.all().len() == 1
+    }
+}

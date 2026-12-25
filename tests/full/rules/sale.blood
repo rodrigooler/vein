@@ -1,0 +1,18 @@
+namespace app
+
+pub fn Sale.compute_total_cents(input: NewSale) -> i64 needs { sql.Db } fails { Refused } {
+    Lot.find(input.lot_id)?.price_cents.checked_mul(input.quantity) ?? fail Refused.Invalid
+}
+
+pub fn Sale.before_create(input: NewSale) needs { sql.Db } fails { Refused } {
+    let _ = Lot.add_stock(input.lot_id, -input.quantity)?
+}
+
+pub fn Sale.before_update(old: Sale, input: NewSale) needs { sql.Db } fails { Refused } {
+    let _ = Lot.add_stock(old.lot_id, old.quantity)?
+    let _ = Lot.add_stock(input.lot_id, -input.quantity)?
+}
+
+pub fn Sale.before_delete(old: Sale) needs { sql.Db } fails { Refused } {
+    let _ = Lot.add_stock(old.lot_id, old.quantity)?
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """model.blood -> plain Blood in gen/. Run it in the directory of an app. Syntax: template/AGENTS.md."""
+import ast
 import collections
 import contextlib
 import fcntl
@@ -112,6 +113,8 @@ def parse_field(words, resources, reserved=RESERVED):
             f[key] = value
         elif key == "enum":
             f[key] = value
+        elif key == "formula":
+            f.update(formula=value.replace("?", " "), computed=True)
         elif key == "start":
             valid = {"enum": value in f["args"], "bool": value in ("true", "false"), "int": re.fullmatch(r"-?[0-9]{1,18}", value, re.ASCII),
                      "money": re.fullmatch(r"[0-9]{1,18}", value, re.ASCII)}
@@ -158,7 +161,7 @@ def parse_resource(words, roles, hook=False):
     missing = [op for op, who in access.items() if roles and not who]
     need(not missing, f'say who may {", ".join(missing)}: read: "any", write: "{roles[0] if roles else ""}"')
     return {"name": name, "table": table, "path": path, "P": pascal(name), "S": pascal(table), "auth": "auth" in options, "owner": "owner" in options, "hook": hook, "key": options["key"] == [""] if "key" in options else None,
-            "access": {op: [] if who == ["any"] else who for op, who in access.items()}, "fields": [], "actions": [], "freeze": [], "limits": [], "checks": []}
+            "access": {op: [] if who == ["any"] else who for op, who in access.items()}, "fields": [], "actions": [], "freeze": [], "limits": [], "checks": [], "reserves": []}
 
 
 def from_client(r):
@@ -218,6 +221,24 @@ def parse_rule(r, words):
         parent = field_of(r, words[3])
         need(parent["type"] == "ref", f"limit counts per ref field: {words[3]} is not one")
         r["limits"].append({"max": int(words[1]), "per": parent, "where": condition(r, words[5]) if len(words) == 6 else None})
+    elif words[0] == "reserve":
+        need(len(words) in (4, 6) and words[2] == "from" and words[3].count(".") == 1 and words[4:5] in ([], ["until"]),
+             'a reserve is: reserve: "quantity from product.stock until status=cancelled", until is optional')
+        amount, (link, stock) = words[1], words[3].split(".")
+        parent = field_of(r, link)
+        need("target" in parent and parent["required"], f"a reserve takes from the row that a reference points to: {link} is not one, or is Option")
+        to = parent["target"]
+        of, held = field_of(to, stock), None
+        need(of["type"] in ("int", "money") and of["required"] and not (of["unique"] or of["computed"]), f"a reserve takes from an i64: {to['P']}.{stock} is another type, Option, unique or computed")
+        need("min" in of, f"{to['P']}.{stock} has no min, so nothing would stop a reserve: write @Table(min: 0) {stock}: i64 = 0")
+        need("start" in of, f"a PUT of {to['P']} would write over what is left of {stock}: give it a starting value, {stock}: i64 = 0, and an action that adds to it")
+        if not re.fullmatch(r"[1-9][0-9]{0,17}", amount, re.ASCII):
+            need(not re.match(r"[0-9-]", amount), "a reserve takes a field, or a whole number of 1 or more")
+            held = field_of(r, amount)
+            need(held["type"] in ("int", "money") and held["required"], f"the amount of a reserve is an i64 that is not Option: {amount} is not one")
+            need(held.get("min", -1) >= 0, f"a negative {amount} would add to {to['P']}.{stock}: write @Table(min: 1) {amount}: i64")
+        need(of not in [x["of"] for x in r["reserves"]], f"one table reserves {to['P']}.{stock} once")
+        r["reserves"].append({"per": parent, "of": of, "amount": held or amount, "until": condition(r, words[5]) if len(words) == 6 else None})
     else:
         m = re.fullmatch(r"([a-z][a-z0-9_]*)(<=|>=|<|>)([a-z][a-z0-9_]*|-?[0-9]{1,18})", "".join(words[1:]), re.ASCII)
         need(m, 'a check is: check: "ends_on > starts_on", with <, <=, > or >=')
@@ -232,6 +253,48 @@ def parse_rule(r, words):
         kinds = [{"money": "int"}.get(f["type"], f["type"]) for f in (left, right)]
         need(left is not right and kinds[0] == kinds[1] and kinds[0] in ("int", "date", "timestamp"), "a check compares two different fields, both numbers, both date or both timestamp")
         r["checks"].append((left, right, strict) if m[2][0] == ">" else (right, left, strict))
+    # Through two references the rows of one table would be locked in two orders, and two requests could wait for each other.
+    for x in r.get("reserves", []):
+        need(all(y["per"] is x["per"] or y["per"]["args"] != x["per"]["args"] for y in r["reserves"] + r["limits"]),
+             f"one table reserves from {x['per']['target']['P']}, and limits it, through one reference")
+
+
+def formula_rule(r, f):
+    """The compute_ rule that the app would have written for this formula."""
+    rows = {}
+
+    def number(owner, name, parent=False):
+        x = field_of(owner, name)
+        need(x["type"] in ("int", "money") and x["required"], f"a formula works on i64 that are not Option: {owner['P']}.{name} is not one")
+        need(parent or x in from_client(owner), f"a formula reads what the client sends: {name} has a starting value or is computed. Write its compute_ rule")
+        return name
+
+    def term(node):
+        if isinstance(node, ast.BinOp) and type(node.op) in (ast.Add, ast.Sub, ast.Mult):
+            return f"({term(node.left)}.checked_{({ast.Add: 'add', ast.Sub: 'sub', ast.Mult: 'mul'})[type(node.op)]}({term(node.right)}) ?? fail Refused.Invalid)"
+        need(not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod))),
+             f"a formula does not divide, because how to round is a decision: use computed: true and write the rule {r['P']}.compute_{f['name']}")
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            need(node.value < 2**63, f"{node.value} does not fit in an i64")
+            return f"{node.value}i64"
+        if isinstance(node, ast.Name):
+            return "input." + number(r, node.id[:-1])
+        need(isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name), 'a formula is: formula: "product.price_cents * quantity", with +, -, * and parentheses')
+        link = node.value.id[:-1]
+        ref = next((x for x in from_client(r) if x["name"] == link + "_id" and x["type"] == "ref"), None)
+        need(ref and ref["required"], f"a formula reads the row of a reference: {link} is not one of {r['P']}, or is Option")
+        rows[link] = ref["target"]
+        return f"{link}_row.{number(ref['target'], node.attr[:-1], parent=True)}"
+
+    need(f["type"] in ("int", "money") and f["required"], f"a formula gives an i64 that is not Option: {f['name']} is another type")
+    try:
+        # A field may have a name that Python keeps for itself, such as class: with the "_" none is.
+        value = term(ast.parse(re.sub(r"\b[A-Za-z]\w*", r"\g<0>_", f["formula"].strip()), mode="eval").body)
+    except (SyntaxError, ValueError):
+        raise SpecError(f"bad formula {f['formula']!r}: write it like \"product.price_cents * quantity\", with +, -, * and parentheses") from None
+    found = "".join(f"    let {link}_row = {target['P']}.find(input.{link}_id)?\n" for link, target in rows.items())
+    needs = " needs { sql.Db%s }" % (", Caller" * any(target["owner"] for target in rows.values())) if rows else ""
+    return f"\npub fn {r['P']}.compute_{f['name']}({'input' if 'input.' in found + value else '_input'}: New{r['P']}) -> i64{needs} fails {{ Refused }} {{\n{found}    {value}\n}}\n"
 
 
 def users_table(roles):
@@ -285,13 +348,13 @@ def parse(text, where=None, tables_needed=True, hook=False, inputs=None):
                 elif words[0] == "action" and not a_field:
                     action, depth = parse_action(r, words, roles), indent
                     r["actions"].append(action)
-                elif words[0] in ("freeze", "limit", "check"):
+                elif words[0] in ("freeze", "limit", "check") or words[0] == "reserve" and (not a_field or words[2:3] == ["from"]):
                     action = None
                     parse_rule(r, words)
                 else:
-                    need(not (r["actions"] or r["freeze"] or r["limits"] or r["checks"]),
+                    need(not (r["actions"] or r["freeze"] or r["limits"] or r["checks"] or r["reserves"]),
                          "fields come first, above actions and rules. The input of an action is indented deeper than the action")
-                    f = parse_field(words, resources[:-1])
+                    f = {**parse_field(words, resources[:-1]), "at": where[number - 1] if where else number}
                     need(f["name"] not in [x["name"] for x in r["fields"]], f"field {f['name']!r} repeats")
                     new_types = [r["P"] + pascal(f["name"])] * (f["type"] == "enum") + [r["P"] + "Filter"] * (f["filter"] and not any(x["filter"] for x in r["fields"]))
                     r["fields"].append(f)
@@ -323,6 +386,11 @@ def parse(text, where=None, tables_needed=True, hook=False, inputs=None):
         need(r["fields"], f"{r['P']} has no field")
     for r in resources:
         need(from_client(r), f"{r['P']} has no field that a client sends")
+        for f in [f for f in r["fields"] if "formula" in f]:
+            try:
+                f["rule"] = formula_rule(r, f)
+            except SpecError as e:
+                raise SpecError(f"{f['at']}: {e}") from None
         r["auth"] = r["auth"] or app_auth
         need(not {a["name"] for a in r["actions"]} & {x["name"] for x in resources}, f"{r['P']}: an action and a table make the same name, rename one")
         params = ["after", "limit"] + [p for f in r["fields"] for p, _ in filters(f)]
@@ -334,7 +402,7 @@ def parse(text, where=None, tables_needed=True, hook=False, inputs=None):
 
 # What app.model needs to compile. The compiler checks names and types, bin/vein reads the values.
 MODEL = '''
-/// On the struct: table, path, auth, owner, key, read, create, update, delete, write, freeze, limit, check. On a field: unique, filter, computed, min, max.
+/// On the struct: table, path, auth, owner, key, read, create, update, delete, write, freeze, limit, check, reserve. On a field: unique, filter, computed, formula, min, max.
 pub struct TableAttrs {
 %table%}
 
@@ -368,8 +436,8 @@ pub trait Table { fn marker() -> bool }
 @deriver(derive_marker, attrs: ActionAttrs, outputs: ["default"])
 pub trait Action { fn marker() -> bool }
 '''
-ON_FIELD = {"unique": "bool", "filter": "bool", "computed": "bool", "min": "i64", "max": "i64"}
-ON_TABLE = {"table": "str", "path": "str", "auth": "bool", "owner": "bool", "key": "bool", **dict.fromkeys(("read", "create", "update", "delete", "write", "freeze", "limit", "check"), "str")}
+ON_FIELD = {"unique": "bool", "filter": "bool", "computed": "bool", "formula": "str", "min": "i64", "max": "i64"}
+ON_TABLE = {"table": "str", "path": "str", "auth": "bool", "owner": "bool", "key": "bool", **dict.fromkeys(("read", "create", "update", "delete", "write", "freeze", "limit", "check", "reserve"), "str")}
 ON_ACTION = {"roles": "str", "change": "str"}
 # Only in the model of an app that declares an input.
 MODEL_INPUT = '''
@@ -520,6 +588,10 @@ def spec_of(files):
             need(not f["optional"], f"{f['at']}: a field that starts with a value is never absent: remove Option")
             words += ["start=" + (snake(f["start"][1:]) if f["start"][0:1] == "." else f["start"])]
             need(not re.search(r"\s", words[-1]), f"{f['at']}: only an enum, i64 or bool field can start with a value")
+        if "formula" in args:
+            need(re.fullmatch(r"[\w\s.+*/%()-]+", args["formula"]), f"{f['at']}: a formula is: formula: \"product.price_cents * quantity\", with +, -, * and parentheses")
+            # One word of the line: parse_field puts the spaces back.
+            args["formula"] = re.sub(r"\s", "?", args["formula"])
         words += ["required"] * (not f["optional"] and f["start"] is None) + [k if v == "true" else f"{k}={v}" for k, v in args.items()]
         return f"{name} {kind} {' '.join(words)}", f["at"]
 
@@ -544,7 +616,7 @@ def spec_of(files):
         args = settings(t["attributes"], "Table", ON_TABLE, t["at"])
         name = snake(t["name"])
         need(pascal(name) == t["name"], f"{t['at']}: name the struct in PascalCase")
-        options = [k if v == "true" else f"{k}={re.sub(chr(32), '', v)}" for k, v in args.items() if k not in ("table", "freeze", "limit", "check")]
+        options = [k if v == "true" else f"{k}={re.sub(chr(32), '', v)}" for k, v in args.items() if k not in ("table", "freeze", "limit", "check", "reserve")]
         lines.append((f"resource {name} {args.get('table', plural(name))} {' '.join(options)}", t["at"]))
         lines.extend(("  " + text, at) for text, at in (field(t["name"], f, "Table", ON_FIELD) for f in t["parts"]))
         for a in actions:
@@ -553,10 +625,10 @@ def spec_of(files):
             if owner == t["name"]:
                 action(t, a)
         links = {f["name"] for f in t["parts"] if f["type"] in tables} | {"owner"}
-        for rule in ("freeze", "limit", "check"):
+        for rule in ("freeze", "limit", "check", "reserve"):
             for part in filter(str.strip, args.get(rule, "").split(";")):
                 part = re.sub(r"\s*([=,])\s*", r"\1", part) if rule != "check" else part
-                lines.append((f"  {rule} " + re.sub(r"\bper (\w+)", lambda m: m[0] + "_id" * (m[1] in links), part.strip()), t["at"]))
+                lines.append((f"  {rule} " + re.sub(r"\b(?:per|from) (\w+)", lambda m: m[0] + "_id" * (m[1] in links), part.strip()), t["at"]))
 
     if "UserRole" in items:
         need(items["UserRole"]["kind"] == "enum", f"{items['UserRole']['at']}: UserRole is the enum of the roles")
@@ -893,11 +965,11 @@ pub layer Transaction(lost: %stop%): sql.Db needs { sql.Db } fails { %stop% } {
 
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
     fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { sql.Db.run(.In(id), kind, s, params, stmt_id)? }
-    // One transaction, whole: a second one inside it, or its end, is an error.
     fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
-    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
-    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
-    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    // One inside it is a savepoint. They end in reverse order, and the database takes the newest of a name, so one name does.
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.run_savepoint(id, .Save, 1)?; 1 }
+    fn commit(_tx_id: u64) fails { sql.Error } { sql.Db.run_savepoint(id, .Release, 1)? }
+    fn rollback(_tx_id: u64) fails { sql.Error } { sql.Db.run_savepoint(id, .Rollback, 1)?; sql.Db.run_savepoint(id, .Release, 1)? }
 }
 
 fn open_transaction(lost: %stop%) -> u64 needs { sql.Db } fails { %stop% } { (try sql.Db.begin(.Immediate)).ok() ?? fail lost.clone() }
@@ -1098,8 +1170,8 @@ UPDATE_ONLY = '''fn update_%name%(id: i64, input: New%P%) -> %P% needs { %needs%
 
 DELETE = '''fn delete_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
     let old = lock_%name%(id)?
-%frozen%%before%    db(try sql"DELETE FROM %table% WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?
-}
+%frozen%%before%    %gone%db(try sql"DELETE FROM %table% WHERE id = $id RETURNING ${cols_%name%()}".returning_one<%P%>())?
+%released%}
 '''
 
 DELETE_ONLY = '''fn delete_%name%(id: i64) -> %P% needs { %needs% } fails { std.NotFound, Refused } {
@@ -1131,15 +1203,28 @@ pub fn %P%.lock(id: i64) -> %P% needs { %needs% } fails { Refused } {
 
 /// Writes every field. A Conflict when the row changed since it was read, so a stale copy never overwrites.
 pub fn %P%.save(row: %P%) -> %P% needs { %save_needs% } fails { Refused } {
-%row_checks%%row_refs%%save_old%    let saved = db(try sql"UPDATE %table% SET %row_sets%, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at}%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
-    %settle_old%saved ?? fail Refused.Conflict%settled%
-}
+%save%}
 
 /// The same checks and rules as POST, inside the current transaction.
 pub fn %P%.create(input: New%P%) -> %P% needs { %all_needs% } fails { Refused } {
-    validate_%name%(input)?
+%create%}
+'''
+
+SAVE = '''%row_checks%%row_refs%%save_old%    let saved = db(try sql"UPDATE %table% SET %row_sets%, updated_at = clock_timestamp() WHERE id = ${row.id} AND updated_at = ${row.updated_at}%scope% RETURNING ${cols_%name%()}".returning_opt<%P%>())?
+    %settle_old%saved ?? fail Refused.Conflict%settled%
+'''
+
+CREATE = '''    validate_%name%(input)?
     create_%name%(input)?
-}
+'''
+
+# A row that stayed after its reserve was refused would give back what it never took. Inside a transaction, begin is a savepoint.
+WHOLE = '''    let tx = db(try sql.Db.begin(.Immediate))?
+    errdefer { let _ = (try sql.Db.rollback(tx)).ok() }
+    let written = provide { sql.InTx(tx) } {
+%body%    }
+    db(try sql.Db.commit(tx))?
+    written
 '''
 
 ADD = '''
@@ -1183,8 +1268,8 @@ pub fn %P%.list(q: %P%Filter) -> Vec<%P%> needs { %needs% } fails { Refused } {
 '''
 
 SETTLE = '''
-// The checks and limits of the model. Every generated write ends here, so a refusal rolls it back.
-fn settle_%name%(%old%: Option<%P%>, move row: %P%) -> %P% needs { sql.Db } fails { Refused } {
+// The checks, limits and reserves of the model. Every generated write ends here, so a refusal rolls it back.
+fn settle_%name%(%old%: Option<%P%>, move row: %P%) -> %P% needs { %save_needs% } fails { Refused } {
 %rules%    row
 }
 '''
@@ -1202,6 +1287,19 @@ LIMIT = '''    %parent%
             if db(try answers.one(held))?.n > %max% { fail Refused.Conflict }
         }
     }
+'''
+
+# Only the difference moves. Of two parents the lower id goes first, with its limits: requests that swap parents would wait for each other.
+RESERVE = '''    {
+        let from = if old is .Some(was) { was.%per% } else { row.%per% }
+        let parents: Vec<i64> = if from == row.%per% { [from] } else if from < row.%per% { [from, row.%per%] } else { [row.%per%, from] }
+        for id in parents {
+%moves%        }
+    }
+'''
+
+MOVE = '''            let by_%of% = if old is .Some(was) && was.%per% == id%was_held% { %had% } else { 0i64 } - if row.%per% == id%holding% { %has% } else { 0i64 }
+            if by_%of% != 0 { let _ = %parent%.add_%of%(id, by_%of%)? }
 '''
 
 ACTION_ROUTE = '''
@@ -1891,7 +1989,8 @@ def app_functions(files):
         text = re.sub(r"//.*", "", text)
         for m in re.finditer(r"\bfn\s+(?:([A-Z]\w*)\.)?(\w+)\s*\(", text):
             head = signature(text, m.end())
-            out[m[1] or "", m[2]] = {"at": f"{path}:{text.count(chr(10), 0, m.start()) + 1}", "head": head, **{k: bool(re.search(rf"\b{k}\b", head)) for k in ("needs", "fails")}}
+            # It ends at the next line that is not indented.
+            out[m[1] or "", m[2]] = {"at": f"{path}:{text.count(chr(10), 0, m.start()) + 1}", "head": head, "text": re.split(r"\n(?=\S)", text[m.start():])[0], **{k: bool(re.search(rf"\b{k}\b", head)) for k in ("needs", "fails")}}
     return out
 
 
@@ -1901,10 +2000,18 @@ def attach_rules(resources, files):
     for (owner, name), rule in found.items():
         need(not owner or owner in [r["P"] for r in resources] or not re.match("(before|compute)_", name), f"{rule['at']}: the model has no table {owner}: delete {owner}.{name}, or put the table back")
     for r in resources:
+        for f in [f for f in r["fields"] if "formula" in f]:
+            by_hand = found.get((r["P"], f"compute_{f['name']}"))
+            need(not by_hand, f"{by_hand and by_hand['at']}: {f['name']} has a formula in the model: delete this rule, or write computed: true instead of the formula")
+            found.update(app_functions({f"gen/{r['table']}.blood": f["rule"]}))
         computed = {f"compute_{f['name']}": f for f in r["fields"] if f["computed"]}
         names = ["before_create", "before_update", "before_delete"] + [f"before_{a['action']}" for a in r["actions"]] + list(computed)
         r["rules"] = {n: found[r["P"], n] for n in names if (r["P"], n) in found}
         r["sampled"] = (f"New{r['P']}", "sample") in found
+        for x in r["reserves"]:
+            takes = f"{x['per']['target']['P']}.add_{x['of']['name']}"
+            twice = [rule["at"] for n, rule in r["rules"].items() if n in names[:3] and re.search(rf"\b{re.escape(takes)}\(", rule["text"])]
+            need(not twice, f"{twice and twice[0]}: the reserve of {r['P']} already moves this: delete {takes} here and in the other rules of {r['P']}")
         for (owner, name), rule in found.items():
             if owner == r["P"] and re.match("(before|compute)_", name):
                 need(name in names, f"{rule['at']}: nothing calls {owner}.{name}. {owner} has: {', '.join(names)}")
@@ -2208,16 +2315,23 @@ def bound(f, value):
     return "${sql.bind(%s)}" % value if f["type"] == "enum" and f["required"] else "${%s}" % value
 
 
+def knows_caller(r):
+    """Whether the helpers that write a row of r need Caller: for its owner, for those of the rows it links to, or for what it reserves."""
+    return r["owner"] or any(f["type"] == "ref" and (f["target"]["owner"] or any(x["per"] is f and knows_caller(f["target"]) for x in r["reserves"])) for f in r["fields"])
+
+
 def helpers(r, needs, params, predicates, settle):
     """The short queries of the rules."""
     own = "sql.Db, Caller" if r["owner"] else "sql.Db"
     # Only an owner's row is sure to link to rows of the caller. Others keep a link that another user made.
     row_refs = "".join(own_ref(f, at="row", linked="" if r["owner"] else f" OR id = (SELECT {f['name']} FROM {r['table']} WHERE id = ${{row.id}})") for f in r["fields"])
-    common = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": own, "save_needs": needs if row_refs else own, **settle}
+    common = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": own, "save_needs": "sql.Db, Caller" if knows_caller(r) else "sql.Db", **settle}
     scope = " AND owner_id = ${Caller.id()}" * r["owner"]
-    out = fill(HELPERS, row_refs=row_refs, all_needs=needs, scope=scope, save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
-               row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
-               row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
+    save = fill(SAVE, row_refs=row_refs, scope=scope, save_old=f"    let old = {r['P']}.lock(row.id)?\n" * bool(settle["settled"]),
+                row_checks="".join(check(f, f"row.{f['name']}") for f in r["fields"]),
+                row_sets=", ".join(f"{f['name']} = {bound(f, 'row.' + f['name'])}" for f in r["fields"]), **common)
+    save, create = (fill(WHOLE, body=re.sub("(?m)^(?=.)", "    ", text)) if r["reserves"] else text for text in (save, fill(CREATE, **common)))
+    out = fill(HELPERS, save=save, create=create, all_needs=needs, scope=scope, **common)
     for f in r["fields"]:
         if f["type"] in ("int", "money") and f["required"]:
             bounds = " || ".join(f"sum {op} {f[k]}" for k, op in (("min", "<"), ("max", ">")) if k in f)
@@ -2228,23 +2342,45 @@ def helpers(r, needs, params, predicates, settle):
     return out
 
 
+def held(r, x, at):
+    """The amount that a row reserves, and the condition under which it does."""
+    return x["amount"] + "i64" if isinstance(x["amount"], str) else f"{at}.{x['amount']['name']}", f"!{holds(r, x['until'], at)}" if x["until"] else ""
+
+
 def settle_file(r):
-    if not (r["checks"] or r["limits"]):
+    if not (r["checks"] or r["limits"] or r["reserves"]):
         return ""
-    rules = "".join(compare(c, "row") for c in r["checks"])
-    for limit in r["limits"]:
-        per, where = limit["per"], limit["where"]
-        was = f"old is .Some(was) && was.{per['name']} == row.{per['name']}" + (f" && {holds(r, where, 'was')}" if where else "")
-        rules += fill(LIMIT, per=per["name"], parent=f"{{\n        let parent = row.{per['name']}" if per["required"] else f"if row.{per['name']} is .Some(parent) {{", was=was, now=f"{holds(r, where, 'row')} && " if where else "",
-                      parents=per["args"][0], table=r["table"], max=limit["max"], over=limit["max"] + 1,
-                      where=f" AND {where[0]['name']} IN ({', '.join(sql_value(where[0], v) for v in where[1])})" if where else "")
-    return fill(SETTLE, P=r["P"], name=r["name"], old="old" if r["limits"] else "_old", rules=rules)
+    rules = ""
+    # Every table locks its parents in the same order, so two requests never wait for each other.
+    for per in sorted({x["per"]["name"]: x["per"] for x in r["limits"] + r["reserves"]}.values(), key=lambda f: (f["args"][0], f["name"])):
+        name, moves, limits = per["name"], "", ""
+        for x in r["reserves"]:
+            if x["per"] is per:
+                (had, was_held), (has, holding) = held(r, x, "was"), held(r, x, "row")
+                moves += fill(MOVE, per=name, parent=per["target"]["P"], of=x["of"]["name"], had=had, was_held=f" && {was_held}" * bool(was_held), has=has, holding=f" && {holding}" * bool(holding))
+        start = f"if id == row.{name} {{\n        let parent = id" if moves else f"{{\n        let parent = row.{name}" if per["required"] else f"if row.{name} is .Some(parent) {{"
+        for limit in r["limits"]:
+            if limit["per"] is per:
+                where = limit["where"]
+                was = f"old is .Some(was) && was.{name} == row.{name}" + (f" && {holds(r, where, 'was')}" if where else "")
+                limits += fill(LIMIT, per=name, parent=start, was=was, now=f"{holds(r, where, 'row')} && " if where else "", parents=per["args"][0], table=r["table"], max=limit["max"], over=limit["max"] + 1,
+                               where=f" AND {where[0]['name']} IN ({', '.join(sql_value(where[0], v) for v in where[1])})" if where else "")
+        rules += fill(RESERVE, per=name, moves=moves + re.sub("(?m)^(?=.)", "        ", limits)) if moves else limits
+    return fill(SETTLE, P=r["P"], name=r["name"], save_needs="sql.Db, Caller" if any(knows_caller(x["per"]["target"]) for x in r["reserves"]) else "sql.Db",
+                old="old" if r["limits"] or r["reserves"] else "_old", rules="".join(compare(c, "row") for c in r["checks"]) + rules)
+
+
+def settle_after(r, rule, settle):
+    """A rule that uses the database may have saved this row, which settled it: the difference is then to the row as it is now."""
+    if not (r["reserves"] and r["rules"].get(rule, {}).get("needs")):
+        return settle
+    return {**settle, "settle_old": f"settle_{r['name']}(.Some(lock_{r['name']}(id)?), "}
 
 
 def action_file(r, a, needs, settle):
     """-> route, handler and functions of one action"""
     has = bool(a["fields"])
-    f = a["field"]
+    f, settle = a["field"], settle_after(r, f"before_{a['action']}", settle)
     guards = f"    if !{holds(r, (f, a['from']), 'old')} {{ fail Refused.Conflict }}\n" if f else ""
     # A state change says in from= what it accepts; anything else respects freeze.
     guards += "".join(f"    if {holds(r, z, 'old')} {{ fail Refused.Conflict }}\n" for z in r["freeze"] if z[0] is not f)
@@ -2269,7 +2405,7 @@ def resource_file(r, needs, roles=(), own_sql=False):
     values = {f["name"]: sql_value(f, f["start"]) if "start" in f else bound(f, f["name"] if f["computed"] else "input." + f["name"]) for f in fields}
     names = list(values)
     checks = "".join(map(check, inputs)) + "".join(compare(c, "input") for c in r["checks"] if c[0] in inputs and c[1] in inputs and c[0]["type"] != "timestamp")
-    ruled = bool(r["checks"] or r["limits"])
+    ruled = bool(r["checks"] or r["limits"] or r["reserves"])
     settle = {"settle_new": f"settle_{r['name']}(.None, " * ruled, "settle_old": f"settle_{r['name']}(.Some(old), " * ruled, "settled": ")?" * ruled}
     frozen = "".join(f"    if {holds(r, z, 'old')} {{ fail Refused.Conflict }}\n" for z in r["freeze"])
     acts = [action_file(r, a, needs, settle) for a in r["actions"]]
@@ -2282,7 +2418,13 @@ def resource_file(r, needs, roles=(), own_sql=False):
     # The app's own SQL may give the table a constraint that two retries break before they meet on their key.
     whole_create = alone and not computed and "before_create" not in rules and not own_sql
     alone_update = alone and not frozen and "before_update" not in rules
-    alone_delete = not frozen and "before_delete" not in rules
+    alone_delete = not frozen and "before_delete" not in rules and not r["reserves"]
+    released = ""
+    for x in sorted(r["reserves"], key=lambda x: x["per"]["args"][0]):
+        amount, holding = held(r, x, "row")
+        some = " && ".join([holding] * bool(holding) + [f"{amount} != 0"] * (not isinstance(x["amount"], str)))
+        back = f"let _ = {x['per']['target']['P']}.add_{x['of']['name']}(row.{x['per']['name']}, {amount})?"
+        released += f"    if {some} {{ {back} }}\n" if some else f"    {back}\n"
     tx = {f"tx_{op}": f"        {op}_{r['name']}({args})?\n" if single else fill(TX, call=f"{op}_{r['name']}({args})") for op, args, single in (
         ("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?", whole_create), ("update", "id, input", alone_update), ("delete", "id", alone_delete))}
     if alone_create and not whole_create:
@@ -2312,8 +2454,8 @@ def resource_file(r, needs, roles=(), own_sql=False):
         RESOURCE, P=r["P"], S=r["S"], name=r["name"], table=r["table"], arg="input" if checks else "_input", checks=checks,
         action_routes="".join(a[0] for a in acts), action_handlers="".join(a[1] for a in acts),
         pure=pure, before_create=when(r, "before_create", "input"), computed=computes,
-        update=fill(UPDATE_ONLY if alone_update else UPDATE, before=before_update, old=lock_name(frozen, before_update, settle["settle_old"]), **write),
-        delete=fill(DELETE_ONLY if alone_delete else DELETE, before=when(r, "before_delete", "old"), **write),
+        update=fill(UPDATE_ONLY if alone_update else UPDATE, before=before_update, **{**write, **(update_settle := settle_after(r, "before_update", settle))}, old=lock_name(frozen, before_update, update_settle["settle_old"])),
+        delete=fill(DELETE_ONLY if alone_delete else DELETE, before=when(r, "before_delete", "old"), gone="let row = " * bool(released), released=released + "    row\n" * bool(released), **write),
         inputs="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in inputs), **settle,
         # A saved answer from before a start= field existed decodes with the value that its row got.
         fields="".join(f"    {f['name']}: {blood_type(r, f)}{' = ' + literal(r, f, f['start']) if 'start' in f else ''},\n" for f in fields),
@@ -2329,7 +2471,7 @@ def resource_file(r, needs, roles=(), own_sql=False):
         key_source='@http.headers(key: "Idempotency-Key")' if needs_key(r) else "@http.request(req)",
         key_param="key: str" if needs_key(r) else "req: http.Request", once=once, needs=needs, own_refs=own_refs,
         cols=", ".join(["id"] + [select(f) for f in columns(r)]), token=token, **stored, **allowed, **tx
-    ) + helpers(r, needs, params, predicates, settle) + settle_file(r) + "".join(a[2] for a in acts)
+    ) + helpers(r, needs, params, predicates, settle) + settle_file(r) + "".join(f.get("rule", "") for f in fields) + "".join(a[2] for a in acts)
 
 
 def input_file(r, queried):
@@ -2391,6 +2533,21 @@ def parents(r):
         if f["type"] == "ref" and f["required"]:
             out += [p for p in parents(f["target"]) + [f["target"]] if p not in out]
     return out
+
+
+PLENTY = 10**12
+
+
+def plenty(p, among):
+    """Values of the numbers that these tables reserve from p, so that a sample always finds enough. A check may ask for more in another field."""
+    room = {}
+    for of in [x["of"] for r in among for x in r["reserves"] if x["per"]["target"] is p]:
+        tops = [big for big, _, _ in p["checks"]] if any(small is of for _, small, _ in p["checks"]) else []
+        room[of["name"]] = min([PLENTY, of.get("max", PLENTY)] + [f["max"] - len(p["checks"]) for f in tops if "max" in f])
+    for big, small, strict in p["checks"] * len(p["checks"]):
+        if small["name"] in room:
+            room[big["name"]] = max(room.get(big["name"], 0), room[small["name"]] + strict)
+    return room
 
 
 def filter_tests(r, f, strict, get):
@@ -2685,14 +2842,16 @@ def section(name, layers, lines):
 def test_section(r, roles, layers, strict):
     path = r["path"]
     lines = [new_user("me", roles[0])] if roles else []
-    lines += [f'let made_{p["name"]} = http.call_req(http.TestReq.post("{p["path"]}"){sign_in(p, "post", roles)}{keyed("same-key")}.json({sample_call(p)})).json<{p["P"]}>()?'
-              for p in parents(r)]
-
-    # Room for the rules: a stock that a new row takes from, a capacity above what is taken.
     for p in parents(r):
+        lines.append(f'let made_{p["name"]} = http.call_req(http.TestReq.post("{p["path"]}"){sign_in(p, "post", roles)}{keyed("same-key")}.json({sample_call(p)})).json<{p["P"]}>()?')
+        # Room for the rules: a stock that a new row takes from, a capacity above what is taken.
         checked = [f for big, small, _ in p["checks"] for f in (big, small)]
         room = {f["name"]: min(100 if "start" in f else 1000, f.get("max", 1000)) for f in p["fields"]
                 if f["type"] == "int" and not f["unique"] and not f["computed"] and f not in checked and ("min" in f if "start" in f else f["required"])}
+        enough = plenty(p, parents(r) + [r])
+        # With less than that the many rows of these tests may run out.
+        strict = strict and all(n >= PLENTY for n in enough.values())
+        room.update(enough)
         if room:
             lines.append(f'let _ = sql"UPDATE {p["table"]} SET {", ".join(f"{name} = {n}" for name, n in room.items())} WHERE id = ${{made_{p["name"]}.id}}".exec()?')
 
@@ -3152,7 +3311,8 @@ def world_row(r, roles):
             return f"{name}: if x.{name} != {empty} {{ x.{name}{'.clone()' * (f['type'] == 'str')} }} else {{ {new} }}"
         if f in parent:
             by = f"by: scene_actor(by, \"{','.join(target['access']['create'] or roles)}\")" if roles and target["owner"] else "by: x.by.clone()" * r["hook"]
-            return f"{name}: if x.{name} != 0 {{ x.{name} }} else {{ Test{target['P']} {{ {by} }}.made().id }}"
+            room = ", ".join([f"{k}: {f'.Some({n})' if not field_of(target, k)['required'] else n}" for k, n in plenty(target, [r]).items() if not field_of(target, k)['computed']] + [by] * bool(by))
+            return f"{name}: if x.{name} != 0 {{ x.{name} }} else {{ Test{target['P']} {{ {room} }}.made().id }}"
         return copy(f, "x")
 
     actor = ""
@@ -3160,9 +3320,16 @@ def world_row(r, roles):
         actor = "    let by = x.by\n" + "".join(
             f'    if by == 0 && x.{f["name"]} != 0 {{ by = (try sql"SELECT owner_id FROM {f["target"]["table"]} WHERE id = ${{x.{f["name"]}}}".scalar<i64>()).ok() ?? 0 }}\n' for f in parent if f["target"]["owner"])
         actor += f"    if x.by == 0 {{ by = scene_actor(by, \"{','.join(r['access']['create'] or roles)}\") }}\n"
+    def moved(sign, x):
+        amount = x["amount"] if isinstance(x["amount"], str) else "o." + x["amount"]["name"]
+        until = f" AND (o.{x['until'][0]['name']} IN ({', '.join(sql_value(x['until'][0], v) for v in x['until'][1])})) IS NOT TRUE" if x["until"] else ""
+        return (f'    assert (try sql"UPDATE {x["per"]["args"][0]} p SET {x["of"]["name"]} = p.{x["of"]["name"]} {sign} {amount} FROM {r["table"]} o WHERE o.id = $id AND p.id = o.{x["per"]["name"]}{until}".exec()).is_ok()\n')
+
+    # A field that the test sets past the API may change what the row reserves.
+    shifted = [x for x in r["reserves"] if x["amount"] in hidden or x["until"] and x["until"][0] in hidden]
     out = fill(WORLD_ROW, name=r["name"], P=r["P"], table=r["table"], fields="".join(f"    {x},\n" for x in [field(f) for f in sent + hidden] + ["by: i64 = 0"] * bool(roles) + ["by: Vec<(str, str)> = []"] * r["hook"]),
                path=r["path"], actor=actor, user=", user: by" * bool(roles) + ", headers: x.by.clone()" * r["hook"], parents=" A parent left at 0 is made too." * bool(parent), input=", ".join(map(value, sent)), same=", ".join(copy(f, "row") for f in sent),
-               hidden="".join(f'    if x.{f["name"]} != {literal(r, f, f["start"])} {{ assert (try sql"UPDATE {r["table"]} SET {f["name"]} = ${{sql.bind(x.{f["name"]})}} WHERE id = $id".exec()).is_ok() }}\n' for f in hidden),
+               hidden="".join(moved("+", x) for x in shifted) + "".join(f'    if x.{f["name"]} != {literal(r, f, f["start"])} {{ assert (try sql"UPDATE {r["table"]} SET {f["name"]} = ${{sql.bind(x.{f["name"]})}} WHERE id = $id".exec()).is_ok() }}\n' for f in hidden) + "".join(moved("-", x) for x in shifted),
                reader=who("read", owner), updater=who("update", owner), deleter=who("delete", owner))
     for a in r["actions"]:
         out += fill(WORLD_ACTION, P=r["P"], path=r["path"], action=a["action"], input=f", input: {a['P']}" if a["fields"] else f", _input: {a['P']} = {a['P']} {{}}",
@@ -3369,6 +3536,71 @@ fn list(id: i64, req: http.Request, q: VisitPage) -> VisitList {
     # add_<field> for every required number, so a rule never needs start= to move one safely.
     numbers = run("resource item items\n  qty int required\n  spare int\n  name str required\n")["gen/items.blood"]
     assert ".add_qty(" in numbers and ".add_spare(" not in numbers and ".add_name(" not in numbers
+    # A reserve and a formula: what is generated, then what must be refused, and why.
+    stocked = """namespace app.model
+@derive(Table)
+pub struct Product { name: str, price_cents: i64, @Table(min: 0) stock: i64 = 0, @Table(min: 0) kept: i64 = 0, free: i64 = 0, spare: Option<i64>, @Table(unique: true, min: 0) code: i64, @Table(computed: true, min: 0) sum: i64 }
+@derive(Table)
+pub struct Shelf { @Table(min: 0) stock: i64 = 0, a: i64 }
+@derive(Table) @Table(reserve: "quantity from product.stock until status=cancelled,lost")
+pub struct Order {
+    product: Product, other: Option<Product>, @Table(min: 1) quantity: i64, delta: i64, maybe: Option<i64>, note: str, @Table(min: 0) extra: i64 = 0,
+    @Table(formula: "product.price_cents * quantity") total_cents: i64,
+    status: OrderStatus = .Open,
+}
+pub enum OrderStatus { Open, Cancelled, Lost }
+"""
+    by_hand = "pub fn Product.compute_sum(input: NewProduct) -> i64 { 1 }\n"
+    generated = lambda model, more="": run(None, {"model.blood": model, "a.blood": by_hand + more})
+    orders = generated(stocked)["gen/orders.blood"]
+    assert "let _ = Product.add_stock(id, by_stock)?" in orders and "product_row.price_cents.checked_mul(input.quantity) ?? fail Refused.Invalid" in orders and "row.quantity != 0 { let _ = Product.add_stock(row.product_id, row.quantity)? }" in body(orders, "delete_order")
+    assert generated(stocked)["vein.lock"] == generated(stocked.replace(' @Table(reserve: "quantity from product.stock until status=cancelled,lost")', "").replace('formula: "product.price_cents * quantity"', "computed: true"), "pub fn Order.compute_total_cents(input: NewOrder) -> i64 { 1 }\n")["vein.lock"], "a reserve or a formula changed the schema"
+    assert "Order.save(row)?" in orders and "TestProduct { stock: 1000000000000 }" in generated(stocked)["gen/world_tests.blood"] and "SET stock = 1000000000000, kept = 100 " in generated(stocked)["gen/app_tests.blood"]
+    pure = generated(stocked.replace("product.price_cents * quantity", "2 * (quantity - 1) + delta"))["gen/orders.blood"]
+    assert "pure_compute_total_cents_order(input)?" in pure and "((2i64.checked_mul((input.quantity.checked_sub(1i64) ?? fail" in pure
+    assert "input.class.checked_add(input.quantity)" in generated(stocked.replace("delta", "class").replace("product.price_cents * quantity", "class + quantity"))["gen/orders.blood"], "a word of python"
+    # Read twice, fetched once. A rule that may write the row itself makes the write look at it again.
+    assert generated(stocked.replace("* quantity\"", "* quantity + product.stock\""))["gen/orders.blood"].count("let product_row = ") == 1
+    assert "settle_order(.Some(old), " in body(orders, "update_order") and "settle_order(.Some(lock_order(id)?), " in body(generated(stocked, "pub fn Order.before_update(old: Order, input: NewOrder) needs { sql.Db } {}\n")["gen/orders.blood"], "update_order")
+    # The limit on the parent of the reserve locks that parent too, so it waits for its turn in the same loop.
+    limited = generated(stocked.replace("(reserve:", '(limit: "5 per product", reserve:'))["gen/orders.blood"].split("fn settle_order(")[1]
+    assert limited.index("for id in parents") < limited.index("Product.add_stock") < limited.index("if id == row.product_id {") < limited.index("SELECT count(*)")
+    # Whoever writes a row of an owner, however far away, needs to know who calls.
+    owned = parse("resource a aas owner\n  x int\n  n int start=0 min=0\nresource b bs\n  a_id ref(a) required\n  n int start=0 min=0\n  reserve 1 from a_id.n\nresource c cs\n  b_id ref(b) required\n  reserve 1 from b_id.n\nresource d ds\n  b_id ref(b) required\n", hook=True)[0]
+    # Two tables that take from the same parents lock them in one order, whatever their models say.
+    order = lambda *of: parse("resource a aas\n  x int\n  n int start=0 min=0\nresource b bs\n  x int\n  n int start=0 min=0\nresource c cs\n  a_id ref(a) required\n  b_id ref(b) required\n" + "".join(f"  reserve 1 from {x}_id.n\n" for x in of), hook=True)[0][2]
+    assert settle_file(order("a", "b")) == settle_file(order("b", "a")) and settle_file(order("a", "b")).index("A.add_n") < settle_file(order("a", "b")).index("B.add_n")
+    assert [knows_caller(x) for x in owned] == [True, True, True, False] and "needs { sql.Db, Caller }" in settle_file(owned[2])
+    assert not refused("resource item items\n  reserve int required\n"), "a field named reserve"
+    reserve, formula = "quantity from product.stock until status=cancelled,lost", "product.price_cents * quantity"
+    for before, after, why in ((reserve, "quantity of product.stock", "a reserve is:"), (reserve, "quantity from product", "a reserve is:"), (reserve, "quantity from product.stock while status=open", "a reserve is:"),
+                               (reserve, "quantity from note.stock", "note is not one"), (reserve, "quantity from other.stock", "other_id is not one, or is Option"), (reserve, "quantity from shelf.stock", "no field 'shelf'"), (reserve, "quantity from product.nope", "no field 'nope'"),
+                               (reserve, "quantity from product.name", "Product.name is another type"), (reserve, "quantity from product.spare", "is another type, Option"), (reserve, "quantity from product.code", "unique or computed"), (reserve, "quantity from product.sum", "unique or computed"),
+                               (reserve, "quantity from product.free", "Product.free has no min"), ("stock: i64 = 0, @Table(min: 0) kept", "stock: i64, @Table(min: 0) kept", "a PUT of Product would write over what is left of stock"), (reserve, "0 from product.stock", "a whole number of 1 or more"), (reserve, "-1 from product.stock", "a whole number of 1 or more"), (reserve, "1.5 from product.stock", "a whole number of 1 or more"),
+                               (reserve, "maybe from product.stock", "maybe is not one"), (reserve, "note from product.stock", "note is not one"), (reserve, "delta from product.stock", "a negative delta would add"), (reserve, "quantity from product.stock until status=gone", "bad condition"),
+                               (reserve, "quantity from product.stock; 1 from product.stock", "one table reserves Product.stock once"), ("other: Option<Product>", "other: Shelf", None), (reserve, "quantity from product.stock; 1 from product.kept", None), (reserve, "extra from product.stock", None), (reserve, "3 from product.stock", None),
+                               (formula, "product.price_cents / quantity", "does not divide"), (formula, "quantity // 2", "does not divide"), (formula, "quantity % 2", "does not divide"), (formula, "product.spare + 1", "Product.spare is not one"), (formula, "maybe + 1", "Order.maybe is not one"), (formula, "other.price_cents", "other is not one of Order, or is Option"),
+                               (formula, "extra + 1", "extra has a starting value or is computed"), (formula, "total_cents + 1", "total_cents has a starting value or is computed"), (formula, "note + 1", "Order.note is not one"), (formula, "product.name * 2", "Product.name is not one"), (formula, "shelf.a * 2", "shelf is not one of Order"),
+                               (formula, "nope + 1", "no field 'nope'"), (formula, "quantity ** 2", "a formula is:"), (formula, "-quantity", "a formula is:"), (formula, "quantity * 1.5", "a formula is:"), (formula, "quantity + 9223372036854775808", "does not fit"), (formula, "quantity quantity", "bad formula"), (formula, "quantity +", "bad formula"),
+                               (formula, "quantity # 1", "a formula is:"), (formula, "", "a formula is:"), (formula, "product.sum + product.stock", None), ("total_cents: i64", "total_cents: Option<i64>", "a formula gives an i64"), ("total_cents: i64", "total: str", "a formula gives an i64"), ("total_cents: i64", "total_cents: i64 = 1", "cannot be unique or computed")):
+        assert before in stocked
+        try:
+            generated(stocked.replace(before, after))
+        except SpecError as e:
+            assert why and why in str(e) and re.match(r"model\.blood:\d+: ", str(e)), f"{after}: {e}"
+        else:
+            assert why is None, f"accepted: {after}"
+    twice = stocked.replace("other: Option<Product>", "second: Product")
+    assert not refused(None, {"model.blood": twice, "a.blood": by_hand}) and refused(None, {"model.blood": twice.replace(reserve, "1 from product.stock; 1 from second.kept"), "a.blood": by_hand}) and refused(None, {"model.blood": twice.replace("(reserve:", '(limit: "5 per second", reserve:'), "a.blood": by_hand}), "two references to one table"
+    try:
+        generated(stocked, "pub fn Order.compute_total_cents(input: NewOrder) -> i64 { 1 }\n")
+    except SpecError as e:
+        assert str(e).startswith("a.blood:2: total_cents has a formula in the model: delete this rule"), e
+    else:
+        raise AssertionError("accepted a rule beside a formula")
+    # What a model without reserve needed: left in place, it would take twice. The same call in another function, or of another field, is fine.
+    by_rule = "pub fn Order.before_create(input: NewOrder) needs { sql.Db } fails { Refused } {\n    let _ = Product.add_%s(input.product_id, -input.quantity)?\n}\nfn other() needs { sql.Db } fails { Refused } { let _ = Product.add_stock(1, 1)? }\n"
+    assert not refused(None, {"model.blood": stocked, "a.blood": by_hand + by_rule % "kept"}) and refused(None, {"model.blood": stocked, "a.blood": by_hand + by_rule % "stock"}), "a rule beside a reserve"
     # Fewer trips to the database, only where nothing else must happen in between.
     whole = lambda files, table: "WITH vein_made" in body(files[f"gen/{table}.blood"], f"once_{table[:-1]}")
     keyed = "resource item items key\n  size int required\n  total int required start=0\n"

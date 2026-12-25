@@ -43,3 +43,15 @@ test "a limit holds when requests come together" {
         assert TestBooking { customer_id: c.id }.call().times(8) == "1x201 7x409"
     }
 }
+
+test "rules written by hand compute and take stock" {
+    provide { Fresh } {
+        let lot = TestLot { price_cents: 30, stock: 5 }.made()
+        assert TestSale { lot_id: lot.id, quantity: 2 }.call().times(8) == "2x201 6x409" && lot.now().stock == 1
+        let sale = Sale.all()[0].clone()
+        assert sale.total_cents == 60
+        assert Sale { quantity: 3, ..sale.clone() }.http_put().status() == 200 && sale.now().total_cents == 90 && lot.now().stock == 0
+        assert Sale { quantity: 4, ..sale.now() }.http_put().status() == 409 && lot.now().stock == 0
+        assert sale.http_delete().status() == 200 && lot.now().stock == 3
+    }
+}

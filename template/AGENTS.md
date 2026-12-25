@@ -52,12 +52,13 @@ namespace app.model
 pub enum OrderStatus { Open, Paid, Cancelled }
 
 @derive(Table)
-@Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled", limit: "10 per owner where status=open")
+@Table(owner: true, read: "any", write: "any", freeze: "status=paid,cancelled", limit: "10 per owner where status=open",
+    reserve: "quantity from product.stock until status=cancelled")
 pub struct Order {
     @Table(filter: true) product: Product,  // a reference: product_id in JSON and in rules
     @Table(min: 1, max: 100) quantity: i64,
     note: Option<str>,                      // may be null or absent
-    @Table(computed: true) total_cents: i64,
+    @Table(formula: "product.price_cents * quantity") total_cents: i64,
     @Table(filter: true) status: OrderStatus = .Open,
 }
 
@@ -71,12 +72,14 @@ pub struct CancelOrder {
 ```
 
 - Types: `str` (at most 200 bytes unless `max`), `i64`, `bool`, `Date`, `Timestamp`, an enum named table plus field (`OrderStatus`), another table. `id`, `created_at` and `updated_at` are automatic.
-- On a field: `unique`, `filter` (adds `?status=open` to the list), `computed`, `min`, `max`. A field with a starting value or `computed` is ignored when a client sends it.
+- On a field: `unique`, `filter` (adds `?status=open` to the list), `computed`, `formula`, `min`, `max`. A field with a starting value, `computed` or `formula` is ignored when a client sends it.
+- `formula: "product.price_cents * quantity"`: computed on create and PUT from the `i64` that the client sends and those of a reference, with `+ - * ( )`; overflow answers 422. Anything else, such as a division: `computed: true` and its rule.
 - On a table: `read`, `create`, `update`, `delete`, `write` (the last three) take roles or `any`. `owner: true`: only the user who created a row sees it. `auth: true`: one shared key instead of users. `table: "people"`: another plural. `path: "/v1/price-lists"`: another path than `/<table>`.
 - A POST to a table with money needs an `Idempotency-Key`, so that a retry cannot count twice. `key: false` drops that (a catalog with prices), `key: true` asks for it anywhere.
 - `freeze: "status=paid"`: PUT, DELETE and actions that do not change `status` answer 409.
 - `limit: "10 per product where status=open"`: the 11th answers 409, also under simultaneous requests.
-- `check: "ends_on > starts_on; beds >= 1"`: 422. Two limits, checks or freezes go in one string, with `;`.
+- `reserve: "quantity from product.stock until status=cancelled"`: a row takes its `quantity` (or a number, `1 from session.seats`) and gives it back on that state, PUT or DELETE. Below the `min` of `stock` answers 409, also under simultaneous requests. Write no rule for it. `stock` has a starting value, so that no PUT writes over what is left: an action adds to it. Added to a table with rows, it gives back for those too: if no rule took it before, correct the stock once.
+- `check: "ends_on > starts_on; beds >= 1"`: 422. Two limits, checks, freezes or reserves go in one string, with `;`.
 - An action is named verb plus table. `change` moves an enum and refuses other states with 409; without it, write its rule.
 
 ## Rules
@@ -87,26 +90,8 @@ vein calls a rule because of its name. Write only those you need, in any file wi
 ```blood orders/rules.blood
 namespace app
 
-pub fn Order.compute_total_cents(input: NewOrder) -> i64 needs { sql.Db } fails { Refused } {
-    Product.find(input.product_id)?.price_cents.checked_mul(input.quantity) ?? fail Refused.Invalid
-}
-
-pub fn Order.before_create(input: NewOrder) needs { sql.Db } fails { Refused } {
-    let _ = Product.add_stock(input.product_id, -input.quantity)?   // 409 below min
-}
-
-pub fn Order.before_update(old: Order, input: NewOrder) needs { sql.Db } fails { Refused } {
-    let _ = Product.add_stock(old.product_id, old.quantity)?
-    let _ = Product.add_stock(input.product_id, -input.quantity)?
-}
-
-pub fn Order.before_delete(old: Order) needs { sql.Db } fails { Refused } {
-    let _ = Product.add_stock(old.product_id, old.quantity)?
-}
-
-pub fn Order.before_cancel(old: Order, input: CancelOrder) needs { sql.Db } fails { Refused } {
+pub fn Order.before_cancel(_old: Order, input: CancelOrder) fails { Refused } {
     if input.reason.trim().is_empty() { fail Refused.Invalid }
-    let _ = Product.add_stock(old.product_id, old.quantity)?
 }
 ```
 
@@ -114,7 +99,7 @@ pub fn Order.before_cancel(old: Order, input: CancelOrder) needs { sql.Db } fail
 namespace app
 
 pub fn Product.before_restock(old: Product, input: RestockProduct) needs { sql.Db } fails { Refused } {
-    let _ = Product.add_stock(old.id, input.amount)?
+    let _ = Product.add_stock(old.id, input.amount)?   // 409 outside min and max
 }
 ```
 
