@@ -2,12 +2,17 @@
 
 A REST API in Blood (pre-alpha). You write tables, business rules and what must happen. vein generates the rest: SQL, migrations, routes, validation, users, transactions and their tests.
 
+One folder per subject of the business, with everything of it inside: a new subject is a new folder. Write only the files you need.
+
 | You write | Holds |
 |---|---|
-| `model.blood` | tables, actions, roles, the checked inputs of your own routes |
-| `rules/<table>.blood` | business rules, only the ones you need |
-| `scenarios_tests.blood` | what must happen, over the real API and PostgreSQL |
-| your own routes, `migrations/*.sql`, `authenticate` | only what tables and rules cannot say: [llms/api.md](llms/api.md), By hand |
+| `orders/model.blood` | its tables, their actions, the checked inputs of its own routes |
+| `orders/rules.blood` | its business rules |
+| `orders/orders_tests.blood` | what must happen, over the real API and PostgreSQL |
+| `auth/model.blood` | the roles of the users |
+
+Only for what tables and rules cannot say ([llms/api.md](llms/api.md), By hand): `orders/routes.blood`, your own routes; `auth/authenticate.blood`, who calls; `providers/<name>.blood`, the calls to one outside service; `jobs/<name>.blood`, work that cron runs; `migrations/*.sql`, SQL of yours.
+vein reads every folder and no name of a folder changes the API. An app that keeps `model.blood`, `rules/` and `scenarios_tests.blood` in its root works the same: follow the layout you find.
 
 Login, API keys, e-mail, webhooks, rate limits, audit and the like are ready parts that one line switches on: [llms/modules.md](llms/modules.md). Look there before you write one.
 
@@ -16,12 +21,16 @@ Run `vein check` after each change: it generates, typechecks, sends every reques
 
 Read when you need it: [llms/api.md](llms/api.md) (HTTP answers, users, migrations, running), [llms/blood/](llms/blood) (the language, from the installed compiler: `effects.md`, `std.md`, `traps.md`, `ownership.md`, `concurrency.md`...). Never guess Blood syntax.
 
-## model.blood
+## The model
 
-```blood model.blood
+```blood auth/model.blood
 namespace app.model
 
 pub enum UserRole { Clerk, Manager }        // optional: without it there are no users
+```
+
+```blood products/model.blood
+namespace app.model
 
 @derive(Table) @Table(read: "any", write: "manager", key: false)
 pub struct Product {
@@ -34,6 +43,10 @@ pub struct Product {
 pub struct RestockProduct {
     @Action(min: 1) amount: i64,
 }
+```
+
+```blood orders/model.blood
+namespace app.model
 
 pub enum OrderStatus { Open, Paid, Cancelled }
 
@@ -70,7 +83,7 @@ pub struct CancelOrder {
 vein calls a rule because of its name. Write only those you need, in any file with `namespace app`:
 `Order.before_create(input)`, `before_update(old, input)`, `before_delete(old)`, `before_<action>(old)` or `(old, input)`, and one `compute_<field>(input)` per computed field.
 
-```blood rules/order.blood
+```blood orders/rules.blood
 namespace app
 
 pub fn Order.compute_total_cents(input: NewOrder) -> i64 needs { sql.Db } fails { Refused } {
@@ -94,6 +107,10 @@ pub fn Order.before_cancel(old: Order, input: CancelOrder) needs { sql.Db } fail
     if input.reason.trim().is_empty() { fail Refused.Invalid }
     let _ = Product.add_stock(old.product_id, old.quantity)?
 }
+```
+
+```blood products/rules.blood
+namespace app
 
 pub fn Product.before_restock(old: Product, input: RestockProduct) needs { sql.Db } fails { Refused } {
     let _ = Product.add_stock(old.id, input.amount)?
@@ -120,7 +137,7 @@ pub fn Product.before_restock(old: Product, input: RestockProduct) needs { sql.D
 
 ## Scenarios
 
-```blood scenarios_tests.blood
+```blood orders/orders_tests.blood
 namespace app
 
 test "a cancel gives the stock back" {

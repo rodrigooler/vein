@@ -1,4 +1,4 @@
-// The tables of the app. "vein check" reads this file. Syntax: AGENTS.md.
+// An example of a subject: name the folder after yours. Next to this file go rules.blood and customers_tests.blood. Syntax: AGENTS.md.
 namespace app.model
 
 // @derive(Table)

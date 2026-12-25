@@ -28,7 +28,7 @@ one_line() { [ "$(echo "$out" | wc -l)" -eq 1 ] || bad "$1: more than one line";
 cd "$tmp" && want 1 "no package.blood here" "$vein" check
 "$vein" new "$tmp/app" >/dev/null || exit 1
 cd "$tmp/app" || exit 1
-want 1 "no table yet: write a struct with @derive(Table) in model.blood" "$vein" check
+want 1 "no table yet: write a struct with @derive(Table) in <subject>/model.blood" "$vein" check
 one_line "a new app"
 
 cat >model.blood <<'EOF'
@@ -154,7 +154,7 @@ unset MIGRATE
 cp "$root/tests/tenants/migrations/002_verifications.sql" migrations/
 
 # The server of an app with ready parts does not start when a secret is missing or published; no database is reached.
-"$vein" new "$tmp/parts" >/dev/null && cd "$tmp/parts" && rm model.blood
+"$vein" new "$tmp/parts" >/dev/null && cd "$tmp/parts" && rm -r customers
 printf 'namespace app\n//@use fields turnstile\n' >parts.blood
 "$vein" >/dev/null || bad "vein: ready parts"
 boot() { ( export DATABASE_URL=postgres://127.0.0.1:1/vein_nowhere "$@"; serve 8080 ); }
@@ -198,7 +198,7 @@ breaks rules/verifications.blood 's/SharedLinksPublic/SharedLinksOpen/' "write o
 breaks model.blood 's/key: true/auth: true/' "authenticate already guards every table: drop auth"
 
 # Routes and SQL of the app's own, and no model.blood.
-"$vein" new "$tmp/bare" >/dev/null && cd "$tmp/bare" && rm model.blood && mkdir migrations
+"$vein" new "$tmp/bare" >/dev/null && cd "$tmp/bare" && rm -r customers && mkdir migrations
 echo "CREATE TABLE idempotency_keys (id BIGINT); INSERT INTO idempotency_keys VALUES (7);" >migrations/1.sql
 cat >hello.blood <<'EOF'
 namespace app
@@ -390,7 +390,7 @@ printf 'namespace app\n\npub fn Thing.before_take(_old: Thing) {\n}\n' >rules/th
 want 0 "vein check: ok" "$vein" check
 
 # The examples of AGENTS.md are one app that passes.
-"$vein" new "$tmp/guide" >/dev/null && cd "$tmp/guide" && mkdir rules
+"$vein" new "$tmp/guide" >/dev/null && cd "$tmp/guide" && mkdir auth products orders
 awk '/^```blood /{f=$2; printf "" >f; next} /^```/{f=""} f{print >f}' AGENTS.md
 want 0 "vein check: ok (3 scenarios over HTTP" "$vein" check
 
