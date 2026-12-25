@@ -178,14 +178,6 @@ fn tokens(s: [u8]) -> Vec<Token> fails { Broken } {
     out
 }
 
-fn same_bytes(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
 /// The same tokens, and a new line before the same ones: Blood ends a statement with the line.
 fn same_tokens(a: [u8], b: [u8]) -> bool fails { Broken } {
     let x = tokens(a)?
@@ -194,13 +186,13 @@ fn same_tokens(a: [u8], b: [u8]) -> bool fails { Broken } {
     for i in 0u64..x.len() {
         let p = x[i]
         let q = y[i]
-        if p.first_in_line != q.first_in_line || !same_bytes(a[p.start..p.end], b[q.start..q.end]) { return false }
+        if p.first_in_line != q.first_in_line || a[p.start..p.end] != b[q.start..q.end] { return false }
     }
     true
 }
 
 fn word_is(s: [u8], t: Token, word: str) -> bool {
-    t.kind == .Word && same_bytes(s[t.start..t.end], std.bytes.of_str(word))
+    t.kind == .Word && s[t.start..t.end] == std.bytes.of_str(word)
 }
 
 /// Does the line that starts with this token go on with the statement before it?
@@ -210,6 +202,8 @@ fn goes_on(s: [u8], t: Token) -> bool {
     // ".map" goes on with a call chain; ".Some" starts a match arm.
     (c == '.' && next >= 'a' && next <= 'z') || (c == '&' && next == '&') || (c == '|' && (next == '|' || next == ' ')) ||
         (c == '?' && next == '?') || (c == '+' && next != '=') || (c == '-' && next == '>') ||
+        // With the space: "*p = 1" and "-1" start a statement of their own.
+        ((c == '-' || c == '*' || c == '/' || c == '%') && next == ' ') ||
         ((c == '=' || c == '!' || c == '<' || c == '>') && next == '=') ||
         word_is(s, t, "is") || word_is(s, t, "catch") || word_is(s, t, "else") || clause(s, t)
 }
@@ -282,6 +276,7 @@ fn formatted(s: [u8]) -> std.bytes.Bytes fails { Broken } {
             for _ in 0u64..level { out.push_str("    ") }
         }
         blank = false
+        // The lowest that this line goes: "}.map { y =>" opens a bracket too.
         let depth = open.len()
         // Trailing spaces are part of a string that goes over the line.
         let string_goes_on = next > 0 && all[next - 1].end > end
@@ -300,10 +295,12 @@ fn formatted(s: [u8]) -> std.bytes.Bytes fails { Broken } {
                 } else if c == ')' || c == ']' || c == '}' {
                     if open.is_empty() { fail Broken { line: line_of(s, t.start) } }
                     let _ = open.pop() ?? 0
+                    if open.len() < depth { depth = open.len() }
                 }
             }
         }
-        opened = open.len() > depth
+        // A line that is only a comment leaves the line before as the last one.
+        if inside || byte_at(s, from) != '/' || byte_at(s, from + 1) != '/' { opened = open.len() > depth }
         let kept_from = if inside { start } else { from }
         let kept_to = if string_goes_on { end } else { to }
         if kept_to > kept_from { out.push_bytes(s[kept_from..kept_to]) }
@@ -318,13 +315,13 @@ fn formatted(s: [u8]) -> std.bytes.Bytes fails { Broken } {
 fn format_file(path: str, check: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Broken, std.sys.IoError } {
     let source = std.sys.Fs.read(path)?
     let made = formatted(source)?
-    if same_bytes(source, made.view_of()) { return true }
+    if source == made.view_of() { return true }
     if !same_tokens(source, made.view_of())? { fail Broken { line: 0 } }
     if check {
         std.sys.Stdio.eprintln("$path: not formatted")
     } else {
         // Renamed over the file, so a killed run leaves the old one or the new one.
-        let tmp = "$path.fmt"
+        let tmp = "$path.veinfmt-tmp"
         std.sys.Fs.write(tmp, std.bytes.Bytes.into_vec(move made))?
         std.sys.Fs.rename(tmp, path)?
         std.sys.Stdio.eprintln("vein fmt: wrote $path")

@@ -4532,14 +4532,14 @@ def kill_group(group, reap=lambda: None):
             time.sleep(0.05)
 
 
-def start(command, env=None, keep=()):
-    return subprocess.Popen(command, cwd=ROOT, env=env, pass_fds=keep, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+def start(command, env=None, keep=(), cwd=None):
+    return subprocess.Popen(command, cwd=cwd or ROOT, env=env, pass_fds=keep, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace", start_new_session=True)
 
 
-def run(command, env=None):
+def run(command, env=None, cwd=None):
     """-> (exit code, output). Nothing of the command survives this call."""
-    process = start(command, env)
+    process = start(command, env, cwd=cwd)
     try:
         output = process.communicate()[0]
     finally:
@@ -4649,8 +4649,8 @@ def lint_findings(output, files):
             continue
         if not re.search(r"\.blood:\d+", where):
             # A finding about a whole definition names it, not its line.
-            short = where.removeprefix("app.").removeprefix("model.")
-            word = rf'^[ \t]*(?:pub |priv )?(?:(?:linear )?(?:fn|struct|enum|const|type|layer|service|bundle|trait) {re.escape(short)}\b|test "{re.escape(short)}")'
+            short = where.rsplit(".", 1)[-1]
+            word = rf'^[ \t]*(?:@[\w.]+(?:\([^\n]*?\))?[ \t]+)*(?:pub |priv )?(?:(?:linear |shareable )?(?:fn|struct|enum|const|type|layer|service|bundle|trait) {re.escape(short)}\b|test "{re.escape(short)}")'
             for path in files:
                 text = (ROOT / path).read_text("utf-8-sig")
                 if at := re.search(word, text, re.M):
@@ -4664,6 +4664,10 @@ def lint(fix=False):
     """"blood lint" of the files that the app wrote. It never fails a check: its advice is often about taste."""
     files = app_sources()
     code, output = run([BLOOD, "lint", *(["--fix"] if fix else []), *files])
+    # A warning alone makes lint exit with 1: it did not run only if it reported nothing.
+    broken = code and " lint[" not in output
+    if broken:
+        print(f"vein check: blood lint did not run\n{output[-1000:]}", file=sys.stderr)
     if fix:
         for line in output.split("\n"):
             if line.startswith("committed: "):
@@ -4671,44 +4675,47 @@ def lint(fix=False):
     elif found := lint_findings(output, files):
         print(f'vein check: {len(found)} lint finding{"s" * (len(found) != 1)}, none fails the check ("vein check --fix" applies the ones Blood can fix)')
         print("\n".join(found))
-    elif code:
-        print(f"vein check: blood lint did not run\n{output[-1000:]}", file=sys.stderr)
 
 
-@contextlib.contextmanager
 def formatter():
     """The binary of fmt/*.blood, built once for each source and compiler."""
     sources = [FRAMEWORK / "fmt" / name for name in ("package.blood", "main.blood")]
-    key = hashlib.sha256(run_in(FRAMEWORK, [BLOOD, "--version"])[1].encode() + b"".join(p.read_bytes() for p in sources)).hexdigest()[:16]
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vein"
+    key = hashlib.sha256(run([BLOOD, "--version"], cwd=FRAMEWORK)[1].encode() + b"".join(p.read_bytes() for p in sources)).hexdigest()[:16]
+    # A relative XDG_CACHE_HOME is not valid: it would put the binary inside the app.
+    home = Path(os.environ.get("XDG_CACHE_HOME") or "")
+    cache = (home if home.is_absolute() else Path.home() / ".cache") / "vein"
     binary = cache / f"fmt-{key}"
     if not binary.exists():
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache) as build:
             for source in sources:
                 shutil.copy(source, build)
-            code, output = run_in(build, [BLOOD, "build", "veinfmt.main", "-o", "fmt"])
+            code, output = run([BLOOD, "build", "veinfmt.main", "-o", "fmt"], cwd=build)
             need(not code, f"the formatter does not build\n{output[-2000:]}")
             os.replace(Path(build) / "fmt", binary)
-    yield str(binary)
-
-
-def run_in(folder, command):
-    done = subprocess.run(command, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    return done.returncode, done.stdout
+    return str(binary)
 
 
 def fmt(args):
     """Formats the files that the app wrote, or those named."""
     check, files = "--check" in args, [a for a in args if a != "--check"]
-    need(not [a for a in files if a.startswith("-")], USAGE)
-    with formatter() as binary:
-        def formatted(paths):
-            return subprocess.run([binary, *["--check"] * check, *paths], cwd=ROOT).returncode if paths else 0
-        if files:
-            return formatted(files)
-        with alone():
-            return formatted(app_sources())
+    # Only .blood: the formatter would flatten the indentation of a Python or YAML file.
+    need(all(a.endswith(".blood") and not a.startswith("-") for a in files), USAGE)
+    binary = formatter()
+
+    def formatted(paths):
+        # The target of a link is formatted, and the link stays. The formatter renames a new file over the old one, so the mode is put back.
+        paths = [os.path.relpath(os.path.realpath(ROOT / p), os.path.realpath(ROOT)) for p in paths]
+        modes = {ROOT / p: (ROOT / p).stat().st_mode for p in paths if (ROOT / p).is_file()}
+        code = subprocess.run([binary, *["--check"] * check, *paths], cwd=ROOT).returncode if paths else 0
+        for path, mode in modes.items():
+            path.chmod(mode & 0o7777)
+        return code
+
+    if files:
+        return formatted(files)
+    with alone():
+        return formatted(app_sources())
 
 
 def wait_ready(server, port, wanted=lambda: True):
