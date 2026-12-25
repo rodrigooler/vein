@@ -245,6 +245,8 @@ for line in "notes.body may be null: write Option" "notes.why is never null: wri
     "tags has no primary key or unique index on a" "late has no primary key or unique index on a"; do
     echo "$out" | grep -qF "$line" || bad "a wrong model does not show: $line"
 done
+sed 's/table: "late"/table: "absent"/' model.blood >model.tmp && mv model.tmp model.blood
+want 1 'relation "absent" does not exist' "$vein" check
 cd "$tmp/bare" || exit 1
 # A job and what runs beside the server.
 cat >jobs.blood <<'EOF'

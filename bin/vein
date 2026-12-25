@@ -3240,7 +3240,7 @@ def plan(spec, lock, files):
     # vein has no credentials that the app's authenticate accepts: there the scenarios of the app are the test.
     if resources and not hook:
         out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
-    out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap, [sql_name(r["table"]) for r in kept] + re.findall(r"^CREATE TABLE (\w+)", "\n".join(module_scripts.values()), re.M))
+    out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap, [sql_name(r["table"]) for r in kept], re.findall(r"^CREATE TABLE (\w+)", "\n".join(module_scripts.values()), re.M))
     out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file(inputs, kept)
     migrate_steps = MAIN_FILES * bool(scripts) + "                let _ = sql.migrate(migrations())?\n" * bool(new["migrations"])
     def says(name):
@@ -3396,6 +3396,12 @@ SCENE_TRY = '''        while !sql"SELECT pg_try_advisory_lock(7)".scalar<bool>()
 
 SCENE_FILES = '''        if apply_sql_files() is .Some(problem) {
             std.sys.Stdio.eprintln(problem)
+            fail std.NotFound {}
+        }
+'''
+# The model may name a table that no migration makes: this statement is the first to use it.
+SCENE_KEPT = '''        if (try %empty%).is_err() {
+            if sql.pg.Pg.last_server_error() is .Some(e) { std.sys.Stdio.eprintln("a table of the model with existing: is not in the database: ${e.message}") }
             fail std.NotFound {}
         }
 '''
@@ -3558,15 +3564,16 @@ def world_row(r, roles):
     return out
 
 
-def world_file(resources, roles, layers, system=(), hook=False, files=False, generated=True, wrap="", more=()):
+def world_file(resources, roles, layers, system=(), hook=False, files=False, generated=True, wrap="", kept=(), more=()):
     """What the tests of the app use: gen/world_tests.blood, which no build includes."""
     db = pool_calls("run", "run_batch", "exec_script", "begin", "commit", "rollback", "run_savepoint")
     env = "std.sys.Env" in system
     services = lambda *more: ", ".join(dict.fromkeys([*more, *NET.split(", "), *(n for n in system if n != "std.sys.Env")]))
-    tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources) + ["public." * (t == "idempotency_keys") + t for t in more]
-    return HEAD + fill(WORLD, wrap=wrap, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * files), world=services("std.sys.Stdio", *["std.sys.Env"] * env).replace(", std.tasks.Tasks", ""), live=services("std.sys.Env", *["std.sys.Stdio"] * files), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
+    tables = [r["table"] for r in resources] + ["users"] * bool(roles) + ["idempotency_keys"] * bool(resources) + ["public." * (t == "idempotency_keys") + t for t in [*kept, *more]]
+    empty = f'sql"TRUNCATE {", ".join(tables)} RESTART IDENTITY CASCADE".exec()'
+    return HEAD + fill(WORLD, wrap=wrap, env_copy="    let vars = std.sys.Env.vars()\n" * env, sender="scene_send_in(vars, url, c)" if env else "scene_send(url, c)", send=services(*["std.sys.Env"] * env), net=services(), open=services(*["std.sys.Stdio"] * (files or bool(kept))), world=services("std.sys.Stdio", *["std.sys.Env"] * env).replace(", std.tasks.Tasks", ""), live=services("std.sys.Env", *["std.sys.Stdio"] * (files or bool(kept))), layers=layers, db=db, signed_in=" and one user per role" * bool(roles), bearer="" if hook else '        req = req.bearer(%s)\n' % ('"scene-${call.user}"' if roles else '"test-key"'),
                        user=", user: i64 = 0" * (not hook), turn=SCENE_TRY if files else SCENE_TURN, migrate=SCENE_FILES * files + "        let _ = sql.migrate(migrations())?\n" * generated,
-                       empty=f'        let _ = sql"TRUNCATE {", ".join(tables)} RESTART IDENTITY CASCADE".exec()?\n' * bool(tables),
+                       empty=SCENE_KEPT.replace("%empty%", empty) if kept else f"        let _ = {empty}?\n" * bool(tables),
                        users="".join(f"        let _ = scene_user(UserRole.{pascal(role)})?\n" for role in roles)) + WORLD_USERS * bool(roles) + WORLD_HOOK * hook + fill(WORLD_ENV, net=services()) * env + "".join(world_row(r, roles) for r in resources)
 
 
