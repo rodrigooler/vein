@@ -20,6 +20,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlsplit
 
 FRAMEWORK = Path(__file__).resolve().parent.parent
@@ -3637,7 +3638,7 @@ def plan(spec, lock, files):
         out["gen/app_tests.blood"] = HEAD + samples + fill(TESTS, sections=sections.replace("http.call_req(", "send("), acting=ACTING * bool(roles))
     out["gen/world_tests.blood"] = world_file(resources, roles, layers_in_tests, outside, bool(hook), bool(scripts), bool(new["migrations"]), wrap, [sql_name(r["table"]) for r in kept], re.findall(r"^CREATE TABLE (\w+)", "\n".join(module_scripts.values()), re.M))
     out["gen/model.blood"] = HEAD.replace("\n" + "namespace " + NAMESPACE, f"\nnamespace {NAMESPACE}.model") + model_file(inputs, kept, lenient)
-    migrate_steps = MAIN_FILES * bool(scripts) + "                let _ = sql.migrate(migrations())?\n" * bool(new["migrations"])
+    migrate_steps = MAIN_FILES * bool(scripts) + '                if (try sql.migrate(migrations())) is .Err(why) { give_up("the migrations failed: ${why}") }\n' * bool(new["migrations"])
     def says(name):
         return any(re.search(rf"^\s*(?:pub\s+)?const\s+{name}\s*:\s*u64\b", text, re.M) for text in production.values())
 
@@ -3984,17 +3985,12 @@ def world_file(resources, roles, layers, system=(), hook=False, files=False, gen
 # ---- self-check ----
 
 def selftest():
-    before = os.environ.get("BLOOD_CACHE_DIR")
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, BLOOD_CACHE_DIR=tmp):
         report = Path(tmp) / "v1/ws/key/f36/test-runs/run"
         report.parent.mkdir(parents=True)
         report.write_text("saw s3cr3t")
-        os.environ["BLOOD_CACHE_DIR"] = tmp
         forget_reports("postgres://u:s3cr3t@localhost/db")
         assert not report.exists()
-    os.environ.pop("BLOOD_CACHE_DIR")
-    if before is not None:
-        os.environ["BLOOD_CACHE_DIR"] = before
     empty = NO_LOCK
     base = "resource product products\n  name str required max=200\n  price_cents money required\n"
 
@@ -4599,8 +4595,9 @@ def forget_reports(url):
     xdg = Path(os.environ.get("XDG_CACHE_HOME") or "")
     cache = Path(os.environ.get("BLOOD_CACHE_DIR") or (xdg if xdg.is_absolute() else Path.home() / ".cache") / "blood")
     for report in cache.glob("v1/ws/*/*/test-runs/*"):
-        if password and report.is_file() and password in report.read_text(errors="replace"):
-            report.unlink()
+        with contextlib.suppress(FileNotFoundError):  # every app shares the cache
+            if password and report.is_file() and password in report.read_text(errors="replace"):
+                report.unlink()
 
 
 def diagnostics(output):
