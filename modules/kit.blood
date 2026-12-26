@@ -633,7 +633,7 @@ fn fold_mapped(bytes: Vec<u8>) -> Vec<u8> {
     [bytes[12], bytes[13], bytes[14], bytes[15]]
 }
 
-/// Who connected. The server of Blood 0.0.21 does not say, so only a loopback address tells: empty on any other.
+/// Who connected. The server of Blood does not say, so only a loopback address tells: empty on any other.
 /// shortcut: read the address of the connection here once pkg/http gives it to a handler, and drop the first refusal of boot_client_ip.
 fn peer_ip() -> str needs { std.sys.Env } {
     let block = block_of("127.0.0.0/8") ?? return ""

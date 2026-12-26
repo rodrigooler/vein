@@ -8,7 +8,7 @@ const DOCS_TITLE: str = "API reference"
 
 //@default
 /// Every route of the app with its method and path. Write your own to describe bodies and answers.
-fn openapi_document() -> str { http.openapi(Api.contract().to_endpoints()) }
+fn openapi_document() -> str { http.openapi(Api.Http.contract().to_endpoints()) }
 
 @derive(http.Api)
 pub service DocsPage {

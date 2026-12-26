@@ -4,6 +4,15 @@
 set -eu
 cd "$(dirname "$0")"
 root="$PWD"
+# Blood keeps a store of hundreds of MB for each directory it builds: drop those of directories that are gone.
+trap 'python3 -c "
+import json, os, shutil, pathlib
+xdg = os.environ.get(\"XDG_CACHE_HOME\", \"\")
+cache = os.environ.get(\"BLOOD_CACHE_DIR\") or os.path.join(xdg if os.path.isabs(xdg) else os.path.expanduser(\"~/.cache\"), \"blood\")
+for origin in pathlib.Path(cache).glob(\"v1/ws/*/origin\"):
+    if not os.path.exists(json.loads(origin.read_text())[\"physical_path\"]):
+        shutil.rmtree(origin.parent, ignore_errors=True)
+"' EXIT
 
 bin/vein selftest
 # The python of macOS is 3.9: an agent whose PATH misses the newer one gets it.
