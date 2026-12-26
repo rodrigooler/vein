@@ -1,6 +1,6 @@
 namespace app
 
-// Sign-in over the tables that were there: vein checks the password and keeps the sessions, the answers are the app's.
+// Sign-in over the tables that were there: cyanblood checks the password and keeps the sessions, the answers are the app's.
 
 @derive(std.Json)
 struct Credentials { name: str, password: str }

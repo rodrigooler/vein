@@ -1,6 +1,6 @@
-# vein app
+# cyanblood app
 
-A REST API in Blood (pre-alpha). You write tables, business rules and what must happen. vein generates the rest: SQL, migrations, routes, validation, users, transactions and their tests.
+A REST API in Blood (pre-alpha). You write tables, business rules and what must happen. cyanblood generates the rest: SQL, migrations, routes, validation, users, transactions and their tests.
 
 One folder per subject of the business, with everything of it inside: a new subject is a new folder. Write only the files you need.
 
@@ -13,12 +13,12 @@ One folder per subject of the business, with everything of it inside: a new subj
 
 Only for what tables and rules cannot say ([llms/api.md](llms/api.md), By hand): `orders/routes.blood`, your own routes; `auth/authenticate.blood`, who calls; `providers/<name>.blood`, the calls to one outside service; `jobs/<name>.blood`, work that cron runs; `migrations/*.sql`, SQL of yours. A database that already has its tables: `@Table(existing: ...)` in `model.blood` gives you their SQL.
 A route about two subjects goes to the one its path names, and a test next to what it tests.
-vein reads the `.blood` files of every folder, and no name of a folder changes the API. Two names are special: SQL runs only from the `migrations/` of the root, and Blood keeps a folder `tests/` out of the server, so only `*_tests.blood` may be in one. An app that keeps `model.blood`, `rules/` and `scenarios_tests.blood` in its root works the same: follow the layout you find.
+cyanblood reads the `.blood` files of every folder, and no name of a folder changes the API. Two names are special: SQL runs only from the `migrations/` of the root, and Blood keeps a folder `tests/` out of the server, so only `*_tests.blood` may be in one. An app that keeps `model.blood`, `rules/` and `scenarios_tests.blood` in its root works the same: follow the layout you find.
 
 Login, API keys, e-mail, webhooks, rate limits, audit and the like are ready parts that one line switches on: [llms/modules.md](llms/modules.md). Look there before you write one.
 
-Run `vein check` after each change: it generates, typechecks, sends every request of the tests to the real API on a throwaway PostgreSQL database, then starts the server. Done means it passes: checking again with a server of your own and curl finds nothing new.
-After it passes, `vein check` lists what `blood lint` finds in your files. That never fails it; `vein check --fix` applies what Blood can fix. `vein fmt` formats your `.blood` files (indentation and blank lines only), `vein fmt --check` only says which are not.
+Run `cyanblood check` after each change: it generates, typechecks, sends every request of the tests to the real API on a throwaway PostgreSQL database, then starts the server. Done means it passes: checking again with a server of your own and curl finds nothing new.
+After it passes, `cyanblood check` lists what `blood lint` finds in your files. That never fails it; `cyanblood check --fix` applies what Blood can fix. `cyanblood fmt` formats your `.blood` files (indentation and blank lines only), `cyanblood fmt --check` only says which are not.
 `gen/` is generated and not in git: read it, never edit it. Commit `vein.lock`, never edit it.
 
 Before you write Blood by hand or port code: [llms/idioms.md](llms/idioms.md).
@@ -87,7 +87,7 @@ pub struct CancelOrder {
 
 ## Rules
 
-vein calls a rule because of its name. Write only those you need, in any file with `namespace app`:
+cyanblood calls a rule because of its name. Write only those you need, in any file with `namespace app`:
 `Order.before_create(input)`, `before_update(old, input)`, `before_delete(old)`, `before_<action>(old)` or `(old, input)`, and one `compute_<field>(input)` per computed field.
 
 ```blood orders/rules.blood
@@ -170,7 +170,7 @@ test "a paid order is frozen and private" {
 
 - No imports: every file with `namespace app` sees the others. A method is `pub fn Order.is_big(o: Order) -> bool { o.quantity > 50 }`, never in an `impl`.
 - `let` is already mutable. The last expression is the result. `match`, `if x is .Some(v) { }`, `let .Some(v) = x else { return 0 }`, `for i in 0..n`, `xs.filter { x => x.ok }`, `"text $name ${a + b}"`, `xs.len()`.
-- Effects are in the signature: `-> T needs { service } fails { Error }`. `call()?` passes a failure on, `call() ?? value` replaces it, `(try call()).ok()` makes an Option. vein provides `sql.Db` and `Caller` to rules; a rule cannot reach the network or the clock (in SQL: `now()`).
+- Effects are in the signature: `-> T needs { service } fails { Error }`. `call()?` passes a failure on, `call() ?? value` replaces it, `(try call()).ok()` makes an Option. cyanblood provides `sql.Db` and `Caller` to rules; a rule cannot reach the network or the clock (in SQL: `now()`).
 - There is no async or await: write direct code, the server runs requests in parallel. Tasks and channels: `llms/blood/concurrency.md`.
 - A parameter is borrowed: `.clone()` a `str` to keep it.
 

@@ -4,7 +4,7 @@ Read this before you write Blood by hand, and before you port code from another 
 
 ## Porting an app
 
-1. Start with `vein new`, so `AGENTS.md` and `llms/` come with it. Tables that already exist: `@Table(existing: ...)`.
+1. Start with `cyanblood new`, so `AGENTS.md` and `llms/` come with it. Tables that already exist: `@Table(existing: ...)`.
 2. Write the tests of what the old app answers, then write each part from those tests and from what it must do. Do not translate function by function.
 3. Before a helper of your own, look in [modules.md](modules.md) (ready parts) and `blood/std.md`.
 

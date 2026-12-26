@@ -1,4 +1,4 @@
-# The API that vein generates
+# The API that cyanblood generates
 
 ## HTTP
 
@@ -18,8 +18,8 @@
 ## Migrations
 
 Automatic and append-only. Allowed on an existing table: a new optional field or one with a starting value, new enum values, other `min` or `max`, new actions and rules. Refused: removing or renaming, changing a type, `unique`, `owner` or a reference, removing a role, and a new required field. Never edit `vein.lock` or `gen/` to get around it.
-Two branches changed the model: keep both sides in its `model.blood`, leave `vein.lock` as git left it (`git checkout --theirs vein.lock` if the other branch is the deployed one), run `vein check`, commit.
-Start over, only if the app never ran outside `vein check` and `vein dev`: `rm -rf gen vein.lock`, delete the rules and scenarios of each removed or renamed table, run `vein check`.
+Two branches changed the model: keep both sides in its `model.blood`, leave `vein.lock` as git left it (`git checkout --theirs vein.lock` if the other branch is the deployed one), run `cyanblood check`, commit.
+Start over, only if the app never ran outside `cyanblood check` and `cyanblood dev`: `rm -rf gen vein.lock`, delete the rules and scenarios of each removed or renamed table, run `cyanblood check`.
 
 ## By hand
 
@@ -41,7 +41,7 @@ pub layer ApiKeysLive: ApiKeys needs { sql.Db, Caller } {
 }
 ```
 
-**Routes, shorter**: a line right above a function makes it a route, and vein writes the service and the layer. `//@route` asks who calls, `//@public` does not; one function may have several lines.
+**Routes, shorter**: a line right above a function makes it a route, and cyanblood writes the service and the layer. `//@route` asks who calls, `//@public` does not; one function may have several lines.
 
 ```blood
 struct Access { roles: str = "any" }   // yours: what authenticate must know of a route
@@ -56,10 +56,10 @@ fn remove_key(id: i64) -> http.Response needs { sql.Db, Caller } fails { Stop } 
 ```
 
 - Parameters: the `{parts}` of the path by name, at most one `http.Request`, at most one struct (the body; the query of a GET or DELETE).
-- Return `http.Response`, or a type of yours with `@derive(std.Json)`: vein answers it as JSON with 200, or with the status after the path, `//@route POST /v1/notes 201 Access { ... }`. With no return type the answer is 204 without a body.
+- Return `http.Response`, or a type of yours with `@derive(std.Json)`: cyanblood answers it as JSON with 200, or with the status after the path, `//@route POST /v1/notes 201 Access { ... }`. With no return type the answer is 204 without a body.
 - With `refusal`, a handler that `fails { Stop }` and nothing else answers with it. Any other error needs `std.Json`, as in a service.
 - `refusal` also gives you one transaction: `let made = provide { Transaction(Stop { status: 503, code: "try_again" }) } { ... }`. A failure that leaves the block undoes everything it wrote; the `Stop` is the answer when the transaction cannot start or end. Never one inside another, no `fork` and no HTTP call inside.
-- It may also need a service of yours with exactly one layer without parameters: vein provides that layer.
+- It may also need a service of yours with exactly one layer without parameters: cyanblood provides that layer.
 - Write a value of one struct of yours after the path, on every route or on none. `declared_route(req)` then gives `authenticate` `.Some(("/v1/api-keys/{id}", Access { ... }))`. Refuse on `.None`.
 
 **Checked inputs**: a struct in the `model.blood` of its subject, with `@derive(Input)`, written like a table. A `//@route` or `//@public` function that takes one runs only when every field is right.
@@ -86,7 +86,7 @@ fn add_note(input: NewNote) -> Note needs { sql.Db } fails { Stop } { ... }
 - Another shape or status: write `fn invalid_input(wrong: Vec<(str, str)>) -> http.Response` yourself, with the pairs of field and rule.
 - From elsewhere, such as a webhook: `new_note_of(value)` takes a `std.json.Value` and gives `Result<NewNote, Vec<(str, str)>>`.
 
-**Lenient inputs**: for clients that already exist and expect your own checks and error codes. vein reads the body into a type and refuses nothing.
+**Lenient inputs**: for clients that already exist and expect your own checks and error codes. cyanblood reads the body into a type and refuses nothing.
 
 ```blood
 @derive(Input) @Input(lenient: true)
@@ -106,7 +106,7 @@ In a scenario: `TestCall { method: "GET", path: "/v1/api-keys/1", headers: [("x-
 
 **SQL**: `migrations/*.sql` (not its subdirectories) run when the server starts, in name order, before the tables of the model. Each file is one transaction, so its own `BEGIN` and `COMMIT` are ignored; a file with `CREATE INDEX CONCURRENTLY` runs statement by statement, so keep it alone. The table `vein_sql_files` keeps the SHA-256 of each applied file: change one and the server refuses to start, so write a new file. Start one server at a time when there is something to apply. `MIGRATE=off` starts without touching the schema, for a server whose role may not change it: apply the files first with one that may. `Fresh` empties only the tables of the model, those with `existing` too: a scenario empties your others with its own `TRUNCATE`.
 
-**Tables that the database already has**: `existing` names the primary key of a table that `migrations/*.sql` makes. vein writes its SQL and nothing else: no migration, no route, no `id`, `created_at` or `updated_at` of its own. `vein check` compares the struct with the table that `migrations/*.sql` makes and names each line that disagrees; it never sees your production database, so keep those files equal to its schema.
+**Tables that the database already has**: `existing` names the primary key of a table that `migrations/*.sql` makes. cyanblood writes its SQL and nothing else: no migration, no route, no `id`, `created_at` or `updated_at` of its own. `cyanblood check` compares the struct with the table that `migrations/*.sql` makes and names each line that disagrees; it never sees your production database, so keep those files equal to its schema.
 
 ```blood
 @derive(Table) @Table(existing: "member_id", table: "prefs", touch: "updated_at")
@@ -121,7 +121,7 @@ pub struct Favorite { member_id: Uuid, product_id: str }
 ```
 
 - Declare only the columns that you use: a new row gets the defaults of the database for the others, and one that is `NOT NULL` without a default makes `create`, `put` and `patch` fail. `computed: true` on a field that the database fills, `filter: true` on one to filter by; the key always filters.
-- `order`: of the lists, the key when absent. `soft_delete`: the time a row was taken away; every function sees only the rows without it. vein does not guess it: leave it out of a table that has such a column and you read the removed rows, and `delete` really deletes. `touch`: a time that every write sets to now: `create`, `put`, `patch`, and of the sign-in below `set_password`, `start`, a renewal, `issue` and `redeem`. A `Timestamp` comes back in UTC with microseconds, so it finds its own row.
+- `order`: of the lists, the key when absent. `soft_delete`: the time a row was taken away; every function sees only the rows without it. cyanblood does not guess it: leave it out of a table that has such a column and you read the removed rows, and `delete` really deletes. `touch`: a time that every write sets to now: `create`, `put`, `patch`, and of the sign-in below `set_password`, `start`, a renewal, `issue` and `redeem`. A `Timestamp` comes back in UTC with microseconds, so it finds its own row.
 
 | Function | |
 |---|---|
@@ -157,7 +157,7 @@ pub struct ResetLink { token: str, email: str }
 | `ResetLink.issue(email)?`, `ResetLink.redeem(secret)?` | the secret for the link; its row, once and in time |
 
 - The key of the last two is a `text` column with the SHA-256 of the secret in lowercase hex, so rows of the program before keep working when it wrote that. The columns named in the settings stay out of the struct. No other column ends a session: if yours has a `revoked_at`, join it in your own SQL instead.
-- Passwords are argon2id in the `$argon2id$v=19$...` form, whatever its cost. The time of a refused login hides which rows exist only when their hashes cost what vein's do, `m=65536,t=2,p=1`: a cheaper one answers sooner until its person gets a new password. Blood has no bcrypt or scrypt: such a hash never opens, so those people need a reset link.
+- Passwords are argon2id in the `$argon2id$v=19$...` form, whatever its cost. The time of a refused login hides which rows exist only when their hashes cost what cyanblood's do, `m=65536,t=2,p=1`: a cheaper one answers sooner until its person gets a new password. Blood has no bcrypt or scrypt: such a hash never opens, so those people need a reset link.
 - Mail a link to the address in the row, never to the one typed: two addresses that differ may match one row once in lowercase.
 - `renewed`: a use starts the days again, with at most one write a day. `secrets_of(req, "sid")` gives every cookie of that name, then the bearer token. Another host of your domain can plant one, so sessions of two people open neither; after `stop` and a new sign-in it works again. Name the cookie `__Host-sid` and browsers let nobody plant it.
 
@@ -177,7 +177,7 @@ fn page_of(brand: str, page: i64) -> str needs { sql.Db } fails { Refused } { ..
 - Without parameters: `with_lowest_prices() { all => all.lookup(id) }?` reads the value in place; nothing in the block may fail. `cached_lowest_prices()?` gives a `std.sync.Shared` for several reads: `defer std.sync.Shared.release(move x)`. While one request reads it again, the others get the value before.
 - With parameters (`str`, `i64`, `u64`, `bool`): `cached_page_of(brand, 2)?` is a copy, one value for each list of parameters. At `most`, 1000 when absent, all are dropped.
 - The caller needs `Cached`, what both functions need, and `std.sys.Clock` when there are `seconds`. A failure is not kept. Calling the function itself always reads.
-- One value goes to everybody. When `authenticate` gives `db` settings, or vein cannot tell that it gives none (write `db: []` in every `Principal` and touch its `db` nowhere else), the first caller's row level security would decide what is read, so vein refuses a function or stamp that needs `sql.Db` or a service there. When its rows are the same for every caller, end the line with `, shared: true`; a tenant comes as a parameter, the one of `Caller`. Not inside a transaction either: it would keep rows that a rollback takes away.
+- One value goes to everybody. When `authenticate` gives `db` settings, or cyanblood cannot tell that it gives none (write `db: []` in every `Principal` and touch its `db` nowhere else), the first caller's row level security would decide what is read, so cyanblood refuses a function or stamp that needs `sql.Db` or a service there. When its rows are the same for every caller, end the line with `, shared: true`; a tenant comes as a parameter, the one of `Caller`. Not inside a transaction either: it would keep rows that a rollback takes away.
 - Each process has its own. In a scenario so has each `TestCall`; `provide { CachedOnce } { ... }` keeps one for a block.
 
 **Who calls**: write `authenticate` and it guards every generated table and every `Live` layer, instead of `UserRole`, `/users` and `API_KEY`.
@@ -197,9 +197,9 @@ pub fn authenticate(req: http.Request) -> Result<Principal, http.Response> needs
 - The `Err` is the answer: 401, 403 for a missing scope (`req.method()`, `req.path()`) or CSRF header, 503. A cookie: `http.Cookie.get(req.header("cookie") ?? "", "session")`.
 - `db` holds PostgreSQL settings, applied with `set_config(name, value, true)` in every statement and transaction of the request and gone after it: `role` and what your row level security policies read. `[]` for none. A single statement then costs a transaction. `authenticate` itself and `Public` layers use the plain connection; a `Public` one scopes itself with `provide { DbAs([("role", "app_user")]) } { ... }`.
 - `Caller.id()` and `Caller.principal()` in rules and routes. `owner: true` compares `owner_id` with `Principal.id`. The database role needs rights on the generated tables: `ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;` in your first file.
-- vein has no credentials here, so it generates no API test: write the 401, the 403 and the other account in scenarios. `TestOrder { by: headers.clone() }.made()`, `o.http_get().by(headers)` with `headers: Vec<(str, str)>`.
+- cyanblood has no credentials here, so it generates no API test: write the 401, the 403 and the other account in scenarios. `TestOrder { by: headers.clone() }.made()`, `o.http_get().by(headers)` with `headers: Vec<(str, str)>`.
 
-**Around every request**: `pub layer AppAround: http.App needs { http.App }`, at most one, sees each request before its route and authentication, also one that no route answers, and each answer after them: a header on every answer, a size limit, a log line, a fallback. It may also need `sql.Db`, `std.sys.*` and your `Once` services. To tell a handler something, copy the request with a header of yours before those of the client: `with_first_header` in vein's `tests/tenants/rules/around.blood`.
+**Around every request**: `pub layer AppAround: http.App needs { http.App }`, at most one, sees each request before its route and authentication, also one that no route answers, and each answer after them: a header on every answer, a size limit, a log line, a fallback. It may also need `sql.Db`, `std.sys.*` and your `Once` services. To tell a handler something, copy the request with a header of yours before those of the client: `with_first_header` in cyanblood's `tests/tenants/rules/around.blood`.
 
 ```blood
 pub layer AppAround: http.App needs { http.App } {
@@ -222,8 +222,8 @@ pub layer AppAround: http.App needs { http.App } {
 
 ## Run
 
-`vein dev` serves on a free port with a throwaway database and prints the address; with `auth` or roles also the path of a file with a new `API_KEY` (sent as `Authorization: Bearer <key>`). Stop with Ctrl-C, or in the background `vein dev stop` (also after `kill -9`).
-Each save restarts it in a second or two (about five after a change of the model), on the same address with the same key and rows, once a running `vein check` ends; changing a `migrations/*.sql` that is already there gives a new database. An old version never answers: 0.1 s after the save, connections are refused until the new one is up (`curl --retry 30 --retry-delay 1 --retry-connrefused`). When they stay refused, its output says why; fix and save.
-On your own database: `vein`, then `DATABASE_URL=... ~/.blood/bin/blood run` serves port 8080 or `PORT`; `API_KEY` needs 32 bytes. It listens on 127.0.0.1, this machine only; `LISTEN_ADDR=0.0.0.0` (or another IPv4 address of this machine) opens it, for a container or behind a proxy.
+`cyanblood dev` serves on a free port with a throwaway database and prints the address; with `auth` or roles also the path of a file with a new `API_KEY` (sent as `Authorization: Bearer <key>`). Stop with Ctrl-C, or in the background `cyanblood dev stop` (also after `kill -9`).
+Each save restarts it in a second or two (about five after a change of the model), on the same address with the same key and rows, once a running `cyanblood check` ends; changing a `migrations/*.sql` that is already there gives a new database. An old version never answers: 0.1 s after the save, connections are refused until the new one is up (`curl --retry 30 --retry-delay 1 --retry-connrefused`). When they stay refused, its output says why; fix and save.
+On your own database: `cyanblood`, then `DATABASE_URL=... ~/.blood/bin/blood run` serves port 8080 or `PORT`; `API_KEY` needs 32 bytes. It listens on 127.0.0.1, this machine only; `LISTEN_ADDR=0.0.0.0` (or another IPv4 address of this machine) opens it, for a container or behind a proxy.
 
 **Refuse to start**: `fn boot_payments() -> Option<str> needs { std.sys.Env }` in any of your files: the server prints the text and does not start, before it opens `DATABASE_URL`. It may need any `std.sys.*`, not `sql.Db`: to ask a database, open your own `sql.pg.Pool`. Jobs do not run it.

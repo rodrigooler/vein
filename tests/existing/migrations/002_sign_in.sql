@@ -1,4 +1,4 @@
--- How people signed in before vein: argon2id, and secrets kept as SHA-256 in hex.
+-- How people signed in before cyanblood: argon2id, and secrets kept as SHA-256 in hex.
 ALTER TABLE members ADD COLUMN password_hash text;
 CREATE TABLE sessions (
   token text PRIMARY KEY,

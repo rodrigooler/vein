@@ -1,4 +1,4 @@
-// "vein fmt": the indentation, trailing spaces and blank lines of .blood files.
+// "cyanblood fmt": the indentation, trailing spaces and blank lines of .blood files.
 // It never touches what is between two tokens of a line, nor a line that starts inside a string,
 // and writes nothing unless the result has the same tokens on the same lines.
 namespace veinfmt
@@ -324,7 +324,7 @@ fn format_file(path: str, check: bool) -> bool needs { std.sys.Fs, std.sys.Stdio
         let tmp = "$path.veinfmt-tmp"
         std.sys.Fs.write(tmp, std.bytes.Bytes.into_vec(move made))?
         std.sys.Fs.rename(tmp, path)?
-        std.sys.Stdio.eprintln("vein fmt: wrote $path")
+        std.sys.Stdio.eprintln("cyanblood fmt: wrote $path")
     }
     false
 }
@@ -343,11 +343,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             if !clean && check { failed = 1 }
         } catch {
             Broken { line } => {
-                std.sys.Stdio.eprintln("vein fmt: $arg:$line: cannot format this without changing its tokens, so it is not written")
+                std.sys.Stdio.eprintln("cyanblood fmt: $arg:$line: cannot format this without changing its tokens, so it is not written")
                 failed = 1
             }
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("vein fmt: $arg: cannot read or write it")
+                std.sys.Stdio.eprintln("cyanblood fmt: $arg: cannot read or write it")
                 failed = 1
             }
         }

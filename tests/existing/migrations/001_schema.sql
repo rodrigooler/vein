@@ -1,4 +1,4 @@
--- A database that was there before vein: keys that are uuids or two columns, jsonb, int, soft delete.
+-- A database that was there before cyanblood: keys that are uuids or two columns, jsonb, int, soft delete.
 CREATE TABLE members (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   token text NOT NULL UNIQUE,
