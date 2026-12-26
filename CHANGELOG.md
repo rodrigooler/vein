@@ -2,9 +2,9 @@
 
 Every change that reaches an app gets an entry here, newest first, with the steps an app needs. `check.sh` fails when `bin/`, `modules/`, `template/` or `fmt/` changed and this file did not. The log starts after `81dc416`, at #7.
 
-## 2026-12-26: vein is now cyanblood
+## 2026-12-26: vein is now cyanblood (#16)
 
-Upgrade: nothing required. The command is `cyanblood`; `bin/vein` stays as a link, so scripts and `VEIN=` keep working. `vein.lock`, `vein.commit`, the `vein_` names in generated code and the `vein_` tables and role in the database keep their names: never rename them.
+Upgrade: nothing in the app. On a machine that had `vein` on the `PATH`, `ln -s ~/www/vein/bin/cyanblood ~/.local/bin/cyanblood`. The command is `cyanblood`; `bin/vein` stays as a link, so scripts and `VEIN=` keep working. `vein.lock`, `vein.commit`, the `vein_` names in generated code and the `vein_` tables and role in the database keep their names: never rename them.
 
 ## Upgrade an app
 
