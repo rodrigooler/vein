@@ -14,6 +14,13 @@ for origin in pathlib.Path(cache).glob(\"v1/ws/*/origin\"):
         shutil.rmtree(origin.parent, ignore_errors=True)
 "' EXIT
 
+# What apps see changes only with its upgrade steps written down.
+base="$(git merge-base origin/main HEAD)"
+if ! git diff --quiet "$base" -- bin modules template fmt && git diff --quiet "$base" -- CHANGELOG.md; then
+    echo "check.sh: add to CHANGELOG.md the steps an app needs to upgrade (or 'nothing to do')" >&2
+    exit 1
+fi
+
 bin/vein selftest
 # The python of macOS is 3.9: an agent whose PATH misses the newer one gets it.
 [ ! -x /usr/bin/python3 ] || /usr/bin/python3 bin/vein selftest

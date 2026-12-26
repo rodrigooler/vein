@@ -1,0 +1,44 @@
+# Changelog
+
+Every change that reaches an app gets an entry here, newest first, with the steps an app needs. `check.sh` fails when `bin/`, `modules/`, `template/` or `fmt/` changed and this file did not.
+
+## Upgrade an app
+
+An app names the vein it is built with in `vein.commit`, next to its `package.lock` (a full commit hash). Give an agent this prompt, from the app's repository:
+
+> Upgrade this app to the current `main` of vein (`~/www/vein`, a clean checkout).
+> 1. List the new entries: `git -C ~/www/vein diff "$(cat vein.commit)"..HEAD -- CHANGELOG.md`. Skip entries whose commit is already in `vein.commit`'s history (`git -C ~/www/vein merge-base --is-ancestor <commit> <vein.commit>`). Without a `vein.commit`, find the vein the app was ported with and create the file.
+> 2. Apply each entry's steps, oldest first. Never edit `gen/`.
+> 3. Write the new commit to `vein.commit`, run `vein check` and the app's own tests, and report what failed. Do not deploy.
+
+A new entry has the date, the title and number of its PR, and `Upgrade:` with the exact commands or search-and-replace to run, or `nothing to do`.
+
+## 2026-12-26: one statement saves a row and the answer of its key (#14, `ae8b47c`)
+
+Upgrade: hand-written code that calls the generated `remember(...)` wraps its write in `answering(write, caller, resource, key)` instead. Callers of a generated `create_<name>` pass one more argument, the `Idempotency-Key` as `Option<str>` (`.None` without one); callers of `act_<name>` pass the key as the last `str`. Search outside `gen/`: `grep -rnE "remember\(|create_[a-z_]+\(|act_[a-z_]+\(" --include='*.blood' --exclude-dir=gen .`
+
+## 2026-12-26: Blood 0.0.23, breaking (#13, `689c396`)
+
+Upgrade:
+1. `blood toolchain install 0.0.23 && blood toolchain default 0.0.23`, then `blood pkg update` in the app. Name 0.0.23 wherever the app pins the compiler (Dockerfile, CI, runbooks).
+2. In the app's own `.blood` files: `@http.api(...)` becomes `@http.Api(...)`, `X.Routes` becomes `X.Http.Routes`, `X.App` becomes `X.Http.App`, `X.handle(` becomes `X.Http.handle(`, `X.Url` becomes `X.Http.Url`, `X.contract()` becomes `X.Http.contract()`, and `@http.ParamValue(rename:` becomes `@http.ParamValue(name:`. `vein check` names what is left.
+
+## 2026-12-25: turnstile answers in 5 s, refused audit writes are logged (#12, `e49b77f`)
+
+Upgrade: functions of the app that call `audit`, `audit_ref` or `reveal`, and an own `replayed_subject`, add `std.sys.Stdio` to `needs`; callers of `need_human` add `std.sys.Clock`.
+
+## 2026-12-25: lint in `vein check`, `vein fmt` (`a131c83`, `bd8f490`)
+
+Upgrade: nothing required. To follow the standard, run `vein fmt` once, in a commit of its own, and `vein check --fix`.
+
+## 2026-12-25: guide to idiomatic Blood (#10, `2593e50`)
+
+Upgrade: copy `template/llms/*.md` over the app's `llms/`, and add to the app's `AGENTS.md` the lines of `template/AGENTS.md` it does not have.
+
+## 2026-12-25: generated `new_token` is now `vein_token` (`3774770`)
+
+Upgrade: only an app that called the generated `new_token()` renames that call. An app's own `new_token` stays.
+
+## 2026-12-25: lenient inputs, `fetch` part, start without the database (#7, `e1216b0`)
+
+Upgrade: nothing to do; all three are opt-in.
