@@ -63,6 +63,8 @@ for f in CLAUDE.md llms/api.md llms/blood/effects.md vein.lock; do echo "$out" |
 want 0 "advice lint[unmarked_copy] (app.model.TakeItem)" "$vein" check
 echo "$out" | grep -qE '^model\.blood:[0-9]+: advice' || bad "a lint finding without its line"
 echo "$out" | grep -qE '^(gen|\.blood)/' && bad "lint reported a file that the app did not write"
+# vein drops the database password from the reports of "blood test": they must still be where it looks.
+find "${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}"/v1/ws/*/*/test-runs -type f -newer model.blood | grep -q . || bad "Blood moved its test reports: see forget_reports"
 printf 'namespace app\n\npub fn same(n: i64) -> i64 { n.clone() }\n' >same.blood
 want 0 "vein check: lint --fix wrote same.blood" "$vein" check --fix
 grep -q clone same.blood && bad "check --fix changed nothing"
