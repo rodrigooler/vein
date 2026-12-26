@@ -16,7 +16,8 @@ for origin in pathlib.Path(cache).glob(\"v1/ws/*/origin\"):
 
 # What apps see changes only with its upgrade steps written down.
 base="$(git merge-base origin/main HEAD)"
-if ! git diff --quiet "$base" -- bin modules template fmt && git diff --quiet "$base" -- CHANGELOG.md; then
+changed="$(git diff --name-only "$base" -- bin modules template fmt && git ls-files -o --exclude-standard -- bin modules template fmt)"
+if [ -n "$changed" ] && { [ ! -f CHANGELOG.md ] || git diff --quiet "$base" -- CHANGELOG.md; }; then
     echo "check.sh: add to CHANGELOG.md the steps an app needs to upgrade (or 'nothing to do')" >&2
     exit 1
 fi
