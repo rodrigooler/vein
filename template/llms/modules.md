@@ -8,7 +8,7 @@ namespace app
 ```
 
 - Their code lands in `gen/use_<part>.blood`: read it for the signatures, never edit it.
-- What a part marks `//@default` is yours to replace: define the same name in your own file, and vein leaves its own out. Any other name of a part is taken.
+- What a part marks `//@default` is yours to replace: define the same name in your own file, and cyanblood leaves its own out. Any other name of a part is taken.
 - Their tables are migrations that run before yours, and `Fresh` empties them. `//@use kit (tables: mine)` leaves the migrations out, for a database that already has the tables.
 
 ## fetch
@@ -94,9 +94,9 @@ So in production the proxy runs on the same machine, or in the same network name
 //@use totp team keys webhooks idempotency
 ```
 
-That line gives accounts with isolated rows, password login, sessions with CSRF, two-factor, invites and roles, API keys, signed webhooks, an e-mail queue, an audit trail, sealed columns and safe retries. `tests/product` of vein is such an app.
+That line gives accounts with isolated rows, password login, sessions with CSRF, two-factor, invites and roles, API keys, signed webhooks, an e-mail queue, an audit trail, sealed columns and safe retries. `tests/product` of cyanblood is such an app.
 
-These parts name errors in the style of kit and declare routes with `//@route` and an `Access` instead of `//@public`. In production the server does not start until their keys are set; under `vein dev` and `vein check` they use published ones.
+These parts name errors in the style of kit and declare routes with `//@route` and an `Access` instead of `//@public`. In production the server does not start until their keys are set; under `cyanblood dev` and `cyanblood check` they use published ones.
 
 | Part | Brings | You set |
 |---|---|---|

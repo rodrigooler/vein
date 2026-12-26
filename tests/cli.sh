@@ -1,14 +1,14 @@
 #!/bin/sh
-# What an app sees from vein, from "vein new" on. Run by check.sh; prints every failure.
+# What an app sees from cyanblood, from "cyanblood new" on. Run by check.sh; prints every failure.
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 db="vein_cli_$$"
-vein="$root/bin/vein"
+cyanblood="$root/bin/cyanblood"
 holder=
 others=
 cleanup() {
-    ( cd "$tmp/app" && "$vein" dev stop ) >/dev/null 2>&1
+    ( cd "$tmp/app" && "$cyanblood" dev stop ) >/dev/null 2>&1
     [ -n "$holder" ] && kill "$holder" 2>/dev/null && wait "$holder" 2>/dev/null
     for pid in $others; do kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; done
     pgboxdb drop "${db}_late" >/dev/null 2>&1
@@ -28,10 +28,10 @@ want() {
 }
 one_line() { [ "$(echo "$out" | wc -l)" -eq 1 ] || bad "$1: more than one line"; }
 
-cd "$tmp" && want 1 "no package.blood here" "$vein" check
-"$vein" new "$tmp/app" >/dev/null || exit 1
+cd "$tmp" && want 1 "no package.blood here" "$cyanblood" check
+"$cyanblood" new "$tmp/app" >/dev/null || exit 1
 cd "$tmp/app" || exit 1
-want 1 "no table yet: write a struct with @derive(Table) in <subject>/model.blood" "$vein" check
+want 1 "no table yet: write a struct with @derive(Table) in <subject>/model.blood" "$cyanblood" check
 one_line "a new app"
 
 cat >model.blood <<'EOF'
@@ -46,67 +46,67 @@ pub struct Item {
 @derive(Action)
 pub struct TakeItem {}
 EOF
-want 1 "pub fn Item.before_take(old: Item) needs { sql.Db } fails { Refused } {" "$vein" check
+want 1 "pub fn Item.before_take(old: Item) needs { sql.Db } fails { Refused } {" "$cyanblood" check
 mkdir rules
 rule() { printf 'namespace app\n\npub fn %s(old: Item) needs { sql.Db } fails { Refused } {\n    let _ = Item.add_stock(old.id, -1)?\n}\n' "$1" >rules/item.blood; }
 rule Item.before_tale
-want 1 "rules/item.blood:3: nothing calls Item.before_tale. Item has: before_create, before_update, before_delete, before_take" "$vein" check
+want 1 "rules/item.blood:3: nothing calls Item.before_tale. Item has: before_create, before_update, before_delete, before_take" "$cyanblood" check
 one_line "misspelled rule"
 rule Item.before_take
-want 0 "no scenario ran, so the rules are untested" "$vein" check
+want 0 "no scenario ran, so the rules are untested" "$cyanblood" check
 git init -q . && git add -A
 out="$(git ls-files | tr '\n' ' ')"
 case "$out" in *gen/*|*.blood/pkgs*) bad "generated files in git" ;; esac
 for f in CLAUDE.md llms/api.md llms/blood/effects.md vein.lock; do echo "$out" | grep -qF "$f " || bad "$f is not in git"; done
 
 # Lint reports what the app wrote, with its line, and fails nothing.
-want 0 "advice lint[unmarked_copy] (app.model.TakeItem)" "$vein" check
+want 0 "advice lint[unmarked_copy] (app.model.TakeItem)" "$cyanblood" check
 echo "$out" | grep -qE '^model\.blood:[0-9]+: advice' || bad "a lint finding without its line"
 echo "$out" | grep -qE '^(gen|\.blood)/' && bad "lint reported a file that the app did not write"
-# vein drops the database password from the reports of "blood test": they must still be where it looks.
+# cyanblood drops the database password from the reports of "blood test": they must still be where it looks.
 find "${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}"/v1/ws/*/*/test-runs -type f -newer model.blood | grep -q . || bad "Blood moved its test reports: see forget_reports"
 printf 'namespace app\n\npub fn same(n: i64) -> i64 { n.clone() }\n' >same.blood
-want 0 "vein check: lint --fix wrote same.blood" "$vein" check --fix
+want 0 "cyanblood check: lint --fix wrote same.blood" "$cyanblood" check --fix
 grep -q clone same.blood && bad "check --fix changed nothing"
 rm same.blood
 printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\n  n * 2   \n}\n' >loose.blood
-want 1 "loose.blood: not formatted" "$vein" fmt --check
-want 0 "vein fmt: wrote loose.blood" "$vein" fmt
-[ "$(cat loose.blood)" = "$(printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\n    n * 2\n}')" ] || bad "vein fmt: unexpected result"
-want 0 "" "$vein" fmt --check
+want 1 "loose.blood: not formatted" "$cyanblood" fmt --check
+want 0 "cyanblood fmt: wrote loose.blood" "$cyanblood" fmt
+[ "$(cat loose.blood)" = "$(printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\n    n * 2\n}')" ] || bad "cyanblood fmt: unexpected result"
+want 0 "" "$cyanblood" fmt --check
 printf 'fn f() {\n' >loose.blood
-want 1 "cannot format this" "$vein" fmt
-[ "$(cat loose.blood)" = "fn f() {" ] || bad "vein fmt wrote a file that it cannot read"
+want 1 "cannot format this" "$cyanblood" fmt
+[ "$(cat loose.blood)" = "fn f() {" ] || bad "cyanblood fmt wrote a file that it cannot read"
 rm loose.blood
 printf 'def f():\n    pass\n' >loose.py
-want 1 "usage" "$vein" fmt loose.py
+want 1 "usage" "$cyanblood" fmt loose.py
 printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\nn * 2\n}\n' >loose.txt
 chmod 644 loose.txt && ln -s loose.txt loose.blood
-want 0 "vein fmt: wrote loose.txt" "$vein" fmt loose.blood
-[ -L loose.blood ] && [ -n "$(find loose.txt -perm 644)" ] || bad "vein fmt replaced a link or changed a mode"
+want 0 "cyanblood fmt: wrote loose.txt" "$cyanblood" fmt loose.blood
+[ -L loose.blood ] && [ -n "$(find loose.txt -perm 644)" ] || bad "cyanblood fmt replaced a link or changed a mode"
 rm loose.blood loose.txt loose.py
 
 scenario() { printf 'namespace app\n\ntest "take" {\n    provide { Fresh } {\n        let i = TestItem { stock: 1 }.made()\n        assert i.http_take().status() == 200 && i.now().stock == 0\n        %s\n    }\n}\n' "$1" >scenarios_tests.blood; }
 scenario 'assert i.http_take().status() == 409'
-want 0 "vein check: ok (1 scenario over HTTP and PostgreSQL; the server started and answered GET /items 200)" "$vein" check
+want 0 "cyanblood check: ok (1 scenario over HTTP and PostgreSQL; the server started and answered GET /items 200)" "$cyanblood" check
 printf '#!/bin/sh\n[ "$1" = run ] && { echo "boom"; exit 1; }\nexec "$HOME/.blood/bin/blood" "$@"\n' >"$tmp/no-run" && chmod +x "$tmp/no-run"
-want 1 "the tests pass, but the server does not start" env BLOOD="$tmp/no-run" "$vein" check
+want 1 "the tests pass, but the server does not start" env BLOOD="$tmp/no-run" "$cyanblood" check
 scenario 'assert i.http_take().status() == 200'
-want 1 "409 != 200" "$vein" check
+want 1 "409 != 200" "$cyanblood" check
 echo "$out" | grep -qF "scenarios_tests.blood:7: assert i.http_take().status() == 200" || bad "a failed scenario does not show its line"
 echo "$out" | grep -qF "last request: POST /items/1/take" || bad "a failed scenario does not show its last request"
 scenario 'let _ = TestItem { stock: -1 }.made()'
-want 1 "answered 422" "$vein" check
+want 1 "answered 422" "$cyanblood" check
 scenario 'assert TestItem { name: "pen" }.call().times(3) == "3x201"'
-want 1 '"1x201 2x409" != "3x201"' "$vein" check
+want 1 '"1x201 2x409" != "3x201"' "$cyanblood" check
 scenario 'assert i.now().stok == 0'
-want 1 "scenarios_tests.blood:7" "$vein" check
+want 1 "scenarios_tests.blood:7" "$cyanblood" check
 scenario 'assert i.http_take().status() == 409'
 cp rules/item.blood "$tmp/item.blood"
 printf 'namespace app\n\npub fn Item.before_take(_old: Item) needs { sql.Db } fails { Refused } {\n    let _ = db(try sql"SELECT nope FROM items".scalar<i64>())?\n}\n' >rules/item.blood
-want 1 'because of SQL: column "nope" does not exist' "$vein" check
+want 1 'because of SQL: column "nope" does not exist' "$cyanblood" check
 rm scenarios_tests.blood
-want 1 'because of SQL: column "nope" does not exist' "$vein" check
+want 1 'because of SQL: column "nope" does not exist' "$cyanblood" check
 mv "$tmp/item.blood" rules/item.blood
 
 # gen/ is not in git: it follows vein.lock from branch to branch.
@@ -114,34 +114,34 @@ git() { command git -c user.name=t -c user.email=t@example.com "$@"; }
 commit() { git add -A && git commit -qm "$1"; }
 commit base; main="$(git branch --show-current)"; git checkout -q -b more
 sed 's/^    @Table(min: 0) stock/    note: Option<str>,\n&/' model.blood >model.tmp && mv model.tmp model.blood
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 grep -q note gen/migrations.blood || bad "the new field has no migration"
 commit more; git checkout -q "$main"
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 grep -q note gen/migrations.blood && bad "gen/ kept the migration of another branch"
 git checkout -q -b crates
 printf '\n@derive(Table)\npub struct Crate { label: str, }\n' >>model.blood
 printf 'namespace app\n\npub fn Crate.before_create(input: NewCrate) {\n}\n' >rules/crate.blood
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 commit crates; git checkout -q "$main"
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 [ -e gen/crates.blood ] && bad "gen/ kept the table of another branch"
 git checkout -q -b other
 sed 's/^    @Table(min: 0) stock/    color: Option<str>,\n&/' model.blood >model.tmp && mv model.tmp model.blood
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 commit other; git merge -q more >/dev/null 2>&1 && bad "two branches changed vein.lock and git saw no conflict"
 sed -E '/^(<<<<<<<|=======|>>>>>>>)/d' model.blood >model.tmp && mv model.tmp model.blood
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 grep -q color gen/migrations.blood && grep -q note gen/migrations.blood || bad "a merge lost a migration"
 printf '<<<<<<< HEAD\n' >>vein.lock
-want 1 "vein.lock has a merge conflict: keep both sides in <subject>/model.blood" "$vein" check
+want 1 "vein.lock has a merge conflict: keep both sides in <subject>/model.blood" "$cyanblood" check
 one_line "merge conflict"
 git checkout -q -f "$main"
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 [ -z "$(git status --short)" ] || { out="$(git status --short)"; bad "a check after a branch switch changed files in git"; }
 
 # The server of an app, without a database and on a taken port. The URL goes by environment only.
-want 0 "" "$vein"
+want 0 "" "$cyanblood"
 serve() { PORT="$1" "${BLOOD:-$HOME/.blood/bin/blood}" run; }
 nowhere() { ( export DATABASE_URL=postgres://127.0.0.1:1/vein_nowhere; serve 8080 ); }
 want 1 "cannot reach the database" nowhere
@@ -169,7 +169,7 @@ echo "$out" | grep -q "blood failure: { kind" && bad "port in use: raw failure"
 port="$PWD/port"
 cp -R "$root/tests/tenants" "$tmp/tenants" && cd "$tmp/tenants" && rm -rf gen .blood && cp "$root/template/package.blood" "$root/template/package.lock" .
 pgboxdb create "${db}_sql" --ttl 1h >/dev/null
-start() { "$vein" >/dev/null && ( DATABASE_URL="$(pgboxdb url "${db}_sql")"; export DATABASE_URL; serve "$(cat "$port")" ); }
+start() { "$cyanblood" >/dev/null && ( DATABASE_URL="$(pgboxdb url "${db}_sql")"; export DATABASE_URL; serve "$(cat "$port")" ); }
 want 1 "cannot listen on" start
 want 1 "cannot listen on" start
 printf 'CREATE TABLE half (id BIGINT);\nSELECT nope;\n' >migrations/004_half.sql
@@ -184,9 +184,9 @@ unset MIGRATE
 cp "$root/tests/tenants/migrations/002_verifications.sql" migrations/
 
 # The server of an app with ready parts does not start when a secret is missing or published; no database is reached.
-"$vein" new "$tmp/parts" >/dev/null && cd "$tmp/parts" && rm -r customers
+"$cyanblood" new "$tmp/parts" >/dev/null && cd "$tmp/parts" && rm -r customers
 printf 'namespace app\n//@use fields turnstile\n' >parts.blood
-"$vein" >/dev/null || bad "vein: ready parts"
+"$cyanblood" >/dev/null || bad "cyanblood: ready parts"
 boot() { ( export DATABASE_URL=postgres://127.0.0.1:1/vein_nowhere "$@"; serve 8080 ); }
 own=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk
 prod() { boot APP_ENV=production TURNSTILE_SECRET_KEY=own-secret FIELD_ENCRYPTION_MASTER_KEYS="{\"k1\":\"$own\"}" FIELD_ENCRYPTION_ACTIVE_KEY_ID=k1 FIELD_BLIND_INDEX_KEY="$own" AUDIT_PSEUDONYM_KEY="p$own" AUDIT_CHAIN_KEY="c$own" "$@"; }
@@ -216,7 +216,7 @@ cd "$tmp/tenants" || exit 1
 breaks() {
     sed "$2" "$1" >"$tmp/broken" && ! cmp -s "$1" "$tmp/broken" || bad "nothing to break: $2"
     cp "$1" "$tmp/whole" && cp "$tmp/broken" "$1"
-    want 1 "$3" "$vein" check
+    want 1 "$3" "$cyanblood" check
     cp "$tmp/whole" "$1"
 }
 breaks migrations/002_verifications.sql 's/USING (account_id = app_tenant())/USING (true)/' "row level security keeps the rows"
@@ -228,7 +228,7 @@ breaks rules/verifications.blood 's/SharedLinksPublic/SharedLinksOpen/' "write o
 breaks model.blood 's/key: true/auth: true/' "authenticate already guards every table: drop auth"
 
 # A server that starts without its database, and the ready part fetch against a stub.
-"$vein" new "$tmp/plumb" >/dev/null && cd "$tmp/plumb" && rm -r customers
+"$cyanblood" new "$tmp/plumb" >/dev/null && cd "$tmp/plumb" && rm -r customers
 mkdir f && printf 'namespace app.model\n\n@derive(Input) @Input(lenient: false)\npub struct Extra { name: str }\n' >f/model.blood
 cat >app.blood <<'EOF'
 namespace app
@@ -289,7 +289,7 @@ EOF
 python3 "$tmp/stub.py" >stub.port &
 others="$!"
 python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])' >app.port
-{ "$vein" && "${BLOOD:-$HOME/.blood/bin/blood}" check && "${BLOOD:-$HOME/.blood/bin/blood}" build -o server; } >build.log 2>&1 || { out="$(cat build.log)"; bad "the app of the plumbing does not build"; }
+{ "$cyanblood" && "${BLOOD:-$HOME/.blood/bin/blood}" check && "${BLOOD:-$HOME/.blood/bin/blood}" build -o server; } >build.log 2>&1 || { out="$(cat build.log)"; bad "the app of the plumbing does not build"; }
 while [ ! -s stub.port ]; do sleep 0.1; done
 stub="http://127.0.0.1:$(cat stub.port)"
 late() { ( DATABASE_URL="$(pgboxdb url "$db" | sed "s/$db/${db}_late/")"; export DATABASE_URL; exec "$@" ); }
@@ -317,7 +317,7 @@ answers() { for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$(curl -s "$url")" = 1 ] && { e
 want 0 "back" answers
 
 # Routes and SQL of the app's own, and no model.blood.
-"$vein" new "$tmp/bare" >/dev/null && cd "$tmp/bare" && rm -r customers && mkdir migrations
+"$cyanblood" new "$tmp/bare" >/dev/null && cd "$tmp/bare" && rm -r customers && mkdir migrations
 echo "CREATE TABLE idempotency_keys (id BIGINT); INSERT INTO idempotency_keys VALUES (7);" >migrations/1.sql
 cat >hello.blood <<'EOF'
 namespace app
@@ -336,11 +336,11 @@ pub layer HelloLive: Hello needs { sql.Db } {
 }
 EOF
 printf 'namespace app\n\ntest "hello" {\n    provide { Fresh } { assert TestCall { method: "PATCH", path: "/v1/hello-world/ana" }.answer().body == "ana 7" }\n}\n' >scenarios_tests.blood
-want 1 "HelloLive needs a caller, and nothing says who that is" "$vein" check
+want 1 "HelloLive needs a caller, and nothing says who that is" "$cyanblood" check
 one_line "no authenticate"
 sed 's/HelloLive/HelloPublic/' hello.blood >hello.tmp && mv hello.tmp hello.blood
-want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
-want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+want 0 "cyanblood check: ok (1 scenario over HTTP" "$cyanblood" check
+want 0 "cyanblood check: ok (1 scenario over HTTP" "$cyanblood" check
 # A model that says something else than the database: every mismatch in one run.
 mkdir -p "$tmp/had/migrations" && cd "$tmp/had" && cp "$root/template/package.blood" "$root/template/package.lock" .
 cat >migrations/1.sql <<'EOF'
@@ -357,15 +357,15 @@ pub struct Tag { a: str }
 @derive(Table) @Table(existing: "a", table: "late")
 pub struct Late { a: str }
 EOF
-want 1 "no route yet" "$vein" check
+want 1 "no route yet" "$cyanblood" check
 printf 'namespace app\n\n//@public GET /tags\nfn tags() -> Vec<Tag> needs { sql.Db } fails { Refused } { Tag.list(TagFilter {})? }\n' >tags.blood
-want 1 "notes.title is text" "$vein" check
+want 1 "notes.title is text" "$cyanblood" check
 for line in "notes.body may be null: write Option" "notes.why is never null: write it without Option" "notes has no column sent_at" "notes.gone_at is never null: soft_delete" \
     "tags has no primary key or unique index on a" "late has no primary key or unique index on a"; do
     echo "$out" | grep -qF "$line" || bad "a wrong model does not show: $line"
 done
 sed 's/table: "late"/table: "absent"/' model.blood >model.tmp && mv model.tmp model.blood
-want 1 'relation "absent" does not exist' "$vein" check
+want 1 'relation "absent" does not exist' "$cyanblood" check
 cd "$tmp/bare" || exit 1
 # A job and what runs beside the server.
 cat >jobs.blood <<'EOF'
@@ -388,7 +388,7 @@ pub fn background() needs { sql.Db, Seen } {
     let _ = (try sql"CREATE TABLE beside AS SELECT 1::bigint AS id".exec()).ok()
 }
 EOF
-want 0 "vein check: ok (1 scenario over HTTP" "$vein" check
+want 0 "cyanblood check: ok (1 scenario over HTTP" "$cyanblood" check
 "${BLOOD:-$HOME/.blood/bin/blood}" build -o job >/dev/null
 with_db() { ( DATABASE_URL="$(pgboxdb url "$db")"; export DATABASE_URL; "$@" ); }
 want 0 "1 7" with_db ./job say-id one
@@ -423,11 +423,11 @@ pub layer TwicePublic: Twice needs { sql.Db, std.tasks.Tasks } {
 }
 EOF
 printf 'namespace app\n\ntest "twice" {\n    provide { Fresh } { assert TestCall { method: "GET", path: "/v1/twice/4" }.answer().body == "8 7" }\n}\n' >twice_tests.blood
-want 0 "vein check: ok (2 scenarios over HTTP" "$vein" check
+want 0 "cyanblood check: ok (2 scenarios over HTTP" "$cyanblood" check
 # A slow query holds only its own request: one at a time, 8 of 0.5 s take 4 s.
 sed 's/SELECT id FROM idempotency_keys/SELECT id FROM beside, pg_sleep(0.5)/' hello.blood >hello.tmp && mv hello.tmp hello.blood
-want 0 "" "$vein" dev stop
-"$vein" dev >dev.log 2>&1 &
+want 0 "" "$cyanblood" dev stop
+"$cyanblood" dev >dev.log 2>&1 &
 dev=$!
 for _ in $(seq 600); do url="$(grep -m1 '^http://' dev.log)" && break; sleep 0.1; done
 sleep 1
@@ -441,12 +441,12 @@ print("parallel" if codes == [200] * 8 and time.monotonic() - start < 2 else f"{
 EOF
 )"
 [ "$out" = parallel ] || bad "8 slow requests at once"
-"$vein" dev stop >/dev/null 2>&1; wait $dev 2>/dev/null
+"$cyanblood" dev stop >/dev/null 2>&1; wait $dev 2>/dev/null
 cd "$tmp/app"
 
 # kill -9 cannot be trapped: the next "dev stop" or "dev" removes what stayed.
 start_dev() {
-    "$vein" dev >dev.log 2>&1 &
+    "$cyanblood" dev >dev.log 2>&1 &
     dev=$!
     for _ in $(seq 600); do
         url="$(grep -m1 '^http://' dev.log)" && return
@@ -459,14 +459,14 @@ left() {
     curl -s -m 2 -o /dev/null "$3" && bad "$2: the server stayed"
 }
 start_dev; kill -9 $dev; wait $dev 2>/dev/null; first=$dev old="$url"
-want 0 "removed what a killed run left" "$vein" dev stop
+want 0 "removed what a killed run left" "$cyanblood" dev stop
 left $first "dev stop after kill -9" "$old/items"
 [ -e .vein/api_key ] && bad "dev stop after kill -9: the key stayed"
 start_dev; kill -9 $dev; wait $dev 2>/dev/null; second=$dev old="$url"
 start_dev
 left $second "dev after kill -9" "$old/items"
 out="$(pgboxdb ls | grep "vein_dev_${dev}_")"; echo "$out" | grep -qw 2h || bad "dev database TTL is not 2h"
-want 0 "vein dev: stopped" "$vein" dev stop
+want 0 "cyanblood dev: stopped" "$cyanblood" dev stop
 
 # A save restarts the server: same address, same rows, and never an answer of the old version.
 starts() { grep -c '^http://' dev.log; }
@@ -488,7 +488,7 @@ save rules/item.blood 's/old.id/old.idd/'
 for _ in 1 2 3 4 5; do says "$url/items/1"; [ "$out" = " 000" ] && break; sleep 0.1; done
 [ "$out" = " 000" ] || bad "half a second after a save, the old version answered"
 logged "no \`idd\` field"; logged "rules/item.blood:4"
-save rules/item.blood 's/old.idd/old.id/'; want 0 "vein check: ok" "$vein" check; restarted "a fixed rule, with a check at the same time"
+save rules/item.blood 's/old.idd/old.id/'; want 0 "cyanblood check: ok" "$cyanblood" check; restarted "a fixed rule, with a check at the same time"
 cp model.blood "$tmp/model.blood"; cp vein.lock "$tmp/vein.lock"
 save model.blood 's/^    @Table(min: 0) stock/    shelf: Option<str>,\n&/'; restarted "a new field"
 says "$url/items/1"; echo "$out" | grep -q '"shelf":null.*"stock":6.* 200$' || bad "a new field: on the old row"
@@ -517,28 +517,28 @@ key="$(cat .vein/api_key)"
 save rules/item.blood 's/-3)/-2)/'; restarted "a rule, with a key"
 says -H "Authorization: Bearer $key" "$url/users"; echo "$out" | grep -q ' 200$' || bad "a restart changed the key"
 save rules/item.blood 's/old.id/old.idx/'; logged "no \`idx\` field"
-want 0 "vein dev: stopped" "$vein" dev stop
+want 0 "cyanblood dev: stopped" "$cyanblood" dev stop
 left $dev "dev stop while nothing compiles" "$url/items"
 [ -e .vein/dev.json ] && bad "dev stop while nothing compiles: the record stayed"
-want 1 "typecheck failed" "$vein" dev
+want 1 "typecheck failed" "$cyanblood" dev
 rm migrations/*.sql; cp "$tmp/item.blood" rules/item.blood; cp "$tmp/model.blood" model.blood; cp "$tmp/vein.lock" vein.lock
 
 # Start over, as AGENTS.md says it: for an app that never ran outside check and dev.
 printf 'namespace app\n\ntest "sample" {\n    assert NewItem.sample().stock == 1\n}\n' >rules/item_tests.blood
 sed 's/Item/Thing/' model.blood >model.tmp && mv model.tmp model.blood
 rm -rf gen vein.lock
-want 1 "rules/item.blood:3: the model has no table Item: delete Item.before_take, or put the table back" "$vein" check
+want 1 "rules/item.blood:3: the model has no table Item: delete Item.before_take, or put the table back" "$cyanblood" check
 one_line "leftover rules"
 [ -e rules/item.blood ] || bad "leftover rules were deleted"
 rm rules/item.blood rules/item_tests.blood
 printf 'namespace app\n\npub fn Thing.before_take(_old: Thing) {\n}\n' >rules/thing.blood
-want 0 "vein check: ok" "$vein" check
+want 0 "cyanblood check: ok" "$cyanblood" check
 
 # The examples of AGENTS.md and llms/idioms.md are one app that passes.
-"$vein" new "$tmp/guide" >/dev/null && cd "$tmp/guide" && mkdir auth products orders offers
+"$cyanblood" new "$tmp/guide" >/dev/null && cd "$tmp/guide" && mkdir auth products orders offers
 awk '/^```blood /{f=$2; printf "" >f; next} /^```/{f=""} f{print >f}' AGENTS.md llms/idioms.md || bad "the examples of the guides are missing"
 [ -s offers/offers_tests.blood ] || bad "llms/idioms.md has no example"
-want 0 "vein check: ok (3 scenarios over HTTP" "$vein" check
+want 0 "cyanblood check: ok (3 scenarios over HTTP" "$cyanblood" check
 
 # Lookups of requests that arrive together share a message to the database: nobody may get the answer of another.
 start_dev
@@ -575,7 +575,7 @@ print("no answer crossed" if not wrong and sum(n for n, _ in done) > 500 else f"
 EOF
 )"
 [ "$out" = "no answer crossed" ] || bad "lookups that share a message"
-want 0 "vein dev: stopped" "$vein" dev stop
+want 0 "cyanblood dev: stopped" "$cyanblood" dev stop
 
 [ $failed = 0 ] && echo "cli: ok"
 exit $failed

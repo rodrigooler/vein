@@ -3,7 +3,7 @@ namespace app
 
 // People who sign in with an e-mail and a password: login, session, logout and password reset. Never logs a password, a token or an e-mail.
 // A session is an opaque token in a cookie that scripts cannot read, and only its hash is stored. A request that changes something must echo csrf_token in x-csrf-token.
-// shortcut: a password check holds every other request for about 40 ms, move it to a worker when vein serves in parallel.
+// shortcut: a password check holds every other request for about 40 ms, move it to a worker when cyanblood serves in parallel.
 
 //@default
 const SESSION_COOKIE: str = "__Host-session"
@@ -101,7 +101,7 @@ fn phc(bytes: [u8]) -> str { std.enc.base64_str(bytes, .StandardNoPad) }
 
 // ---- the routes
 
-// shortcut: a password check holds every other request for about 40 ms, move it to a worker when vein serves in parallel.
+// shortcut: a password check holds every other request for about 40 ms, move it to a worker when cyanblood serves in parallel.
 
 @derive(sql.Row)
 struct LoginUser { row_id: str, id: str, owner: str, email: str, name: str, role: str, password_hash: Option<str> }

@@ -44,13 +44,13 @@ fn row_of<T: sql.Row>(q: sql.Query) -> T needs { sql.Db } fails { Stop } { maybe
 /// How many rows an INSERT, UPDATE or DELETE touched.
 fn changed(q: sql.Query) -> i64 needs { sql.Db } fails { Stop } { stored(try q.exec())? }
 
-/// What vein writes in gen/columns.blood for each row struct that cols<T>() names.
+/// What cyanblood writes in gen/columns.blood for each row struct that cols<T>() names.
 pub trait Columns {
     fn column_list() -> str
 }
 
 /// The columns of a row struct, for SELECT and RETURNING. By name, for its str fields: _at is a time in UTC as browsers write it, _on a date.
-/// The text is a literal written by vein: no work per request, and the statement stays prepared.
+/// The text is a literal written by cyanblood: no work per request, and the statement stays prepared.
 fn cols<T: Columns>() -> sql.Query { sql.frag(T.column_list()) }
 
 fn broken_db() -> Stop { Stop { status: 500, code: "internal_error" } }

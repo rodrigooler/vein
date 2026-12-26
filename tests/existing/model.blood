@@ -1,4 +1,4 @@
-// Tables that the database already had: vein writes their SQL, never their migrations or routes.
+// Tables that the database already had: cyanblood writes their SQL, never their migrations or routes.
 namespace app.model
 
 @derive(Table) @Table(existing: "id", soft_delete: "deleted_at", password: "password_hash")

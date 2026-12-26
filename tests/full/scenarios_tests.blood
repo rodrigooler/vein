@@ -1,4 +1,4 @@
-// Values that vein fills in by itself: dates, timestamps, unique fields and checks.
+// Values that cyanblood fills in by itself: dates, timestamps, unique fields and checks.
 namespace app
 
 test "filled values are valid and unique" {
