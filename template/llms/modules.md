@@ -146,4 +146,4 @@ CREATE POLICY tenant_isolation ON notes TO vein_tenant USING (owner = app_tenant
 ```
 
 - Seal a column: `seal_field(field_key(owner)?, "table.column", row_id, value)?`, read it with `open_field(owner, "table.column", row_id, sealed)`. It opens only in its own row, column and account. Find rows by `blind_index(value)?`.
-- `reveal(action, resource, after)?` writes an audit row on its own, before private data leaves. When a row cannot be written, `audit` and `reveal` answer 503 `audit_unavailable` and log `audit_append_failed` (or `audited_action_failed`: an earlier statement of the transaction failed): alert on it. A function that calls them needs `std.sys.Stdio`.
+- `reveal(action, resource, after)?` writes an audit row on its own, before private data leaves. When a row cannot be written, `audit`, `audit_ref` and `reveal` answer 503 `audit_unavailable` and log `audit_append_failed` (or `audited_action_failed`: an earlier statement of the transaction failed): alert on it. A function that calls them needs `std.sys.Stdio`.

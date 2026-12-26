@@ -274,8 +274,21 @@ test "a change whose audit row is refused says so in the log" {
             assert why_not(try broken_before_audit()) == refused
             assert logged() == denied("audited_action_failed", "prior_statement_failed", "\"25P02\"")
             assert (try reveal("note.read", "note:1", .Null)).is_ok() && logged() == ""
+            // Refused only when its transaction ends.
+            assert (try sql"ALTER TABLE audit_log ADD CONSTRAINT late UNIQUE (owner) DEFERRABLE INITIALLY DEFERRED".exec()).is_ok()
+            assert why_not(try reveal("note.read", "note:1", .Null)) == refused
+            assert logged() == denied("audit_append_failed", "insert_failed", "null")
+            assert (try sql"ALTER TABLE audit_log DROP CONSTRAINT late".exec()).is_ok()
         }
         assert count(sql"SELECT count(*) FROM audit_log") == 1
+    }
+}
+
+test "audit keys that are not the app's own say so in the log" {
+    let env = std.sys.EnvMap.from([("APP_ENV", "production")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, SignedIn(Principal { route: "AddNote", request_id: "req_1", ..worker_caller("o") }) } {
+        assert why_not(try audit_ref("subject", "1")) == "503 audit_unavailable"
+        assert logged() == denied("audit_append_failed", "keys_invalid", "null").replace("\"note.read\"", "null")
     }
 }
 

@@ -20,11 +20,11 @@ fn audit(action: str, resource: str, after: std.json.Value) needs { sql.Db, Call
     }
 }
 
-/// Names the denied action in the log. The account only as a hash.
+/// Names the denied action in the log, null when only its subject was being named. The account only as a hash.
 fn not_audited(action: str, event: str, cause: str, sqlstate: std.json.Value) -> Stop needs { Caller, std.sys.Stdio } {
     let who = Caller.principal()
     let owner_ref = sha_hex(who.owner)
-    log_line("error", event, who.request_id, [("cause", text(cause)), ("sqlstate", sqlstate.clone()), ("owner_ref", text(owner_ref[0..16].clone())), ("route", if who.route.is_empty() { .Null } else { text(who.route) }), ("action", text(action))])
+    log_line("error", event, who.request_id, [("cause", text(cause)), ("sqlstate", sqlstate.clone()), ("owner_ref", text(owner_ref[0..16].clone())), ("route", if who.route.is_empty() { .Null } else { text(who.route) }), ("action", if action.is_empty() { .Null } else { text(action) })])
     audit_down()
 }
 
@@ -44,8 +44,8 @@ fn append_audit(keys: AuditKeys, action: str, resource: str, after: std.json.Val
 }
 
 /// A person or a contact is named by an owner-scoped HMAC, never in clear.
-fn audit_ref(kind: str, value: str) -> str needs { Caller, std.sys.Env } fails { Stop } {
-    let keys = audit_keys() ?? fail audit_down()
+fn audit_ref(kind: str, value: str) -> str needs { Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    let keys = audit_keys() ?? fail not_audited("", "audit_append_failed", "keys_invalid", .Null)
     "$kind:${mac_hex(keys.pseudonym, "${Caller.principal().owner}\0$value")}"
 }
 
@@ -100,7 +100,13 @@ test "canonical json sorts every level" {
 
 /// One audit row on its own, before the data leaves: no row, no data.
 fn reveal(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
-    provide { Transaction(audit_down()) } { audit(action, resource, after)? }
+    let done = try audited_alone(action, resource, after)
+    if done is .Err(why) { fail if why.code == "audit_not_kept" { not_audited(action, "audit_append_failed", "insert_failed", .Null) } else { why.clone() } }
+}
+
+/// audit_not_kept: the transaction did not start or end. What audit refuses, it logged itself.
+fn audited_alone(action: str, resource: str, after: std.json.Value) needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    provide { Transaction(Stop { status: 503, code: "audit_not_kept" }) } { audit(action, resource, after)? }
 }
 
 //@default

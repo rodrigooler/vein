@@ -8,7 +8,7 @@ namespace app
 
 //@default
 /// What the audit trail names when an answer is given again.
-fn replayed_subject(_req: http.Request) -> str needs { Caller, std.sys.Env } fails { Stop } { "route:${Caller.principal().route}" }
+fn replayed_subject(_req: http.Request) -> str needs { Caller, std.sys.Env, std.sys.Stdio } fails { Stop } { "route:${Caller.principal().route}" }
 
 /// status is 0 for a key this request holds, else that of the kept answer.
 @derive(sql.Row)
