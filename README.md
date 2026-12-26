@@ -58,10 +58,10 @@ Hand-written routes, SQL migrations and custom authentication stay available for
 
 ## Install
 
-Requirements: Blood 0.0.21, Python 3.9 or newer (standard library only), and `pgboxdb` for the throwaway PostgreSQL databases of `vein check` and `vein dev`.
+Requirements: Blood 0.0.23, Python 3.9 or newer (standard library only), and `pgboxdb` for the throwaway PostgreSQL databases of `vein check` and `vein dev`.
 
 ```sh
-blood toolchain install 0.0.21 && blood toolchain default 0.0.21
+blood toolchain install 0.0.23 && blood toolchain default 0.0.23
 git clone https://github.com/rodrigooler/vein.git && cd vein
 ln -s "$PWD/bin/vein" ~/.local/bin/vein
 ```

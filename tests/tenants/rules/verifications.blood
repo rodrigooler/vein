@@ -7,7 +7,7 @@ pub struct Verification { id: i64, subject: str }
 pub struct NewVerification { subject: str }
 
 @derive(http.Api)
-@http.api(prefix: "/v1/verifications")
+@http.Api(prefix: "/v1/verifications")
 pub service Verifications {
     @http.get(path: "/")
     fn list() -> Vec<Verification> fails { Refused }
@@ -51,7 +51,7 @@ pub layer VerificationsLive: Verifications needs { sql.Db, Caller, std.sys.Env, 
 
 /// For whoever has the link: no authentication, so the route itself picks the account whose rows it may read.
 @derive(http.Api)
-@http.api(prefix: "/v1/verifications/shared")
+@http.Api(prefix: "/v1/verifications/shared")
 pub service SharedLinks {
     @http.get(path: "/{account}")
     fn list(account: i64) -> Vec<Verification> fails { Refused }

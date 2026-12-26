@@ -63,10 +63,10 @@ for f in CLAUDE.md llms/api.md llms/blood/effects.md vein.lock; do echo "$out" |
 want 0 "advice lint[unmarked_copy] (app.model.TakeItem)" "$vein" check
 echo "$out" | grep -qE '^model\.blood:[0-9]+: advice' || bad "a lint finding without its line"
 echo "$out" | grep -qE '^(gen|\.blood)/' && bad "lint reported a file that the app did not write"
-cp model.blood "$tmp/model.blood"
-want 0 "vein check: lint --fix wrote model.blood" "$vein" check --fix
-grep -q Copy model.blood || bad "check --fix changed nothing"
-cp "$tmp/model.blood" model.blood
+printf 'namespace app\n\npub fn same(n: i64) -> i64 { n.clone() }\n' >same.blood
+want 0 "vein check: lint --fix wrote same.blood" "$vein" check --fix
+grep -q clone same.blood && bad "check --fix changed nothing"
+rm same.blood
 printf 'namespace app\n\npub fn twice(n: i64) -> i64 {\n  n * 2   \n}\n' >loose.blood
 want 1 "loose.blood: not formatted" "$vein" fmt --check
 want 0 "vein fmt: wrote loose.blood" "$vein" fmt
@@ -321,7 +321,7 @@ cat >hello.blood <<'EOF'
 namespace app
 
 @derive(http.Api)
-@http.api(prefix: "/v1/hello-world")
+@http.Api(prefix: "/v1/hello-world")
 pub service Hello {
     @http.patch(path: "/{name}")
     fn greet(name: str) -> str fails { Refused }
@@ -397,7 +397,7 @@ cat >twice.blood <<'EOF'
 namespace app
 
 @derive(http.Api)
-@http.api(prefix: "/v1/twice")
+@http.Api(prefix: "/v1/twice")
 pub service Twice {
     @http.get(path: "/{n}")
     fn both(n: i64) -> str fails { Refused }

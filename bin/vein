@@ -1289,7 +1289,7 @@ fn begin_as(mode: sql.TxMode, settings: Vec<(str, str)>) -> u64 needs { sql.Db }
 
 HOOK_MOUNT = '''        match authenticate(r.req) {
             .Err(refusal) => refusal,
-            .Ok(who) => provide { DbAs(who.db.clone()), SignedIn(who), %layer% } { %S%.handle(mut r) },
+            .Ok(who) => provide { DbAs(who.db.clone()), SignedIn(who), %layer% } { %S%.Http.handle(mut r) },
         }
 '''
 
@@ -1972,13 +1972,13 @@ pub layer UsersSql: Users needs { sql.Db, std.sys.Random } {
 
 USER_MOUNT = '''        let .Some(found) = (try caller(r.bearer())).ok() else { return http.Response.status(500) }
         let .Some(user) = found else { return unauthorized() }
-        provide { SignedIn(user), %layer% } { %S%.handle(mut r) }
+        provide { SignedIn(user), %layer% } { %S%.Http.handle(mut r) }
 '''
 
 # A read asks for its rows and its token in one message, and answers 200 only with rows that the token may see.
 READ_MOUNT = '''        if r.method() is .Get || r.method() is .Head {
             let token = r.bearer() ?? return unauthorized()
-            let answer = provide { VeinNobody, %layer% } { %S%.handle(mut r) }
+            let answer = provide { VeinNobody, %layer% } { %S%.Http.handle(mut r) }
             if answer.status == 200 { return answer }
             // Anything else says first who may not ask.
             let .Some(found) = (try caller(.Some(token))).ok() else { return http.Response.status(500) }
@@ -2139,7 +2139,7 @@ pub fn main() fails { std.NotFound, sql.Error, std.sys.IoError, http.RouteConfli
             let limits = http.OffloadOptions { max_in_flight: http.ServeOptions {}.max_conns }
             let workers = http.WorkerPool.new(http.WorkerConfig { offload: limits, workers: std.num.min<u64>(%workers%, http.WorkerPool.max_workers()) })?
             defer workers.release()
-            let routes = provide { %fixed_env%%layers%, Api.App%wrap% } { http.compile_app()? }
+            let routes = provide { %fixed_env%%layers%, Api.Http.App%wrap% } { http.compile_app()? }
             scope {
 %background%                provide { VeinWorker(pool%gate_arg%, routes%key_arg%%env_arg%), http.SseHub.None } {
                     let running = fork { workers.run() }
@@ -2176,7 +2176,7 @@ layer VeinWorker(pool: sql.pg.Pool%gate_param%, routes: http.Router%key_param%%e
 }
 
 fn vein_answer(pool: sql.pg.Pool%gate_param%, routes: http.Router, mut req: http.Request%key_param%) -> http.Response%fn_needs% {
-    provide { %db%, %layers%, Api.App%wrap% } { http.dispatch(routes, mut req) }
+    provide { %db%, %layers%, Api.Http.App%wrap% } { http.dispatch(routes, mut req) }
 }
 '''
 
@@ -2347,7 +2347,7 @@ def enum_file(r, f):
     values = [(v, pascal(v)) for v in f["args"]]
     e = base_type(r, f)
     return fill(ENUM, E=e,
-                variants="".join(f'    @std.Json(rename: "{v}") @http.ParamValue(rename: "{v}") {p},\n' for v, p in values),
+                variants="".join(f'    @std.Json(rename: "{v}") @http.ParamValue(name: "{v}") {p},\n' for v, p in values),
                 to="".join(f'            {e}.{p} => sql.text("{v}"),\n' for v, p in values),
                 **{"from": "".join(f'        if s == "{v}" {{ return {e}.{p} }}\n' for v, p in values)})
 
@@ -3158,7 +3158,7 @@ def filter_tests(r, f, strict, get):
 
     def listed(param, value):
         query = f"{r['S']}Query {{ after: row.id - 1, {param}: .Some({value}) }}"
-        url = f'{r["S"]}.Url {{ prefix: "{path}" }}.list({query})'
+        url = f'{r["S"]}.Http.Url {{ prefix: "{path}" }}.list({query})'
         return f"{get('${' + url + '}')}.json<Page<{r['P']}>>()?.items.contains(row)"
 
     if kind in ("date", "timestamp"):
@@ -3433,7 +3433,7 @@ def section(name, layers, lines):
     body = "".join(f"                    {x}\n" for line in lines for x in line.split("\n"))
     return f'''            {{ // {name}
                 let tx = sql.Db.begin(.Immediate)?
-                provide {{ sql.InTx(tx), Alone, {layers}, Api.App }} {{
+                provide {{ sql.InTx(tx), Alone, {layers}, Api.Http.App }} {{
 {body}                }}
                 sql.Db.rollback(tx)?
             }}
@@ -3600,11 +3600,11 @@ def plan(spec, lock, files):
         if roles and r not in users:
             refuse = may(r["access"]["read"], "user.role", "return http.Response.status_problem(403)")
             return fill(READ_MOUNT + USER_MOUNT, S=r["S"], layer=r["S"] + "Sql", may=refuse and "    " + refuse)
-        return guard * r["auth"] + f"        {r['S']}.handle(mut r)\n"
+        return guard * r["auth"] + f"        {r['S']}.Http.handle(mut r)\n"
 
     def own_handler(route):
         if route["public"]:
-            return fill("        provide { %layer% } { %S%.handle(mut r) }\n", **route)
+            return fill("        provide { %layer% } { %S%.Http.handle(mut r) }\n", **route)
         return fill(HOOK_MOUNT if hook else USER_MOUNT, S=route["S"], layer=route["layer"])
 
     mounts = [(r["table"], r["path"], r["S"], handler(r)) for r in users + resources] + [("own_" + snake(o["S"]), "/", o["S"], own_handler(o)) for o in own]
@@ -3618,8 +3618,8 @@ def plan(spec, lock, files):
     out = {"vein.lock": json.dumps(new, indent=1) + "\n", "gen/migrations.blood": migrations_file(new["migrations"]), **modules}
     out["gen/app.blood"] = HEAD + fill(
         APP, param="(key: str)" * auth, services=", ".join(["sql.Db"] * bool(roles or hook or "sql.Db" in asked) + [r["S"] for r in shared] + [S for S in shared_state if S in asked] + system),
-        mounts="".join(f'    @http.mount(path: "{path}")\n    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response\n' for name, path, S, _ in mounts),
-        handlers="".join(f'    fn {name}(mut r: http.At<{S}.Routes>) -> http.Response {{\n{body}    }}\n' for name, _, S, body in mounts),
+        mounts="".join(f'    @http.mount(path: "{path}")\n    fn {name}(mut r: http.At<{S}.Http.Routes>) -> http.Response\n' for name, path, S, _ in mounts),
+        handlers="".join(f'    fn {name}(mut r: http.At<{S}.Http.Routes>) -> http.Response {{\n{body}    }}\n' for name, _, S, body in mounts),
     ) + declared_blood + HAS_KEY * auth + COUNTED * any(r["limits"] for r in resources) + fill(HOOK, id=owner_type, own=".clone()" * (owner_type != "i64")) * bool(hook) + DATES * any(f["type"] in ("date", "timestamp") for r in resources + inputs for f in r["fields"])
     layers_in_tests = layers + '("test-key")' * auth
     sections = samples = ""
@@ -3739,7 +3739,7 @@ fn scene_open(url: str) -> sql.pg.Pool needs { %open% } fails { std.NotFound, sq
 fn scene_send(url: str, call: TestCall) -> TestAnswer needs { %send% } {
     let Result.Ok(pool) = (try sql.pg.Pool.open_url(url)) else { return TestAnswer { status: 0, body: "no database connection" } }
     defer pool.close()
-    provide { sql.pg.Pooled(pool), %layers%, Api.App%wrap% } {
+    provide { sql.pg.Pooled(pool), %layers%, Api.Http.App%wrap% } {
         let req = if call.method == "POST" { http.TestReq.post(call.path) } else if call.method == "PUT" { http.TestReq.put(call.path) } else if call.method == "PATCH" { http.TestReq.patch(call.path) } else if call.method == "DELETE" { http.TestReq.delete(call.path) } else { http.TestReq.get(call.path) }
 %bearer%        for (name, value) in call.headers { req = req.header(name, value) }
         if !call.key.is_empty() { req = req.header("Idempotency-Key", call.key) }
@@ -3984,6 +3984,17 @@ def world_file(resources, roles, layers, system=(), hook=False, files=False, gen
 # ---- self-check ----
 
 def selftest():
+    before = os.environ.get("BLOOD_CACHE_DIR")
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "v1/ws/key/f36/test-runs/run"
+        report.parent.mkdir(parents=True)
+        report.write_text("saw s3cr3t")
+        os.environ["BLOOD_CACHE_DIR"] = tmp
+        forget_reports("postgres://u:s3cr3t@localhost/db")
+        assert not report.exists()
+    os.environ.pop("BLOOD_CACHE_DIR")
+    if before is not None:
+        os.environ["BLOOD_CACHE_DIR"] = before
     empty = NO_LOCK
     base = "resource product products\n  name str required max=200\n  price_cents money required\n"
 
@@ -4363,7 +4374,7 @@ pub enum OrderStatus { Open, Cancelled, Lost }
     around = {**hooked, "around.blood": "pub layer HitsOnce: Hits { }\npub layer AppAround: http.App needs { http.App, Hits, std.sys.Random } { .. }"}
     wrapped = run(base, around)
     for path in ("gen/main.blood", "gen/world_tests.blood"):
-        assert "HitsOnce" in wrapped[path] and "ApiLive, Api.App, AppAround }" in wrapped[path]
+        assert "HitsOnce" in wrapped[path] and "ApiLive, Api.Http.App, AppAround }" in wrapped[path]
     assert "Hits" not in wrapped["gen/app.blood"] and "sql.Db, Hits, std.sys.Clock }" in run(base, {**around, "auth.blood": hooked["auth.blood"].replace("sql.Db,", "sql.Db, Hits,")})["gen/app.blood"]
     assert '!= "off"' in mine["gen/main.blood"]
     sized = run(base, {"limits.blood": "const MAX_BODY: u64 = 2000000"})["gen/main.blood"]
@@ -4421,7 +4432,7 @@ fn refusal(why: Stop) -> http.Response {
     ready = run(base, {"a.blood": "namespace app\n//@use kit\n\nfn failure(status: u16, code: str) -> http.Response { http.Response.status(status) }"})
     assert "fn failure" not in ready["gen/use_kit.blood"] and "fn at_most" in ready["gen/use_kit.blood"] and "//@default" not in ready["gen/use_kit.blood"] and not [n for n in mine if n.startswith("gen/use_")]
     envelope = "namespace app\n//@use envelope\n"
-    assert "ApiLive, Api.App, AppAround }" in run(base, {"a.blood": envelope})["gen/main.blood"] and "layer AppAround" in run(base, {"a.blood": envelope})["gen/use_envelope.blood"]
+    assert "ApiLive, Api.Http.App, AppAround }" in run(base, {"a.blood": envelope})["gen/main.blood"] and "layer AppAround" in run(base, {"a.blood": envelope})["gen/use_envelope.blood"]
     ready = run(base, {"a.blood": envelope + "pub layer AppAround: http.App needs { http.App } {\n    ..\n}"})["gen/use_envelope.blood"]
     assert "layer AppAround" not in ready and "fn in_envelope" in ready and "fn with_first_header" in ready, "an app that wraps the requests itself keeps the pieces"
     for text in ("//@use nothing", "//@use", "//@use kit (tables: yours)", "//@use kit\nfn at_most() {\n}"):
@@ -4584,7 +4595,10 @@ def redact(text, url=None):
 def forget_reports(url):
     """"blood test" saves what a test printed. Drop a report that holds the password."""
     password = urlsplit(url).password
-    for report in ROOT.glob(".blood/*/test-runs/*"):
+    # Since 0.0.23 the reports live in the user's cache, never in the app. Same order as Blood.
+    xdg = Path(os.environ.get("XDG_CACHE_HOME") or "")
+    cache = Path(os.environ.get("BLOOD_CACHE_DIR") or (xdg if xdg.is_absolute() else Path.home() / ".cache") / "blood")
+    for report in cache.glob("v1/ws/*/*/test-runs/*"):
         if password and report.is_file() and password in report.read_text(errors="replace"):
             report.unlink()
 

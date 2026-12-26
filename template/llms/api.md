@@ -28,7 +28,7 @@ For what tables and rules cannot say. All of it is optional, and so is every `mo
 **Routes**: an `http.Api` service in any file, with one layer. `XLive` answers only an authenticated caller (`UserRole` or `authenticate`), `XPublic` answers anyone. A layer may need `sql.Db`, `Caller` (not in `Public`), `std.tasks.Tasks` (for `fork`, only in a `fn` outside the layer) and `std.sys.` `Clock Dns Env Fs Net Poll Process Random Stdio TlsRoots`; provide anything else inside the function.
 
 ```blood
-@derive(http.Api) @http.api(prefix: "/v1/api-keys")
+@derive(http.Api) @http.Api(prefix: "/v1/api-keys")
 pub service ApiKeys {
     @http.get(path: "/{id}")
     fn owner_of(id: i64) -> str fails { std.NotFound, Refused }
