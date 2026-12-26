@@ -22,6 +22,8 @@ if [ -n "$changed" ] && { [ ! -f CHANGELOG.md ] || git diff --quiet "$base" -- C
     exit 1
 fi
 
+# Apps deploy with the old command name: the link must keep working.
+[ "$(readlink bin/vein)" = cyanblood ]
 bin/cyanblood selftest
 # The python of macOS is 3.9: an agent whose PATH misses the newer one gets it.
 [ ! -x /usr/bin/python3 ] || /usr/bin/python3 bin/cyanblood selftest
