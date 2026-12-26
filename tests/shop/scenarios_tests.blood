@@ -75,7 +75,10 @@ test "a refused cancel undoes everything and frees its key" {
         assert o.now().status == OrderStatus.Open
         assert p.now().stock == 8 && Event.all().is_empty()
         let cancel = o.http_cancel(CancelOrder { reason: "late" }).key("x")
-        assert cancel.status() == 200 && cancel.status() == 200
+        // The retry gets the saved answer, which is the one that the first got.
+        let first = cancel.answer()
+        let again = cancel.answer()
+        assert first.status == 200 && again.status == 200 && again.body == first.body
         assert p.now().stock == 10
         assert Event.all().len() == 1 && Event.all()[0].text == "late"
     }

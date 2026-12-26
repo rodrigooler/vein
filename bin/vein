@@ -1359,8 +1359,10 @@ fn saved_answer(caller: i64, resource: str, key: str, hash: str) -> str needs { 
     saved ?? fail Refused.Conflict
 }
 
-pub fn remember(caller: i64, resource: str, key: str, response: str) needs { sql.Db } fails { Refused } {
-    let _ = db(try sql"UPDATE idempotency_keys SET response = $response WHERE caller_id = $caller AND resource = $resource AND key = $key".exec())?
+/// The write, and in the same statement its row saved as the answer of the key: one message less. None: the write alone.
+pub fn answering(move write: sql.Query, caller: i64, resource: str, key: Option<str>) -> sql.Query {
+    let .Some(k) = key else { return write }
+    sql"WITH vein_made AS (${write}), vein_kept AS (UPDATE idempotency_keys SET response = row_to_json(vein_made)::text FROM vein_made WHERE idempotency_keys.caller_id = $caller AND idempotency_keys.resource = $resource AND idempotency_keys.key = $k) SELECT * FROM vein_made"
 }
 
 @derive(http.Api)
@@ -1479,9 +1481,7 @@ fn once_%name%(input: New%P%, %once_param%) -> %P% needs { %needs% } fails { Ref
 %no_key%    if replay(%caller%, "%table%", key, body_of_%name%(input))? is .Some(saved) {
         return (try std.json.decode<%P%>(saved)).ok() ?? fail Refused.Unavailable
     }
-    let row = create_%name%(input)?
-    remember(%caller%, "%table%", key, std.json.encode(row))?
-    row
+    create_%name%(input, .Some(key.clone()))?
 }
 '''
 
@@ -1573,8 +1573,10 @@ fn body_of_%name%(input: New%P%) -> str {
 
 %once%
 %pure%// A write with a rule that uses the database runs with it in one transaction; update and delete then hold the row lock.
-fn create_%name%(input: New%P%) -> %P% needs { %needs% } fails { Refused } {
-%own_refs%%before_create%%computed%    %settle_new%db(try sql"INSERT INTO %table%(%names%) VALUES(%values%) RETURNING ${cols_%name%()}".returning_one<%P%>())?%settled%
+// vein_key: the Idempotency-Key that the new row is the answer of.
+fn create_%name%(input: New%P%, vein_key: Option<str>) -> %P% needs { %needs% } fails { Refused } {
+%own_refs%%before_create%%computed%    let vein_write = sql"INSERT INTO %table%(%names%) VALUES(%values%) RETURNING ${cols_%name%()}"
+    %settle_new%db(try answering(move vein_write, %caller%, "%table%", vein_key).returning_one<%P%>())?%settled%
 }
 
 %update%
@@ -1644,7 +1646,7 @@ SAVE = '''%row_checks%%row_refs%%save_old%    let saved = db(try sql"UPDATE %tab
 '''
 
 CREATE = '''    validate_%name%(input)?
-    create_%name%(input)?
+    create_%name%(input, .None)?
 '''
 
 # A row that stayed after its reserve was refused would give back what it never took. Inside a transaction, begin is a savepoint.
@@ -1749,14 +1751,13 @@ fn once_%name%(id: i64, %input%key: str) -> %R% needs { %needs% } fails { std.No
 %push%    if replay(%caller%, "%table%/%action%", key, body)? is .Some(saved) {
         return (try std.json.decode<%R%>(saved)).ok() ?? fail Refused.Unavailable
     }
-    let row = act_%name%(id%pass%)?
-    remember(%caller%, "%table%/%action%", key, std.json.encode(row))?
-    row
+    act_%name%(id%pass%, key)?
 }
 
-fn act_%name%(id: i64%last%) -> %R% needs { %needs% } fails { std.NotFound, Refused } {
+fn act_%name%(id: i64%last%, vein_key: str) -> %R% needs { %needs% } fails { std.NotFound, Refused } {
     let %old% = lock_%resource%(id)?
-%guards%%own_refs%%before%    %settle_old%db(try sql"UPDATE %table% SET %set%updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%resource%()}".returning_one<%R%>())?%settled%
+%guards%%own_refs%%before%    let vein_write = sql"UPDATE %table% SET %set%updated_at = clock_timestamp() WHERE id = $id RETURNING ${cols_%resource%()}"
+    %settle_old%db(try answering(move vein_write, %caller%, "%table%/%action%", .Some(vein_key.clone())).returning_one<%R%>())?%settled%
 }
 '''
 
@@ -3030,14 +3031,14 @@ def resource_file(r, needs, roles=(), own_sql=False):
     tx = {f"tx_{op}": f"        {op}_{r['name']}({args})?\n" if single else fill(TX, call=f"{op}_{r['name']}({args})") for op, args, single in (
         ("once", "input, key" if needs_key(r) else "input, idempotency_key(req)?", whole_create), ("update", "id, input", alone_update), ("delete", "id", alone_delete))}
     if alone_create and not whole_create:
-        tx["tx_once"] = f"        if idempotency_key(req)? is .None {{ return create_{r['name']}(input)? }}\n" + tx["tx_once"]
+        tx["tx_once"] = f"        if idempotency_key(req)? is .None {{ return create_{r['name']}(input, .None)? }}\n" + tx["tx_once"]
     pure = "".join(fill(PURE, fn=n, name=r["name"], P=r["P"], ask="?" * rule["fails"], returns=f" -> {blood_type(r, field_of(r, n[8:])).split(' =')[0]}" if n.startswith("compute_") else "")
                    for n, rule in rules.items() if is_pure(n, rule))
     computes = "".join(f"    let {f['name']} = {ask(r, 'compute_' + f['name'], 'input')}\n{check(f, f['name'])}" for f in computed)
     caller = "Caller.id()" if "Caller" in needs else "0"
     stored = {"names": ", ".join(["owner_id"] * r["owner"] + names), "values": ", ".join(["${Caller.id()}"] * r["owner"] + list(values.values()))}
     once = fill(ONCE_ONLY if whole_create else ONCE, P=r["P"], name=r["name"], table=r["table"], needs=needs, caller=caller, caller_sql="${Caller.id()}" if caller != "0" else "0", once_param="key: str" if needs_key(r) else "given: Option<str>",
-                no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input)? }}\n", **stored)
+                no_key="" if needs_key(r) else f"    let .Some(key) = given else {{ return create_{r['name']}(input, .None)? }}\n", **stored)
     write = {"P": r["P"], "name": r["name"], "table": r["table"], "needs": needs, "scope": scope, "frozen": frozen, "own_refs": own_refs, "computed": computes, **settle,
              "sets": ", ".join(f"{n} = {v}" for n, v in values.items() if n not in [f["name"] for f in fields if "start" in f])}
     before_update = when(r, "before_update", "old, input")
@@ -3055,7 +3056,7 @@ def resource_file(r, needs, roles=(), own_sql=False):
     return HEAD + "".join(enum_file(r, f) for f in fields if f["type"] == "enum") + fill(
         RESOURCE, P=r["P"], S=r["S"], name=r["name"], table=r["table"], arg="input" if checks else "_input", checks=checks,
         action_routes="".join(a[0] for a in acts), action_handlers="".join(a[1] for a in acts),
-        pure=pure, before_create=when(r, "before_create", "input"), computed=computes,
+        pure=pure, caller=caller, before_create=when(r, "before_create", "input"), computed=computes,
         update=fill(UPDATE_ONLY if alone_update else UPDATE, before=before_update, **{**write, **(update_settle := settle_after(r, "before_update", settle))}, old=lock_name(frozen, before_update, update_settle["settle_old"])),
         delete=fill(DELETE_ONLY if alone_delete else DELETE, before=when(r, "before_delete", "old"), gone="let row = " * bool(released), released=released + "    row\n" * bool(released), **write),
         inputs="".join(f"    {f['name']}: {blood_type(r, f)},\n" for f in inputs), **settle,
@@ -4029,10 +4030,10 @@ def selftest():
     plain = "resource item items\n  size int required\n  total int required computed\n"
     total = "pub fn Item.compute_total(input: NewItem) -> i64 { input.size }\n"
     free = run(plain, {"item.blood": total})["gen/items.blood"]
-    assert "is .None { return create_item(input)? }" in free and free.count("sql.Db.begin") == 1 and "before_" not in free and "lock_item(" not in body(free, "update_item") + body(free, "delete_item")
+    assert "is .None { return create_item(input, .None)? }" in free and free.count("sql.Db.begin") == 1 and "before_" not in free and "lock_item(" not in body(free, "update_item") + body(free, "delete_item")
     for rule, begins in (("before_create(i: NewItem) fails { Refused } {}", 1), ("before_create(i: NewItem) needs { sql.Db } fails { Refused } {}", 1), ("before_update(o: Item, i: NewItem) {}", 2), ("before_delete(o: Item) {}", 2)):
         made = run(plain, {"item.blood": total + f"pub fn Item.{rule}\n"})["gen/items.blood"]
-        assert made.count("sql.Db.begin") == begins and ("return create_item(input)?" in body(made, "create").split("begin")[0]) == ("needs" not in rule), f"wrong transaction for {rule}"
+        assert made.count("sql.Db.begin") == begins and ("return create_item(input, .None)?" in body(made, "create").split("begin")[0]) == ("needs" not in rule), f"wrong transaction for {rule}"
     for wrong in ("", total + "fn Item.before_creat(i: NewItem) {}", total + "fn before_create_item(i: NewItem) {}", total + "fn Thing.before_create(i: NewItem) {}", "// " + total):
         assert refused(plain, {"item.blood": wrong}), f"accepted: {wrong}"
     edited = {**two, "rules/sale.blood": "fn Sale.compute_total_cents(input: NewSale) -> Option<i64> { .None }"}
