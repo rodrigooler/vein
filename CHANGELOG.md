@@ -20,7 +20,7 @@ Upgrade: hand-written code that calls the generated `remember(...)` runs its wri
 ## 2026-12-26: Blood 0.0.23, breaking (#13, `689c396`)
 
 Upgrade:
-1. `blood toolchain install 0.0.23 && blood toolchain default 0.0.23`, then `blood pkg update` in the app. Name 0.0.23 wherever the app pins the compiler (Dockerfile, CI, runbooks).
+1. `blood toolchain install 0.0.23 && blood toolchain default 0.0.23`, then `blood pkg update` in the app. Name 0.0.23 wherever the app pins the compiler (Dockerfile, CI, runbooks). The default is for the whole machine: `blood toolchain default 0.0.21` again before building an app still on 0.0.21.
 2. In the app's own `.blood` files, where `X` is a service of the app (`http.App` and `http.App.handle(` stay): `@http.api(...)` becomes `@http.Api(...)`, `X.Routes` becomes `X.Http.Routes`, `X.App` becomes `X.Http.App`, `X.handle(` becomes `X.Http.handle(`, `X.Url` becomes `X.Http.Url`, `X.contract()` becomes `X.Http.contract()`, and `@http.ParamValue(rename:` becomes `@http.ParamValue(name:`. `vein check` names what is left.
 
 ## 2026-12-25: turnstile answers in 5 s, refused audit writes are logged (#12, `e49b77f`)
