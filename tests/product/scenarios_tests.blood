@@ -230,3 +230,71 @@ test "the docs page is open and lists every route" {
         for path in ["/v1/notes", "/v1/api-keys", "/v1/auth/login", "/docs"] { assert listed.contains("\"$path\":{") }
     }
 }
+
+fn why_not<T>(done: Result<T, Stop>) -> str { if done is .Err(why) { "${why.status} ${why.code}" } else { "" } }
+
+fn logged() -> str needs { std.sys.Stdio.CaptureControl } {
+    let out = (try std.sys.Stdio.CaptureControl.stderr_text()).ok() ?? ""
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    out
+}
+
+/// A Cloudflare that hangs: only the clock moves, by as long as the caller waits.
+layer WebHangs: Web needs { std.sys.Clock.TestControl } {
+    fn get(_url: str, _headers: Vec<(str, str)>) -> Option<Fetched> { .None }
+    fn post(_url: str, _headers: Vec<(str, str)>, _body: str) -> Option<Fetched> { std.sys.Clock.TestControl.advance(std.time.millis(15000)); .None }
+    fn within(limit_ms: u64, _url: str, _headers: Vec<(str, str)>, _body: Option<str>) -> Option<Fetched> { std.sys.Clock.TestControl.advance(std.time.millis(limit_ms.to_i64())); .None }
+}
+
+test "a login waits five seconds for a Cloudflare that hangs" {
+    let env = (try std.sys.EnvMap.from([("APP_ENV", "production"), ("TURNSTILE_SECRET_KEY", "own")])).ok() ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Test, std.sys.Stdio.Capture, SignedIn(worker_caller("o")), WebHangs } {
+        let began = now_ms()
+        assert why_not(try need_human(member("turnstile_token", text("t")), "login")) == "503 turnstile_unavailable" && now_ms() - began == 5000
+        assert logged().contains("\"event\":\"turnstile_unavailable\",\"request_id\":\"\",\"reason\":\"timeout\"")
+    }
+}
+
+/// The line of an audit row that was refused, for the owner "o".
+fn denied(event: str, cause: str, sqlstate: str) -> str { "{\"level\":\"error\",\"event\":\"$event\",\"request_id\":\"req_1\",\"cause\":\"$cause\",\"sqlstate\":$sqlstate,\"owner_ref\":\"65c74c15a686187b\",\"route\":\"AddNote\",\"action\":\"note.read\"}\n" }
+
+test "a change whose audit row is refused says so in the log" {
+    provide { Fresh } {
+        provide { std.sys.Stdio.Capture, SignedIn(Principal { route: "AddNote", request_id: "req_1", ..worker_caller("o") }) } {
+            let refused = "503 audit_unavailable"
+            let holder = (try sql.Db.begin(.Immediate)).ok() ?? 0u64
+            provide { sql.InTx(holder) } { assert (try sql"SELECT 1::bigint FROM (SELECT pg_advisory_xact_lock(hashtextextended('audit_log:o', 0))) AS locked".scalar<i64>()).is_ok() }
+            assert why_not(try reveal("note.read", "note:1", .Null)) == refused
+            assert logged() == denied("audit_append_failed", "lock_timeout", "\"55P03\"")
+            assert (try sql.Db.rollback(holder)).is_ok()
+            assert (try sql"ALTER TABLE audit_log ADD CONSTRAINT refuse CHECK (owner <> 'o')".exec()).is_ok()
+            assert why_not(try reveal("note.read", "note:1", .Null)) == refused
+            assert (try sql"ALTER TABLE audit_log DROP CONSTRAINT refuse".exec()).is_ok()
+            assert logged() == denied("audit_append_failed", "insert_failed", "null")
+            assert why_not(try broken_before_audit()) == refused
+            assert logged() == denied("audited_action_failed", "prior_statement_failed", "\"25P02\"")
+            assert (try reveal("note.read", "note:1", .Null)).is_ok() && logged() == ""
+            // Refused only when its transaction ends.
+            assert (try sql"ALTER TABLE audit_log ADD CONSTRAINT late UNIQUE (owner) DEFERRABLE INITIALLY DEFERRED".exec()).is_ok()
+            assert why_not(try reveal("note.read", "note:1", .Null)) == refused
+            assert logged() == denied("audit_append_failed", "insert_failed", "null")
+            assert (try sql"ALTER TABLE audit_log DROP CONSTRAINT late".exec()).is_ok()
+        }
+        assert count(sql"SELECT count(*) FROM audit_log") == 1
+    }
+}
+
+test "audit keys that are not the app's own say so in the log" {
+    let env = std.sys.EnvMap.from([("APP_ENV", "production")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, SignedIn(Principal { route: "AddNote", request_id: "req_1", ..worker_caller("o") }) } {
+        assert why_not(try audit_ref("subject", "1")) == "503 audit_unavailable"
+        assert logged() == denied("audit_append_failed", "keys_invalid", "null").replace("\"note.read\"", "null")
+    }
+}
+
+fn broken_before_audit() needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } fails { Stop } {
+    provide { Transaction(broken_db()) } {
+        let _ = try sql"SELECT nope".scalar<i64>()
+        audit("note.read", "note:1", .Null)?
+    }
+}

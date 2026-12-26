@@ -107,7 +107,7 @@ fn new_recovery_code() -> Option<str> needs { std.sys.Random } {
 }
 
 /// A wrong password or code leaves a row in the audit chain. It never changes the answer.
-fn note_wrong_factor() needs { sql.Db, Caller, std.sys.Env } { let _ = (try reveal("auth.2fa.failed", Caller.principal().actor, .Null)).ok() }
+fn note_wrong_factor() needs { sql.Db, Caller, std.sys.Env, std.sys.Stdio } { let _ = (try reveal("auth.2fa.failed", Caller.principal().actor, .Null)).ok() }
 
 //@route POST /v1/auth/2fa/enroll Access { kind: "TotpEnroll", roles: ROLES, scopes: "console_only", unenrolled: true }
 fn enroll_factor(req: http.Request) -> http.Response needs { sql.Db, Caller, Limits, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Stop } {
